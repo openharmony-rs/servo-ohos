@@ -3116,7 +3116,8 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
             width,
             height,
             0,
-        );
+        )
+        .for_sub_image();
         let CommonTexImage2DValidatorResult {
             texture,
             target,
@@ -4983,7 +4984,8 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
     ) -> ErrorResult {
         let validator = TexImage2DValidator::new(
             self, target, level, format, width, height, 0, format, data_type,
-        );
+        )
+        .for_sub_image();
         let TexImage2DValidatorResult {
             texture,
             target,
@@ -5094,7 +5096,8 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
             0,
             format,
             data_type,
-        );
+        )
+        .for_sub_image();
         let TexImage2DValidatorResult {
             texture,
             target,
