@@ -28,7 +28,7 @@ use crate::fragment_tree::{BoxFragment, CollapsedBlockMargins, CollapsedMargin, 
 use crate::geom::{LogicalRect, LogicalSides1D, LogicalVec2};
 use crate::layout_box_base::LayoutBoxBase;
 use crate::positioned::PositioningContext;
-use crate::sizing::InlineContentSizesResult;
+use crate::sizing::{InlineContentSizesResult, compute_ratio_dependent_block_size};
 use crate::style_ext::LayoutStyle;
 use crate::{ConstraintSpace, ContainingBlock};
 
@@ -176,8 +176,10 @@ impl SameFormattingContextBlock {
             pbm,
             block_sizes,
             depends_on_block_constraints,
+            tentative_block_size,
             block_stretch_size,
             justify_self,
+            preferred_aspect_ratio,
             automatic_block_size,
             ..
         } = solve_containing_block_padding_and_border_for_in_flow_box(
@@ -327,14 +329,6 @@ impl SameFormattingContextBlock {
             }
         }
 
-        let tentative_block_size = if is_anonymous {
-            // Anonymous blocks do not establish a containing block for their children,
-            // so we can't use that. However, they always have their sizing properties
-            // set to their initial values, so it's fine to use the default.
-            &Default::default()
-        } else {
-            &containing_block_for_children.size.block
-        };
         let collapsed_through = collapsible_margins_in_children.collapsed_through &&
             pbm.padding_border_sums.block.is_zero() &&
             tentative_block_size.definite_or_min().is_zero();
@@ -353,6 +347,12 @@ impl SameFormattingContextBlock {
             block_stretch_size,
             || content_block_size.into(),
             false, /* is_table */
+            || {
+                compute_ratio_dependent_block_size(
+                    preferred_aspect_ratio,
+                    containing_block_for_children.size.inline,
+                )
+            },
         );
 
         // If the final block size is different than the intrinsic size of the contents,
