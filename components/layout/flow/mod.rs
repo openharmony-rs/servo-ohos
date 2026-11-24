@@ -39,9 +39,11 @@ use crate::layout_box_base::{IndependentFormattingContextLayoutResult, LayoutBox
 use crate::positioned::{AbsolutelyPositionedBox, PositioningContext, PositioningContextLength};
 use crate::sizing::{
     self, ComputeInlineContentSizes, ContentSizes, InlineContentSizesResult, LazySize, Size,
-    SizeConstraint, Sizes,
+    SizeConstraint, Sizes, compute_ratio_dependent_block_size,
 };
-use crate::style_ext::{AspectRatio, ContentBoxSizesAndPBM, LayoutStyle, PaddingBorderMargin};
+use crate::style_ext::{
+    AspectRatio, ComputedValuesExt, ContentBoxSizesAndPBM, LayoutStyle, PaddingBorderMargin,
+};
 use crate::{ConstraintSpace, ContainingBlock, ContainingBlockSize, IndefiniteContainingBlock};
 
 mod construct;
@@ -286,7 +288,8 @@ impl BlockLevelBox {
             Au::zero,
             inline_stretch_size,
             get_inline_content_sizes,
-            false, /* is_table */
+            false,   /* is_table */
+            || None, /* ratio_dependent_block_size */
         );
 
         let containing_block_for_children = ContainingBlock {
@@ -1103,6 +1106,7 @@ impl IndependentFormattingContext {
             pbm,
             block_sizes,
             depends_on_block_constraints,
+            tentative_block_size: _,
             block_stretch_size,
             justify_self,
             preferred_aspect_ratio,
@@ -1125,6 +1129,10 @@ impl IndependentFormattingContext {
             Au::zero,
             block_stretch_size,
             layout_style.is_table(),
+            compute_ratio_dependent_block_size(
+                preferred_aspect_ratio,
+                containing_block_for_children.size.inline,
+            ),
         );
 
         let layout = self.layout(
@@ -1313,10 +1321,11 @@ impl IndependentFormattingContext {
                 stretch_size,
                 || get_inline_content_sizes(cache),
                 is_table,
+                || None, /* ratio_dependent_block_size */
             )
         };
 
-        let get_lazy_block_size = || {
+        let get_lazy_block_size = |inline_size: Au| {
             LazySize::new(
                 &content_box_sizes.block,
                 LogicalAxis::Block,
@@ -1324,6 +1333,7 @@ impl IndependentFormattingContext {
                 Au::zero,
                 block_stretch_size,
                 is_table,
+                compute_ratio_dependent_block_size(preferred_aspect_ratio, inline_size),
             )
         };
 
@@ -1342,7 +1352,7 @@ impl IndependentFormattingContext {
             // compute it with an available inline space of zero. Then, after layout we can
             // compute the block size, and finally place among floats.
             let inline_size = inline_size_with_no_available_space;
-            let lazy_block_size = get_lazy_block_size();
+            let lazy_block_size = get_lazy_block_size(inline_size);
             layout = self.layout(
                 layout_context,
                 positioning_context,
@@ -1422,7 +1432,7 @@ impl IndependentFormattingContext {
                 // Later we'll check to see if the resulting block size is compatible with the
                 // placement.
                 let positioning_context_length = positioning_context.len();
-                let lazy_block_size = get_lazy_block_size();
+                let lazy_block_size = get_lazy_block_size(proposed_inline_size);
                 layout = self.layout(
                     layout_context,
                     positioning_context,
@@ -1550,6 +1560,7 @@ struct ContainingBlockPaddingAndBorder<'a> {
     pbm: PaddingBorderMargin,
     block_sizes: Sizes,
     depends_on_block_constraints: bool,
+    tentative_block_size: SizeConstraint,
     block_stretch_size: Option<Au>,
     justify_self: AlignFlags,
     preferred_aspect_ratio: Option<AspectRatio>,
@@ -1601,6 +1612,7 @@ fn solve_containing_block_padding_and_border_for_in_flow_box<'a>(
             pbm: PaddingBorderMargin::zero(),
             block_sizes: Sizes::default(),
             depends_on_block_constraints: false,
+            tentative_block_size: SizeConstraint::default(),
             // The block stretch size may actually be definite, but it should be irrelevant
             // since the sizing properties are set to their initial value.
             block_stretch_size: None,
@@ -1624,10 +1636,12 @@ fn solve_containing_block_padding_and_border_for_in_flow_box<'a>(
     let block_stretch_size = containing_block.block_stretch_size(pbm_sums.block);
     let automatic_block_size = automatic_block_size(layout_context, base);
 
-    // TODO: support preferred aspect ratios on boxes that don't establish an independent
-    // formatting context.
-    let preferred_aspect_ratio =
-        context.and_then(|context| context.preferred_aspect_ratio(&pbm.padding_border_sums));
+    let preferred_aspect_ratio = match context {
+        Some(context) => context.preferred_aspect_ratio(&pbm.padding_border_sums),
+        // `SameFormattingContextBlock` has no `IndependentFormattingContext`,
+        // so resolve the ratio directly from its style.
+        None => style.preferred_aspect_ratio_for_non_replaced(&pbm.padding_border_sums),
+    };
     let is_table = layout_style.is_table();
 
     // https://drafts.csswg.org/css2/#the-height-property
@@ -1643,6 +1657,7 @@ fn solve_containing_block_padding_and_border_for_in_flow_box<'a>(
             block_stretch_size,
             || block_content_size,
             is_table,
+            || None, /* ratio_dependent_block_size */
         ))
     } else {
         content_box_sizes.block.resolve_extrinsic(
@@ -1672,12 +1687,32 @@ fn solve_containing_block_padding_and_border_for_in_flow_box<'a>(
         inline_stretch_size,
         get_inline_content_sizes,
         is_table,
+        || None, /* ratio_dependent_block_size */
     );
+
+    // Make the block size definite so children can resolve block percentages against it.
+    // TODO: This doesn't update `tentative_block_size`, which e.g. is checked in order to
+    // determine whether margins can collapse through the box. That logic should take the
+    // ratio-dependent block size into account as well.
+    let mut block_size_for_children = tentative_block_size;
+    if let Some(ratio_dependent_block_size) =
+        compute_ratio_dependent_block_size(preferred_aspect_ratio, inline_size)
+    {
+        block_size_for_children = SizeConstraint::Definite(content_box_sizes.block.resolve(
+            LogicalAxis::Block,
+            automatic_block_size,
+            Au::zero,
+            block_stretch_size,
+            ContentSizes::default,
+            is_table,
+            || Some(ratio_dependent_block_size),
+        ));
+    }
 
     let containing_block_for_children = ContainingBlock {
         size: ContainingBlockSize {
             inline: inline_size,
-            block: tentative_block_size,
+            block: block_size_for_children,
         },
         style,
     };
@@ -1687,6 +1722,7 @@ fn solve_containing_block_padding_and_border_for_in_flow_box<'a>(
         pbm,
         block_sizes: content_box_sizes.block,
         depends_on_block_constraints,
+        tentative_block_size,
         block_stretch_size,
         justify_self,
         preferred_aspect_ratio,
@@ -2222,6 +2258,9 @@ impl IndependentFormattingContext {
                     block_stretch_size,
                     || block_content_size,
                     is_table,
+                    // TODO: Resolve the ratio-dependent block size here, so that the contents
+                    // can resolve block percentages against it.
+                    || None, /* ratio_dependent_block_size */
                 ))
             } else {
                 content_box_sizes_and_pbm
@@ -2247,6 +2286,7 @@ impl IndependentFormattingContext {
             inline_stretch_size,
             get_content_size,
             is_table,
+            || None, /* ratio_dependent_block_size */
         );
 
         let containing_block_for_children = ContainingBlock {
@@ -2266,6 +2306,7 @@ impl IndependentFormattingContext {
             Au::zero,
             block_stretch_size,
             is_table,
+            compute_ratio_dependent_block_size(preferred_aspect_ratio, inline_size),
         );
 
         let IndependentFormattingContextLayoutResult {
