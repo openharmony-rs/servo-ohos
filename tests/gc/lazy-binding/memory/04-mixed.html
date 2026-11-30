@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html>
+<body>
+<!-- JavaScript leaves this static subtree untouched throughout the test. -->
+<div id="static-host"><div><div></div><div></div></div></div>
+<div id="js-host"></div>
+<div id="parser-host"></div>
+<script src="mb.js"></script>
+<script>
+  // Keep static markup, createElement wrappers, and parser-created stubs on the page together.
+  var runtime = window.runtime;
+  document.getElementById("static-host");
+  var jsHost = document.getElementById("js-host");
+  var parserHost = document.getElementById("parser-host");
+
+  // Warm up both allocation paths and drop returned wrappers before sampling.
+  var warm = document.createElement("div");
+  var tmp = jsHost.appendChild(warm);
+  tmp = null;
+  tmp = jsHost.removeChild(warm);
+  tmp = null;
+  parserHost.insertAdjacentHTML("beforeend", "<div></div>");
+  parserHost.innerHTML = "";
+  warm = null;
+  void jsHost.offsetWidth;
+  runtime.drain_pool_gc();
+
+  var N_JS = 50;
+  var N_PARSER = 70;
+  // Allocate arrays and snapshot records before the baseline so they count in every sample.
+  var nodes = [];
+  var base = MB.record();
+  var afterMixed = MB.record();
+  var deleted = MB.record();
+
+  var html = '<div id="parsed-root"></div>';
+  for (var i = 1; i < N_PARSER; i++) {
+    html += "<div></div>";
+  }
+
+  function collect() {
+    // Collect in the next task so GC can reclaim parser fragment bookkeeping objects.
+    runtime.drain_pool_gc();
+    MB.counts(deleted);
+
+    MB.expectRange("mixed JSObject count", N_JS + 1, N_JS + 6, MB.delta(afterMixed, base, "objects"));
+    MB.expectRange("mixed DOM stub count", N_PARSER - 2, N_PARSER + 3, MB.delta(afterMixed, base, "stubs"));
+
+    MB.expectRange("object count returns to baseline after removal", -2, 2, MB.delta(deleted, base, "objects"));
+    MB.expectRange("stub count returns to baseline after removal", -1, 1, MB.delta(deleted, base, "stubs"));
+
+    MB.finish("04-mixed");
+  }
+
+  // Take the baseline in a later task so GC can reclaim the warm-up parser fragment.
+  window.setTimeout(function () {
+    runtime.drain_pool_gc();
+    MB.counts(base);
+
+    for (var i = 0; i < N_JS; i++) {
+      var node = document.createElement("div");
+      nodes.push(node);
+      tmp = jsHost.appendChild(node);
+      tmp = null;
+    }
+    node = null;
+
+    parserHost.insertAdjacentHTML("beforeend", html);
+
+    var parsedRoot = document.getElementById("parsed-root");
+    MB.counts(afterMixed);
+
+    for (var i = 0; i < N_JS; i++) {
+      tmp = jsHost.removeChild(nodes[i]);
+      tmp = null;
+    }
+    nodes = null;
+    parsedRoot = null;
+    parserHost.innerHTML = "";
+    void jsHost.offsetWidth;
+    void parserHost.offsetWidth;
+    window.setTimeout(collect, 100);
+  }, 100);
+</script>
+</body>
+</html>

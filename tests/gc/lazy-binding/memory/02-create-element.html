@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html>
+<body>
+<div id="host"></div>
+<script src="mb.js"></script>
+<script>
+  // createElement materializes the stub before returning. Pool drain releases the retired stub.
+  var runtime = window.runtime;
+  var doc = document;
+  var host = doc.getElementById("host");
+
+  // Warm up HTMLDivElement wrappers and prototypes. Drop returned wrappers before sampling.
+  var warm = doc.createElement("div");
+  var tmp = host.appendChild(warm);
+  tmp = null;
+  tmp = host.removeChild(warm);
+  tmp = null;
+  void host.offsetWidth;
+
+  // Warm up Array.push so its one-time allocation is included in the baseline.
+  var warmNodes = [];
+  warmNodes.push(null);
+  warmNodes.pop();
+
+  runtime.drain_pool_gc();
+
+  var N = 100;
+  // Allocate arrays and snapshot records before the baseline so they count in every sample.
+  var nodes = [];
+  nodes.push(1); // warm up array push. don't include array prototype object creation into the count of JSObject
+  var base = MB.record();
+  var created = MB.record();
+  var deleted = MB.record();
+  MB.counts(base);
+
+  var node = null;
+  for (var i = 0; i < N; i++) {
+    node = doc.createElement("div");
+    nodes.push(node);
+    tmp = host.appendChild(node);
+    tmp = null;
+  }
+  node = null;
+  MB.counts(created);
+
+  for (var i = 1; i <= N; i++) {
+    tmp = host.removeChild(nodes[i]);
+    tmp = null;
+  }
+  nodes = null;
+  void host.offsetWidth;
+  runtime.drain_pool_gc();
+  MB.counts(deleted);
+
+  MB.expectRange("createElement returns one JSObject per node", N, N, MB.delta(created, base, "objects"));
+  MB.expectRange("createElement adds 64 object bytes per node", N * 64, N * 64, MB.delta(created, base, "objectBytes"));
+  MB.expectRange("createElement leaves no extra DOM stubs", -1, 1, MB.delta(created, base, "stubs"));
+  MB.expectRange("createElement leaves no extra stub bytes", -32, 32, MB.delta(created, base, "stubBytes"));
+  MB.expectRange("object count returns to baseline after removal", -2, 2, MB.delta(deleted, base, "objects"));
+  MB.expectRange("object bytes return to baseline after removal", -128, 128, MB.delta(deleted, base, "objectBytes"));
+  MB.expectRange("stub count returns to baseline after removal", 0, 0, MB.delta(deleted, base, "stubs"));
+  MB.expectRange("stub bytes return to baseline after removal", 0, 0, MB.delta(deleted, base, "stubBytes"));
+
+  MB.finish("02-create-element");
+</script>
+</body>
+</html>

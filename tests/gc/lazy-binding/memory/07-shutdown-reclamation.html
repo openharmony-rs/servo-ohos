@@ -1,0 +1,43 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Lazy binding reclamation at shutdown</title>
+<div id="host"></div>
+<script src="mb.js"></script>
+<script>
+  const runtime = window.runtime;
+  const host = document.getElementById("host");
+  const nodeCount = 256;
+
+  function populate(count) {
+    host.insertAdjacentHTML("beforeend", "<div></div>".repeat(count));
+    for (let i = 0; i < count; i++) {
+      host.appendChild(document.createElement("span"));
+    }
+  }
+
+  function clear() {
+    host.replaceChildren();
+    // Update layout so it releases references to the removed subtree.
+    void host.offsetWidth;
+  }
+
+  window.addEventListener("load", () => {
+    populate(1);
+    clear();
+    // Initialize console logging before the baseline.
+    console.log("shutdown reclamation warm-up");
+    setTimeout(() => {
+      runtime.drain_pool_gc();
+      runtime.memory_stats(); // Baseline after exercising both allocation paths.
+      populate(nodeCount);
+      runtime.memory_stats(); // Live parser stubs and materialized JSObjects.
+      clear();
+
+      // Parser bookkeeping can stay rooted until the next task.
+      setTimeout(() => {
+        runtime.drain_pool_gc();
+        MB.finish("07-shutdown-reclamation"); // finish will call runtime.memory_stats()
+      }, 100);
+    }, 100);
+  });
+</script>

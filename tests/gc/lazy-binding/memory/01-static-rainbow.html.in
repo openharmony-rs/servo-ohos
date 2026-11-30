@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>what</title>
+    <style>
+        div {
+            padding: 12px;
+        }
+
+        div.a { background-color: red; }
+        div.b { background-color: orange; }
+        div.c { background-color: yellow; }
+        div.d { background-color: green; }
+        div.e { background-color: blue; }
+        div.f { background-color: indigo; }
+        div.g { background-color: purple; }
+    </style>
+</head>
+<body>
+    <div class="a"><div class="b"><div class="c"><div class="d"><div class="e"><div class="f"><div class="g"></div></div></div></div></div></div></div>
+    <script src="mb.js"></script>
+    <script>
+      // Sample the parser-created elements before JavaScript accesses any DOM nodes.
+      var snapshot = MB.record();
+      MB.counts(snapshot);
+      MB.expectRange("one stub per static element", 120960, 140000, snapshot.stubs);
+      console.info("JSObject count:", snapshot.objects);
+      MB.expectTrue("DOM stub count exceeds 50 times the JSObject count", snapshot.objects * 50 < snapshot.stubs);
+      MB.expect("32 bytes per stub", snapshot.stubs * 32, snapshot.stubBytes);
+      MB.expect("64 bytes per JSObject", snapshot.objects * 64, snapshot.objectBytes);
+      MB.finish("01-static-rainbow");
+    </script>
+</body>
+</html>
