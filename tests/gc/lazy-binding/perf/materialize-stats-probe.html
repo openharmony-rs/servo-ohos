@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>QuickJS materialize_stats probe</title>
+<script>
+  try {
+    const helper = window.runtime;
+    if (helper === undefined) {
+      console.log("[INFO] window.runtime is unavailable");
+    } else if (typeof helper.materialize_count !== "function") {
+      console.log("[FAIL] runtime.materialize_count is unavailable");
+    } else if (helper.materialize_count() === undefined) {
+      console.log("[PASS] materialize_stats is disabled");
+    } else {
+      console.log("[FAIL] materialize_stats is enabled");
+    }
+  } finally {
+    window.close();
+  }
+</script>

@@ -160,6 +160,15 @@ those scripts (they need network access). `check_stack.py` runs each with
 134. `wpt: Let fetch-cannot-overwhelm-system wait for its requests to a small file` — B · CI · watch: -
 135. `docs: record patches 131 to 135 in the stack manifest` — B · none · watch: -
 
+136. `script: Lazily bind DOM objects on QuickJS` — C · CI · watch: -
+137. `tests: Cover QuickJS lazy binding and DOM reclamation` — C · none · watch: -
+138. `tests: Measure QuickJS DOM memory and shutdown reclamation` — C · none · watch: -
+139. `script: Gate lazy binding counters and inline reflector checks` — C · none · watch: -
+140. `script: Create JS objects directly for synchronous NewObject bindings` — C · none · watch: -
+141. `tests: Add lazy-binding performance benchmarks and profiles` — C · none · watch: -
+142. `quickjs: Pin the inline DOM stub check` — C · none · watch: -
+143. `docs: Archive the lazy-binding performance patch stack` — B · none · watch: -
+
 ## Sync log
 
 One entry per sync, newest first. Records the upstream range and every

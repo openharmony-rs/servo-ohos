@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html>
+<body>
+<span id="s"></span>
+<script src="lb.js"></script>
+<script>
+  var doc = document;
+  window.runtime.reset_materialize_stats();
+
+  // Direct allocation uses the concrete interface's canonical prototype.
+  // The declared return type of createElement is Element.
+  var div = doc.createElement("div");
+  LB.expect(
+    "createElement allocates its result without materialization",
+    0,
+    window.runtime.materialize_count()
+  );
+  LB.expectTrue(
+    "created div uses HTMLDivElement.prototype",
+    Object.getPrototypeOf(div) === HTMLDivElement.prototype
+  );
+  LB.expectTrue("created div is an HTMLDivElement", div instanceof HTMLDivElement);
+  LB.expectTrue("created div is an Element", div instanceof Element);
+
+  // getElementById is declared to return Element, but the stub records
+  // HTMLSpanElement; materialization must pick the latter.
+  var span = doc.getElementById("s");
+  LB.expect(
+    "getElementById materializes the parser-created span",
+    1,
+    window.runtime.materialize_count()
+  );
+  LB.expectTrue(
+    "getElementById result uses its actual interface prototype",
+    Object.getPrototypeOf(span) === HTMLSpanElement.prototype
+  );
+  LB.expectTrue("materialized span is an HTMLSpanElement", span instanceof HTMLSpanElement);
+
+  void div;
+  void span;
+  LB.finish("08-prototype-identity");
+</script>
+</body>
+</html>

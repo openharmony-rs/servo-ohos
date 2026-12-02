@@ -1,0 +1,1615 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Qingwei Li <lqw332664203@mail.ustc.edu.cn>
+Date: Mon, 30 Nov 2026 13:03:03 +0800
+Subject: [PATCH] tests: Cover QuickJS lazy binding and DOM reclamation
+
+Exercise wrapper materialization, realm and proxy behavior, garbage collection, and the runtime helper preference. Include a DOM microbenchmark.
+
+Validation: Test by running bash tests/gc/lazy-binding/functional/run.sh and bash tests/gc/lazy-binding/runtime/run.sh against a QuickJS release build.
+AI-assisted: Earlier agent work assisted test development. Codex consolidated the fixtures.
+Signed-off-by: Qingwei Li <lqw332664203@mail.ustc.edu.cn>
+---
+ .../lazy-binding/functional/01-document.html  |  41 +++++++
+ .../functional/02-create-element.html         |  38 +++++++
+ .../functional/03-get-element-by-id.html      |  48 ++++++++
+ .../functional/04-nodelist-proxy.html         |  80 ++++++++++++++
+ .../functional/05-conversion-idempotent.html  |  74 +++++++++++++
+ .../functional/06-inline-handler.html         |  47 ++++++++
+ .../functional/07-custom-element.html         |  30 +++++
+ .../functional/08-prototype-identity.html     |  47 ++++++++
+ .../functional/09-legacy-unforgeable.html     |  33 ++++++
+ .../functional/10-window-accessor.html        |  71 ++++++++++++
+ .../functional/11-given-proto.html            |  66 +++++++++++
+ .../functional/12-materialize-gc.html         |  26 +++++
+ .../13-same-call-materialize-gc.html          |  47 ++++++++
+ .../functional/14-materialized-stub-gc.html   |  56 ++++++++++
+ .../15-detached-subtree-stub-gc.html          |  56 ++++++++++
+ .../16-innerhtml-clear-stub-gc.html           |  52 +++++++++
+ ...ialized-root-detached-subtree-stub-gc.html |  68 ++++++++++++
+ ...rialized-children-detached-subtree-gc.html |  77 +++++++++++++
+ .../functional/19-memory-usage.html           | 103 ++++++++++++++++++
+ tests/gc/lazy-binding/functional/lb.js        |  62 +++++++++++
+ tests/gc/lazy-binding/functional/run.sh       | 100 +++++++++++++++++
+ .../lazy-binding/runtime/prefs-disabled.html  |  27 +++++
+ tests/gc/lazy-binding/runtime/prefs.json      |   3 +
+ tests/gc/lazy-binding/runtime/run.sh          |  96 ++++++++++++++++
+ tests/html/dom-microbenchmark.html            |  54 +++++++++
+ 25 files changed, 1402 insertions(+)
+ create mode 100644 tests/gc/lazy-binding/functional/01-document.html
+ create mode 100644 tests/gc/lazy-binding/functional/02-create-element.html
+ create mode 100644 tests/gc/lazy-binding/functional/03-get-element-by-id.html
+ create mode 100644 tests/gc/lazy-binding/functional/04-nodelist-proxy.html
+ create mode 100644 tests/gc/lazy-binding/functional/05-conversion-idempotent.html
+ create mode 100644 tests/gc/lazy-binding/functional/06-inline-handler.html
+ create mode 100644 tests/gc/lazy-binding/functional/07-custom-element.html
+ create mode 100644 tests/gc/lazy-binding/functional/08-prototype-identity.html
+ create mode 100644 tests/gc/lazy-binding/functional/09-legacy-unforgeable.html
+ create mode 100644 tests/gc/lazy-binding/functional/10-window-accessor.html
+ create mode 100644 tests/gc/lazy-binding/functional/11-given-proto.html
+ create mode 100644 tests/gc/lazy-binding/functional/12-materialize-gc.html
+ create mode 100644 tests/gc/lazy-binding/functional/13-same-call-materialize-gc.html
+ create mode 100644 tests/gc/lazy-binding/functional/14-materialized-stub-gc.html
+ create mode 100644 tests/gc/lazy-binding/functional/15-detached-subtree-stub-gc.html
+ create mode 100644 tests/gc/lazy-binding/functional/16-innerhtml-clear-stub-gc.html
+ create mode 100644 tests/gc/lazy-binding/functional/17-materialized-root-detached-subtree-stub-gc.html
+ create mode 100644 tests/gc/lazy-binding/functional/18-materialized-children-detached-subtree-gc.html
+ create mode 100644 tests/gc/lazy-binding/functional/19-memory-usage.html
+ create mode 100644 tests/gc/lazy-binding/functional/lb.js
+ create mode 100755 tests/gc/lazy-binding/functional/run.sh
+ create mode 100644 tests/gc/lazy-binding/runtime/prefs-disabled.html
+ create mode 100644 tests/gc/lazy-binding/runtime/prefs.json
+ create mode 100755 tests/gc/lazy-binding/runtime/run.sh
+ create mode 100644 tests/html/dom-microbenchmark.html
+
+diff --git a/tests/gc/lazy-binding/functional/01-document.html b/tests/gc/lazy-binding/functional/01-document.html
+new file mode 100644
+index 00000000000..0c18e926f88
+--- /dev/null
++++ b/tests/gc/lazy-binding/functional/01-document.html
+@@ -0,0 +1,41 @@
++<!DOCTYPE html>
++<html>
++<body>
++<script src="lb.js"></script>
++<script>
++  // `Document` has a named getter (Document.webidl), so the bindings mark it as
++  // a proxy (`descriptor.proxy = true`). Like Window, NodeList and
++  // HTMLCollection it is a real object from the start and never goes through
++  // the JSDomStub/materialize path.
++  var runtime = window.runtime;
++  runtime.reset_materialize_stats();
++  var before = runtime.materialize_count();
++  void document;
++  LB.expect(
++    "document is a named-properties proxy and is not lazy",
++    0,
++    runtime.materialize_count() - before
++  );
++
++  // `documentElement` is an ordinary Element, so it is lazy.
++  runtime.reset_materialize_stats();
++  var html1 = document.documentElement;
++  LB.expect(
++    "documentElement materializes on its first access",
++    1,
++    runtime.materialize_count()
++  );
++
++  var html2 = document.documentElement;
++  LB.expect(
++    "documentElement does not rematerialize",
++    0,
++    runtime.materialize_count() - 1
++  );
++
++  void html1;
++  void html2;
++  LB.finish("01-document");
++</script>
++</body>
++</html>
+diff --git a/tests/gc/lazy-binding/functional/02-create-element.html b/tests/gc/lazy-binding/functional/02-create-element.html
+new file mode 100644
+index 00000000000..d28e31bcd6e
+--- /dev/null
++++ b/tests/gc/lazy-binding/functional/02-create-element.html
+@@ -0,0 +1,38 @@
++<!DOCTYPE html>
++<html>
++<body>
++<script src="lb.js"></script>
++<script>
++  // Warm-up: `document` materializes itself the first time it is handed to JS.
++  // Reset afterwards so the first measured delta only covers createElement.
++  var doc = document;
++  window.runtime.reset_materialize_stats();
++
++  var div1 = doc.createElement("div");
++  LB.expect(
++    "createElement materializes its result",
++    1,
++    window.runtime.materialize_count()
++  );
++
++  var div2 = doc.createElement("div");
++  LB.expect(
++    "each createElement result materializes separately",
++    1,
++    window.runtime.materialize_count() - 1
++  );
++
++  // Reading properties of an already materialized element does not rematerialize.
++  void div1.id;
++  LB.expect(
++    "reading properties of a materialized element does not rematerialize",
++    0,
++    window.runtime.materialize_count() - 2
++  );
++
++  void div1;
++  void div2;
++  LB.finish("02-create-element");
++</script>
++</body>
++</html>
+diff --git a/tests/gc/lazy-binding/functional/03-get-element-by-id.html b/tests/gc/lazy-binding/functional/03-get-element-by-id.html
+new file mode 100644
+index 00000000000..270dd78a052
+--- /dev/null
++++ b/tests/gc/lazy-binding/functional/03-get-element-by-id.html
+@@ -0,0 +1,48 @@
++<!DOCTYPE html>
++<html>
++<body>
++<div id="x"></div>
++<span id="y"></span>
++<script src="lb.js"></script>
++<script>
++  // Warm-up: Document itself is lazy too.
++  var doc = document;
++  window.runtime.reset_materialize_stats();
++
++  // Parser-created nodes stay stubs until JS first receives them.
++  var x1 = doc.getElementById("x");
++  LB.expect(
++    "getElementById materializes a parser-created node on first handoff",
++    1,
++    window.runtime.materialize_count()
++  );
++
++  var x2 = doc.getElementById("x");
++  LB.expect(
++    "getElementById of the same node does not rematerialize",
++    0,
++    window.runtime.materialize_count() - 1
++  );
++
++  var y = doc.getElementById("y");
++  LB.expect(
++    "getElementById materializes each distinct node once",
++    1,
++    window.runtime.materialize_count() - 1
++  );
++
++  var missing = doc.getElementById("does-not-exist");
++  LB.expect(
++    "getElementById of a missing node changes nothing",
++    0,
++    window.runtime.materialize_count() - 2
++  );
++  LB.expectTrue("missing lookup returns null", missing === null);
++
++  void x1;
++  void x2;
++  void y;
++  LB.finish("03-get-element-by-id");
++</script>
++</body>
++</html>
+diff --git a/tests/gc/lazy-binding/functional/04-nodelist-proxy.html b/tests/gc/lazy-binding/functional/04-nodelist-proxy.html
+new file mode 100644
+index 00000000000..e012febf999
+--- /dev/null
++++ b/tests/gc/lazy-binding/functional/04-nodelist-proxy.html
+@@ -0,0 +1,80 @@
++<!DOCTYPE html>
++<html>
++<body>
++<div id="a"></div>
++<div id="b"></div>
++<div id="c"></div>
++<script src="lb.js"></script>
++<script>
++  // Warm-up: Document itself is lazy too.
++  var doc = document;
++  window.runtime.reset_materialize_stats();
++
++  // NodeList/HTMLCollection are proxies: wrap() never creates a stub for them,
++  // so neither the collection nor its length is a materialization.
++  var list = doc.querySelectorAll("div");
++  LB.expect(
++    "querySelectorAll returns a proxy and materializes nothing",
++    0,
++    window.runtime.materialize_count()
++  );
++  void list.length;
++  LB.expect(
++    "reading NodeList.length materializes nothing",
++    0,
++    window.runtime.materialize_count()
++  );
++
++  // Only the elements pulled out of the collection are handed to JS.
++  var first = list[0];
++  LB.expect(
++    "indexing a NodeList materializes that element",
++    1,
++    window.runtime.materialize_count()
++  );
++
++  var firstAgain = list[0];
++  LB.expect(
++    "indexing the same element again does not rematerialize",
++    0,
++    window.runtime.materialize_count() - 1
++  );
++
++  var second = list[1];
++  LB.expect(
++    "indexing a different element materializes it",
++    1,
++    window.runtime.materialize_count() - 1
++  );
++
++  var collection = doc.getElementsByTagName("div");
++  LB.expect(
++    "getElementsByTagName returns a proxy and materializes nothing",
++    0,
++    window.runtime.materialize_count() - 2
++  );
++
++  var third = collection[2];
++  LB.expect(
++    "indexing an HTMLCollection materializes that element",
++    1,
++    window.runtime.materialize_count() - 2
++  );
++
++  // The global Window is a WindowProxy, not a lazy DOM stub.
++  var win = window;
++  LB.expect(
++    "window is a proxy and materializes nothing",
++    0,
++    window.runtime.materialize_count() - 3
++  );
++  LB.expectTrue("window is the global proxy", win === window);
++
++  void first;
++  void firstAgain;
++  void second;
++  void third;
++  LB.finish("04-nodelist-proxy");
++</script>
++</body>
++</html>
+diff --git a/tests/gc/lazy-binding/functional/05-conversion-idempotent.html b/tests/gc/lazy-binding/functional/05-conversion-idempotent.html
+new file mode 100644
+index 00000000000..d13e02cb991
+--- /dev/null
++++ b/tests/gc/lazy-binding/functional/05-conversion-idempotent.html
+@@ -0,0 +1,74 @@
++<!DOCTYPE html>
++<html>
++<body>
++<script src="lb.js"></script>
++<script>
++  // Warm-up: Document and body are lazy objects of their own.
++  //
++  // `window` is a Rust accessor returning a WindowProxy (Window.webidl:9), so
++  // every evaluation re-enters the generic to_jsval conversion and counts one
++  // `materialize_calls` entry; the proxy never populates the materialize cache,
++  // so `materialize_count` does not change. Cache `runtime` so that measuring
++  // the counters does not itself evaluate `window`.
++  var doc = document;
++  var runtime = window.runtime;
++  var body = doc.body;
++  runtime.reset_materialize_stats();
++
++  var el = doc.createElement("div");
++  LB.expect(
++    "createElement materializes its result",
++    1,
++    runtime.materialize_count()
++  );
++
++  // Returning a DOM object from a native API converts it to a JS value again.
++  // The conversion calls materialize_if_needed (so `calls` grows), but the
++  // element is already materialized (so `materialized` does not).
++  var materialized = runtime.materialize_count();
++  var calls = runtime.materialize_calls();
++  var returned = body.appendChild(el);
++  LB.expect(
++    "appendChild's return value does not rematerialize the element",
++    0,
++    runtime.materialize_count() - materialized
++  );
++  LB.expectTrue(
++    "appendChild's return value still goes through materialize_if_needed",
++    runtime.materialize_calls() > calls
++  );
++  LB.expectTrue("appendChild returns the same element", returned === el);
++
++  // Plain JS references are not conversions at all.
++  calls = runtime.materialize_calls();
++  var alias = el;
++  var holder = { el: el };
++  holder.el = el;
++  LB.expect(
++    "plain JS references do not call materialize_if_needed",
++    0,
++    runtime.materialize_calls() - calls
++  );
++
++  // Resolving a proxy DOM object (WindowProxy, Document, NodeList, ...) is a
++  // conversion too: it enters materialize_if_needed but never materializes.
++  calls = runtime.materialize_calls();
++  materialized = runtime.materialize_count();
++  void window;
++  LB.expect(
++    "resolving window enters materialize_if_needed",
++    1,
++    runtime.materialize_calls() - calls
++  );
++  LB.expect(
++    "resolving window does not materialize anything",
++    0,
++    runtime.materialize_count() - materialized
++  );
++
++  void alias;
++  void holder;
++  LB.finish("05-conversion-idempotent");
++</script>
++</body>
++</html>
+diff --git a/tests/gc/lazy-binding/functional/06-inline-handler.html b/tests/gc/lazy-binding/functional/06-inline-handler.html
+new file mode 100644
+index 00000000000..1ba1b1521b5
+--- /dev/null
++++ b/tests/gc/lazy-binding/functional/06-inline-handler.html
+@@ -0,0 +1,47 @@
++<!DOCTYPE html>
++<html>
++<head>
++<script src="lb.js"></script>
++<script>
++  // Reset before the body is parsed. Nothing below references <body>, so it is
++  // still a stub when the inline handler runs at the load event.
++  window.runtime.reset_materialize_stats();
++</script>
++</head>
++<!--
++  Dispatching an event with an inline handler hands the Event object to JS for
++  the first time, which materializes the Event. The handler's target element is
++  put into the compiled function's scope chain, but that does not hand it to
++  JS: <body> stays a stub until JS actually receives it.
++-->
++<body onload="onBodyLoad(event)">
++<script>
++  function onBodyLoad(event) {
++    var runtime = window.runtime;
++    var afterDispatch = runtime.materialize_count();
++    LB.expect(
++      "dispatching an event with an inline handler materializes the event",
++      1,
++      afterDispatch
++    );
++    LB.expectTrue("the dispatched event is trusted", event.isTrusted === true);
++    LB.expectTrue(
++      "LegacyUnforgeable event.isTrusted is readable on the materialized event",
++      "isTrusted" in event
++    );
++
++    // Compiling the handler did not hand the target element to JS.
++    var body = document.body;
++    LB.expect(
++      "the handler target stays a stub until JS receives it",
++      1,
++      runtime.materialize_count() - afterDispatch
++    );
++
++    void body;
++    void event;
++    LB.finish("06-inline-handler");
++  }
++</script>
++</body>
++</html>
+diff --git a/tests/gc/lazy-binding/functional/07-custom-element.html b/tests/gc/lazy-binding/functional/07-custom-element.html
+new file mode 100644
+index 00000000000..a6a6e73490c
+--- /dev/null
++++ b/tests/gc/lazy-binding/functional/07-custom-element.html
+@@ -0,0 +1,30 @@
++<!DOCTYPE html>
++<html>
++<head>
++<script src="lb.js"></script>
++<script>
++  // The parser creates and upgrades <my-el> below without ever handing it to
++  // JS, so the first handoff is the custom element upgrade itself: invoking
++  // the constructor requires the element's JS wrapper.
++  class MyElement extends HTMLElement {
++    constructor() {
++      super();
++      LB.expect(
++        "upgrading a parser-created custom element materializes it once",
++        1,
++        window.runtime.materialize_count()
++      );
++      LB.expectTrue("constructor's this is the custom element", this instanceof MyElement);
++    }
++  }
++  customElements.define("my-element", MyElement);
++  window.runtime.reset_materialize_stats();
++</script>
++</head>
++<body>
++<my-element></my-element>
++<script>
++  LB.finish("07-custom-element");
++</script>
++</body>
++</html>
+diff --git a/tests/gc/lazy-binding/functional/08-prototype-identity.html b/tests/gc/lazy-binding/functional/08-prototype-identity.html
+new file mode 100644
+index 00000000000..c078f24c476
+--- /dev/null
++++ b/tests/gc/lazy-binding/functional/08-prototype-identity.html
+@@ -0,0 +1,47 @@
++<!DOCTYPE html>
++<html>
++<body>
++<span id="s"></span>
++<script src="lb.js"></script>
++<script>
++  // Warm-up: Document itself is lazy too.
++  var doc = document;
++  window.runtime.reset_materialize_stats();
++
++  // The materialized object must be created with the class and realm recorded
++  // on the stub (the object's actual interface), and with that interface's
++  // canonical prototype -- not with a prototype of the static type it was
++  // handled as.
++  var div = doc.createElement("div");
++  LB.expect(
++    "createElement materializes its result",
++    1,
++    window.runtime.materialize_count()
++  );
++  LB.expectTrue(
++    "materialized div uses HTMLDivElement.prototype",
++    Object.getPrototypeOf(div) === HTMLDivElement.prototype
++  );
++  LB.expectTrue("materialized div is an HTMLDivElement", div instanceof HTMLDivElement);
++  LB.expectTrue("materialized div is an Element", div instanceof Element);
++
++  // getElementById is declared to return Element, but the stub records
++  // HTMLSpanElement; materialization must pick the latter.
++  var span = doc.getElementById("s");
++  LB.expect(
++    "getElementById materializes the parser-created span",
++    1,
++    window.runtime.materialize_count() - 1
++  );
++  LB.expectTrue(
++    "getElementById result uses its actual interface prototype",
++    Object.getPrototypeOf(span) === HTMLSpanElement.prototype
++  );
++  LB.expectTrue("materialized span is an HTMLSpanElement", span instanceof HTMLSpanElement);
++
++  void div;
++  void span;
++  LB.finish("08-prototype-identity");
++</script>
++</body>
++</html>
+diff --git a/tests/gc/lazy-binding/functional/09-legacy-unforgeable.html b/tests/gc/lazy-binding/functional/09-legacy-unforgeable.html
+new file mode 100644
+index 00000000000..058599ffb33
+--- /dev/null
++++ b/tests/gc/lazy-binding/functional/09-legacy-unforgeable.html
+@@ -0,0 +1,33 @@
++<!DOCTYPE html>
++<html>
++<body>
++<script src="lb.js"></script>
++<script>
++  // Warm-up: Document itself is lazy too.
++  var doc = document;
++  window.runtime.reset_materialize_stats();
++
++  // `Event.isTrusted` is [LegacyUnforgeable]: it lives on the interface's
++  // unforgeable holder, not on the prototype. Materialization copies those
++  // properties onto the new instance; if it did not, the property would be
++  // missing from the object.
++  var event = new Event("test");
++  LB.expect(
++    "constructing an Event materializes it",
++    0,
++    window.runtime.materialize_count()
++  );
++  LB.expectTrue(
++    "LegacyUnforgeable isTrusted was copied onto the materialized instance",
++    event.isTrusted === false
++  );
++  LB.expectTrue(
++    "isTrusted is an own property after materialization",
++    Object.prototype.hasOwnProperty.call(event, "isTrusted")
++  );
++
++  void event;
++  LB.finish("09-legacy-unforgeable");
++</script>
++</body>
++</html>
+diff --git a/tests/gc/lazy-binding/functional/10-window-accessor.html b/tests/gc/lazy-binding/functional/10-window-accessor.html
+new file mode 100644
+index 00000000000..06be915ccaa
+--- /dev/null
++++ b/tests/gc/lazy-binding/functional/10-window-accessor.html
+@@ -0,0 +1,71 @@
++<!DOCTYPE html>
++<html>
++<body>
++<script src="lb.js"></script>
++<script>
++  // `window` is a Rust accessor returning a WindowProxy (Window.webidl:9), and
++  // `document` is a Rust accessor on Window as well. Every evaluation re-enters
++  // the bindings' generic to_jsval conversion, which calls
++  // `materialize_if_needed`. Both return proxies, whose materialize cache is
++  // always None, so `materialize_calls` grows while `materialize_count` does
++  // not. This is why call-delta measurements cache `window.runtime` first.
++  var runtime = window.runtime;
++  runtime.reset_materialize_stats();
++
++  var calls = runtime.materialize_calls();
++  var materialized = runtime.materialize_count();
++  void window;
++  LB.expect(
++    "evaluating window adds one materialize call",
++    1,
++    runtime.materialize_calls() - calls
++  );
++  LB.expect(
++    "evaluating window materializes nothing",
++    0,
++    runtime.materialize_count() - materialized
++  );
++
++  // The accessor runs on every evaluation: two evaluations, two calls.
++  calls = runtime.materialize_calls();
++  void window;
++  void window;
++  LB.expect(
++    "each evaluation of window adds another call",
++    2,
++    runtime.materialize_calls() - calls
++  );
++
++  // `window.document` evaluates two accessors: `window`, then `document`.
++  // Both are proxies, so it adds two calls and still materializes nothing.
++  calls = runtime.materialize_calls();
++  materialized = runtime.materialize_count();
++  var doc1 = window.document;
++  LB.expect(
++    "window.document adds a call for each accessor",
++    2,
++    runtime.materialize_calls() - calls
++  );
++  LB.expect(
++    "window.document materializes nothing",
++    0,
++    runtime.materialize_count() - materialized
++  );
++
++  // The getters re-run, but the reflectors still point at the same JS objects,
++  // so the call count grows while object identity stays stable.
++  calls = runtime.materialize_calls();
++  var doc2 = window.document;
++  LB.expect(
++    "repeated window.document adds the same calls again",
++    2,
++    runtime.materialize_calls() - calls
++  );
++  LB.expectTrue("window.document returns the same object", doc1 === doc2);
++
++  void doc1;
++  void doc2;
++  LB.finish("10-window-accessor");
++</script>
++</body>
++</html>
+diff --git a/tests/gc/lazy-binding/functional/11-given-proto.html b/tests/gc/lazy-binding/functional/11-given-proto.html
+new file mode 100644
+index 00000000000..40ed641dd19
+--- /dev/null
++++ b/tests/gc/lazy-binding/functional/11-given-proto.html
+@@ -0,0 +1,66 @@
++<!DOCTYPE html>
++<html>
++<body>
++<script src="lb.js"></script>
++<script>
++  // Warm-up: Document itself is lazy too.
++  var doc = document;
++  window.runtime.reset_materialize_stats();
++
++  // A subclassed DOM constructor must get `new.target.prototype`, but a
++  // JSDomStub can only be materialized with the interface's canonical
++  // prototype. Such objects are therefore created eagerly as real JSObjects:
++  // they never materialize and do not count.
++  class MyEvent extends Event {}
++  var event = new MyEvent("subclass");
++
++  LB.expect(
++    "subclassed Event is created eagerly (no materialization)",
++    0,
++    window.runtime.materialize_count()
++  );
++  LB.expectTrue(
++    "subclassed Event uses the subclass prototype",
++    Object.getPrototypeOf(event) === MyEvent.prototype
++  );
++  LB.expectTrue("subclassed Event is a MyEvent", event instanceof MyEvent);
++  LB.expectTrue("subclassed Event is an Event", event instanceof Event);
++  LB.expectTrue("subclassed Event kept its type", event.type === "subclass");
++
++  // The eager path must still copy [LegacyUnforgeable] members from the
++  // interface's canonical prototype holder.
++  LB.expectTrue(
++    "LegacyUnforgeable isTrusted was copied onto the eager instance",
++    event.isTrusted === false
++  );
++  LB.expectTrue(
++    "isTrusted is an own property of the eager instance",
++    Object.prototype.hasOwnProperty.call(event, "isTrusted")
++  );
++
++  // An explicit newTarget (Reflect.construct) takes the same path.
++  function Target() {}
++  Target.prototype = Object.create(Event.prototype);
++  var reflected = Reflect.construct(Event, ["reflected"], Target);
++
++  LB.expect(
++    "Reflect.construct with a custom newTarget is created eagerly",
++    0,
++    window.runtime.materialize_count()
++  );
++  LB.expectTrue(
++    "Reflect.construct instance uses newTarget.prototype",
++    Object.getPrototypeOf(reflected) === Target.prototype
++  );
++  LB.expectTrue("Reflect.construct instance is an Event", reflected instanceof Event);
++  LB.expectTrue(
++    "LegacyUnforgeable isTrusted was copied onto the Reflect.construct instance",
++    reflected.isTrusted === false
++  );
++
++  void event;
++  void reflected;
++  LB.finish("11-given-proto");
++</script>
++</body>
++</html>
+diff --git a/tests/gc/lazy-binding/functional/12-materialize-gc.html b/tests/gc/lazy-binding/functional/12-materialize-gc.html
+new file mode 100644
+index 00000000000..2f0d564769b
+--- /dev/null
++++ b/tests/gc/lazy-binding/functional/12-materialize-gc.html
+@@ -0,0 +1,26 @@
++<!DOCTYPE html>
++<html>
++<body>
++<script src="lb.js"></script>
++<script>
++  // Materialization transfers the stub's Rust/JS references to the new JSObject and releases the
++  // stub's own counts. If the new object is over-retained, a detached element stays alive forever.
++  var runtime = window.runtime;
++  var element = document.createElement("div");
++  var weak = new WeakRef(element);
++
++  runtime.drain_pool();
++  LB.expectTrue("materialized element is initially alive", weak.deref() === element);
++
++  element = null;
++  runtime.drain_pool_gc();
++
++  // A WeakRef keeps its target alive until the end of the job that read it. Collect in a later job.
++  window.setTimeout(function () {
++    runtime.drain_pool_gc();
++    LB.expectTrue("materialized element is collectable", weak.deref() === undefined);
++    LB.finish("12-materialize-gc");
++  }, 0);
++</script>
++</body>
++</html>
+diff --git a/tests/gc/lazy-binding/functional/13-same-call-materialize-gc.html b/tests/gc/lazy-binding/functional/13-same-call-materialize-gc.html
+new file mode 100644
+index 00000000000..8dbbd6b7b7b
+--- /dev/null
++++ b/tests/gc/lazy-binding/functional/13-same-call-materialize-gc.html
+@@ -0,0 +1,47 @@
++<!DOCTYPE html>
++<html>
++<body>
++<script src="lb.js"></script>
++<script>
++  // Probe objects that are materialized during the native call that creates them.
++  // createElement returns a JSDomStub that is converted to a JSObject before the native call
++  // returns, while the stub's creation-time counts are still in the autorelease pool.
++  var runtime = window.runtime;
++  var refs = [];
++  var total = 20000;
++  var sampleEvery = 100;
++
++  for (let i = 0; i < total; i++) {
++    let div = document.createElement("div");
++    if (i % sampleEvery === 0) {
++      refs.push(new WeakRef(div));
++    }
++  }
++
++  // Multiple later jobs let the pool drain and finalizers enqueue more work. WeakRef also keeps
++  // a target alive for the job that read it, so the final count must happen after another GC.
++  function collect(rounds) {
++    window.setTimeout(function () {
++      runtime.drain_pool_gc();
++      if (rounds > 0) {
++        collect(rounds - 1);
++        return;
++      }
++
++      var alive = 0;
++      for (var i = 0; i < refs.length; i++) {
++        if (refs[i].deref() !== undefined) {
++          alive++;
++        }
++      }
++
++      LB.expect("same-call materialized createElement results are collectable", 0, alive);
++      LB.expectTrue("all WeakRef probes were collected", alive === 0);
++      LB.finish("13-same-call-materialize-gc");
++    }, 0);
++  }
++
++  collect(3);
++</script>
++</body>
++</html>
+diff --git a/tests/gc/lazy-binding/functional/14-materialized-stub-gc.html b/tests/gc/lazy-binding/functional/14-materialized-stub-gc.html
+new file mode 100644
+index 00000000000..a4445362962
+--- /dev/null
++++ b/tests/gc/lazy-binding/functional/14-materialized-stub-gc.html
+@@ -0,0 +1,56 @@
++<!DOCTYPE html>
++<html>
++<body>
++<script src="lb.js"></script>
++<script>
++  // A DOM node gets a JSDomStub when it is constructed. For nodes created by the HTML parser,
++  // that stub survives until the node is handed to JS: the first conversion to a JS value
++  // materializes it into a real JSObject and retires the stub. `runtime.dom_stub_count()` walks
++  // the runtime's GC object list, so it shows the nodes' stubs disappear once they have been
++  // materialized and GC has run.
++  var runtime = window.runtime;
++  var doc = document;
++  var body = doc.body;
++  var total = 200;
++
++  // Free any stub whose pool entries predate the measurement, so the deltas below only see the
++  // stubs this page creates.
++  runtime.drain_pool_gc();
++
++  var host = doc.createElement("div");
++  body.appendChild(host);
++
++  var html = "";
++  for (var i = 0; i < total; i++) {
++    html += "<div></div>";
++  }
++
++  var before = runtime.dom_stub_count();
++  // The parser creates one JSDomStub per element without handing any of them to JS.
++  host.innerHTML = html;
++  var stubs = runtime.dom_stub_count();
++  LB.expectTrue(
++    "the parser creates at least one JSDomStub per element",
++    stubs - before >= total
++  );
++
++  // Hand every child to JS, keeping the materialized JSObjects in a JS variable. Each access
++  // replaces that node's JSDomStub with a JSObject.
++  var nodes = [];
++  var children = host.children;
++  for (var j = 0; j < children.length; j++) {
++    nodes.push(children[j]);
++  }
++
++  runtime.drain_pool_gc();
++  var after = runtime.dom_stub_count();
++  LB.expect(
++    "after GC none of the n JSDomStubs replaced by accessed nodes remains",
++    total,
++    stubs - after
++  );
++
++  LB.finish("14-materialized-stub-gc");
++</script>
++</body>
++</html>
+diff --git a/tests/gc/lazy-binding/functional/15-detached-subtree-stub-gc.html b/tests/gc/lazy-binding/functional/15-detached-subtree-stub-gc.html
+new file mode 100644
+index 00000000000..192df5ea370
+--- /dev/null
++++ b/tests/gc/lazy-binding/functional/15-detached-subtree-stub-gc.html
+@@ -0,0 +1,56 @@
++<!DOCTYPE html>
++<html>
++<body>
++<div id="host"></div>
++<script src="lb.js"></script>
++<script>
++  // The parser creates a chain of `total` nested divs and JS never touches any of them, so no
++  // stub materializes. Each div is only reachable through its parent, so the chain lives or dies
++  // as a whole: a leaked child stub would keep every ancestor alive too. The chain is detached
++  // without handing a node to JS; once layout recomputes, a single drain + GC should reclaim all
++  // `total` stubs at once.
++  var runtime = window.runtime;
++  var doc = document;
++  var total = 50;
++
++  // `getElementById` materializes the host's own stub before counting starts.
++  var host = doc.getElementById("host");
++
++  var html = "";
++  for (var i = 0; i < total; i++) {
++    html += "<div>";
++  }
++  for (var i = 0; i < total; i++) {
++    html += "</div>";
++  }
++
++  var before = runtime.dom_stub_count();
++  // `insertAdjacentHTML` hands no node to JS, unlike `createElement`.
++  host.insertAdjacentHTML("beforeend", html);
++  var attached = runtime.dom_stub_count();
++  console.log("JSDomStubs added by the parser:", attached - before);
++  LB.expectTrue(
++    "the parser creates at least one JSDomStub per never-accessed element",
++    attached - before >= total
++  );
++
++  // Detach without handing a node to JS: `replaceChildren()` returns `undefined`.
++  host.replaceChildren();
++  LB.expect("replaceChildren() leaves the host empty", 0, host.childNodes.length);
++
++  // Layout keeps the detached nodes alive until it recomputes, so give it a chance first.
++  window.setTimeout(() => {
++    runtime.drain_pool_gc();
++    var after = runtime.dom_stub_count();
++    console.log("stubs: insert=" + attached + " after gc=" + after);
++
++    var collected = attached - after;
++    LB.expectTrue(
++      "QuickJS GC reclaims the stubs of the detached, never-accessed subtree. [" + total + ", " + total +" + 5) stubs are reclaimed",
++      collected >= total && collected < total + 5
++    );
++    LB.finish("15-detached-subtree-stub-gc");
++  }, 100)
++</script>
++</body>
++</html>
+diff --git a/tests/gc/lazy-binding/functional/16-innerhtml-clear-stub-gc.html b/tests/gc/lazy-binding/functional/16-innerhtml-clear-stub-gc.html
+new file mode 100644
+index 00000000000..01997c38e87
+--- /dev/null
++++ b/tests/gc/lazy-binding/functional/16-innerhtml-clear-stub-gc.html
+@@ -0,0 +1,52 @@
++<!DOCTYPE html>
++<html>
++<body>
++<div id="host"></div>
++<script src="lb.js"></script>
++<script>
++  // Same check as 15-detached-subtree-stub-gc.html, detaching with `innerHTML = ""` instead of
++  // `replaceChildren()`: the parser creates a chain of `total` nested divs that JS never touches,
++  // so no stub materializes and each div is only reachable through its parent. The chain can only
++  // be reclaimed as a whole, so reclamation of all `total` stubs proves none of them leaked.
++  // (The fragment parser also leaves its own root/fragment stubs behind; those are unrelated
++  // to the subtree, so they are excluded by comparing against `attached`.)
++  var runtime = window.runtime;
++  // `getElementById` materializes the host's own stub before counting starts.
++  var host = document.getElementById("host");
++
++  runtime.drain_pool_gc(); // reclaim the stub replaced when the host materialized
++  var before = runtime.dom_stub_count();
++  var total = 50;
++  var html = "";
++  for (var i = 0; i < total; i++) {
++    html += "<div>";
++  }
++  for (var i = 0; i < total; i++) {
++    html += "</div>";
++  }
++  host.innerHTML = html;
++  var attached = runtime.dom_stub_count();
++  console.log("before insert:", before, "after insert:", attached);
++  LB.expectTrue(
++    "the parser creates at least one JSDomStub per never-accessed element",
++    attached - before >= total && attached - before < total + 5
++  );
++
++  // Detach the chain. Layout still holds the nodes until it recomputes; reading offsetWidth
++  // forces that reflow, after which the nodes are unreachable and GC can free their stubs.
++  host.innerHTML = "";
++  void host.offsetWidth;
++
++  window.setTimeout(() => {
++    runtime.drain_pool_gc();
++    var after = runtime.dom_stub_count();
++    var collected = attached - after;
++    LB.expectTrue(
++      "QuickJS GC reclaims the stubs of the detached, never-accessed subtree. [" + total + ", " + total +" + 5) stubs are reclaimed",
++      collected >= total && collected < total + 5
++    );
++    LB.finish("16-innerhtml-clear-stub-gc");
++  }, 100);
++</script>
++</body>
++</html>
+diff --git a/tests/gc/lazy-binding/functional/17-materialized-root-detached-subtree-stub-gc.html b/tests/gc/lazy-binding/functional/17-materialized-root-detached-subtree-stub-gc.html
+new file mode 100644
+index 00000000000..2f3eb016615
+--- /dev/null
++++ b/tests/gc/lazy-binding/functional/17-materialized-root-detached-subtree-stub-gc.html
+@@ -0,0 +1,68 @@
++<!DOCTYPE html>
++<html>
++<body>
++<div id="host"><div id="root"><div><div><div><div><div><div></div></div></div></div></div></div></div></div>
++<script src="lb.js"></script>
++<script>
++  // The subtree is written directly in the markup: `#root` followed by a nested chain of six
++  // divs. The HTML parser creates one JSDomStub per element, and JS never looks at the six
++  // descendants, so they all stay stubs. Only the subtree root is fetched by JS
++  // (`getElementById`), which materializes `#root` and frees its stub. Once the subtree is
++  // detached and every JS handle is dropped, a reflow followed by GC must reclaim the six
++  // never-materialized descendant stubs. Since each level is only reachable through its parent,
++  // a leaked stub at any level would keep every ancestor alive too.
++  var runtime = window.runtime;
++  var doc = document; // Document is a named-properties proxy: +0
++
++  // Fetch the host first. `getElementById` materializes the node it returns, so doing it before
++  // the measurement keeps the host's own stub out of the deltas below.
++  var host = doc.getElementById("host");
++
++  runtime.reset_materialize_stats();
++  var before = runtime.dom_stub_count();
++  // This is the only node of the subtree JS ever obtains. `#root` was a stub until this call;
++  // the six nested descendants remain stubs.
++  var root = doc.getElementById("root");
++  var attached = runtime.dom_stub_count();
++  LB.expect(
++    "getElementById materializes the subtree root",
++    1,
++    runtime.materialize_count()
++  );
++
++  // Weak handle on the materialized node itself, so the page can check after GC that the subtree
++  // root was collected and not just that its stub is gone.
++  var weak = new WeakRef(root);
++
++  // Detach the subtree from the document. `removeChild` returns the removed node, which is the
++  // very same subtree root, so the return value is yet another JS reference to `#root` and must
++  // be dropped together with the `root` handle. Leaving either one alive keeps the whole
++  // subtree reachable from JavaScript and no stub can be collected.
++  var removed = host.removeChild(root);
++  removed = null;
++  root = null;
++  LB.expectTrue(
++    "root JSObject is not collected yet",
++    weak.deref() !== undefined
++  );
++
++  // Layout still holds the detached nodes until it recomputes; reading offsetWidth forces that
++  // reflow, after which the subtree is unreachable from both JS and layout.
++  void host.offsetWidth;
++
++  runtime.drain_pool_gc();
++  var after = runtime.dom_stub_count();
++  console.log("rechaimed JSDomStub count:", attached - after);
++  LB.expectTrue(
++    "QuickJS GC reclaims the six never-accessed descendant stubs of the detached nested subtree",
++    attached - after == 7 // 6 descendants + 1 root JSDomStub
++  );
++
++  LB.expectTrue(
++    "the detached subtree root DOM node JSObject is collected",
++    weak.deref() === undefined
++  );
++  LB.finish("17-materialized-root-detached-subtree-stub-gc");
++</script>
++</body>
++</html>
+diff --git a/tests/gc/lazy-binding/functional/18-materialized-children-detached-subtree-gc.html b/tests/gc/lazy-binding/functional/18-materialized-children-detached-subtree-gc.html
+new file mode 100644
+index 00000000000..a431f88dd06
+--- /dev/null
++++ b/tests/gc/lazy-binding/functional/18-materialized-children-detached-subtree-gc.html
+@@ -0,0 +1,77 @@
++<!DOCTYPE html>
++<html>
++<body>
++<div id="host"><div id="root"><div id="c1"><div id="c2"><div id="c3"><div id="c4"><div id="c5"><div id="c6"></div></div></div></div></div></div></div></div>
++<script src="lb.js"></script>
++<script>
++  // A nested subtree: `#root` -> `#c1` -> ... -> `#c6`. The parser gives every level a JSDomStub.
++  // JS fetches a few levels by id (`#c2`, `#c4`, `#c6`), which materializes only the returned
++  // nodes; their ancestors and siblings stay stubs. The subtree is then detached with
++  // `replaceChildren()`, which hands no node to JS. Once every JS handle is dropped, GC must
++  // reclaim all stubs of the subtree and collect the materialized JSObjects. Since each level is
++  // only reachable through its parent, a single leaked JSObject would keep the whole chain alive.
++  var runtime = window.runtime;
++  var doc = document; // Document is a named-properties proxy: +0
++
++  // Fetch the host first so its materialize is not part of `materialize_count()`. Its retired
++  // stub still shows up in `dom_stub_count()` until `drain_pool_gc()`; that is the extra 1 in the
++  // stub reclaim count below.
++  var host = doc.getElementById("host");
++
++  runtime.reset_materialize_stats();
++  var before = runtime.dom_stub_count();
++  // The nodes must be fetched while they are still in the document, because `getElementById`
++  // only searches the document tree. Each call materializes just the returned node, so `#root`,
++  // `#c1`, `#c3` and `#c5` remain stubs.
++  var c2 = doc.getElementById("c2");
++  var c4 = doc.getElementById("c4");
++  var c6 = doc.getElementById("c6");
++  var nodes = [c2, c4, c6];
++  var weak = [new WeakRef(c2), new WeakRef(c4), new WeakRef(c6)];
++  LB.expect(
++    "only the three fetched nodes materialize",
++    3,
++    runtime.materialize_count()
++  );
++
++  // Detach the whole subtree without handing a node to JS: `replaceChildren()` returns undefined.
++  host.replaceChildren();
++
++  // Drop every JS handle to the subtree.
++  c2 = null;
++  c4 = null;
++  c6 = null;
++  nodes = null;
++
++  // Layout keeps the detached nodes alive until it recomputes; reading offsetWidth forces that
++  // reflow, after which the subtree is unreachable from both JS and layout.
++  void host.offsetWidth;
++
++  runtime.drain_pool_gc();
++  var after = runtime.dom_stub_count();
++  console.log("stubs: before=" + before + " after=" + after);
++  // 7 stubs for the subtree nodes, plus the host's own stub: `getElementById("host")` already
++  // retired it before the measurement, but it is not released until `drain_pool_gc()`, so
++  // `before` still counts it.
++  var collected = before - after;
++  LB.expect(
++    "QuickJS GC reclaims the stubs of the detached nested subtree",
++    8,
++    collected
++  );
++
++  var alive = 0;
++  for (var i = 0; i < weak.length; i++) {
++    if (weak[i].deref() !== undefined) {
++      alive++;
++    }
++  }
++  LB.expect(
++    "the materialized nodes of the detached nested subtree are collected",
++    0,
++    alive
++  );
++  LB.finish("18-materialized-children-detached-subtree-gc");
++</script>
++</body>
++</html>
+diff --git a/tests/gc/lazy-binding/functional/19-memory-usage.html b/tests/gc/lazy-binding/functional/19-memory-usage.html
+new file mode 100644
+index 00000000000..1723f33c1e8
+--- /dev/null
++++ b/tests/gc/lazy-binding/functional/19-memory-usage.html
+@@ -0,0 +1,103 @@
++<!DOCTYPE html>
++<html>
++<body>
++<script src="lb.js"></script>
++<script>
++  // `runtime.memory_usage()` returns [objects, objectBytes, stubs, stubBytes] from a single
++  // QuickJS heap walk. This page checks the two counts across the lazy-binding boundaries:
++  //
++  //   1. the parser stamps one JSDomStub on every inserted element, while the JSObject count
++  //      stays flat (the inserted nodes are never handed to JS);
++  //   2. `getElementById` turns exactly the fetched node's stub into a JSObject;
++  //   3. detaching the subtree and collecting it reclaims the never-accessed span stubs and frees
++  //      the materialized wrapper.
++  //
++  // Stub counts are exact deltas. JSObject counts are not: `memory_usage()` itself creates
++  // JSObjects (the array it returns, plus a few engine-side objects around DOM calls), so object
++  // growth is only bounded to a small constant. The HTML fragment parser also leaves a couple of
++  // stubs behind that are unrelated to the subtree, hence the [n, n + 5) reclamation range.
++  var runtime = window.runtime;
++  var doc = document; // Document is a named-properties proxy: +0
++  var n = 10000;
++
++  // Fetch the host first. `document.body` materializes the body wrapper, which then stays out of
++  // every delta below; the initial GC releases the body's retired stub.
++  var body = doc.body;
++  runtime.drain_pool_gc();
++
++  var usage = runtime.memory_usage();
++  var baseObjects = usage[0];
++  var baseStubs = usage[2];
++  usage = null;
++
++  body.insertAdjacentHTML(
++    "beforeend",
++    "<div id=c>" + "<span></span>".repeat(n) + "</div>"
++  );
++  usage = runtime.memory_usage();
++  var insertedObjects = usage[0];
++  var insertedStubs = usage[2];
++  usage = null;
++
++  // `#c` was a stub until this call handed it to JS. Drain the pool before measuring so any
++  // deferred release from the materialization has happened.
++  var c = doc.getElementById("c");
++  runtime.drain_pool();
++  usage = runtime.memory_usage();
++  var replacedObjects = usage[0];
++  var replacedStubs = usage[2];
++  usage = null;
++
++  // Weak handle so the page can check that the materialized wrapper itself is collected, not just
++  // its stub. Created after the measurement above so it does not skew the object counts.
++  var weak = new WeakRef(c);
++
++  // `Node.remove()` returns undefined, so detaching hands no node to JS. Drop the remaining JS
++  // handle as well; either one alive would keep the subtree reachable.
++  c.remove();
++  c = null;
++
++  // Layout still holds the detached nodes until it recomputes. Reading offsetWidth forces that
++  // reflow, and the timeout lets Servo's own tasks run before the final drain + GC.
++  void body.offsetWidth;
++  window.setTimeout(function () {
++    runtime.drain_pool_gc();
++    usage = runtime.memory_usage();
++    var afterStubs = usage[2];
++    usage = null;
++
++    var insertedStubDelta = insertedStubs - baseStubs;
++    var retiredStubs = insertedStubs - replacedStubs;
++    var collectedStubs = replacedStubs - afterStubs;
++
++    LB.expectTrue(
++      "the parser creates a JSDomStub for every inserted node (" + n + " spans + the div)",
++      insertedStubDelta >= n + 1
++    );
++    LB.expectTrue(
++      "the " + n + " inserted nodes stay stubs: the JSObject count grows by a small constant",
++      insertedObjects - baseObjects >= 0 && insertedObjects - baseObjects < 10
++    );
++    LB.expect(
++      "getElementById retires exactly the fetched node's JSDomStub",
++      1,
++      retiredStubs
++    );
++    LB.expectTrue(
++      "getElementById materializes the fetched node as a JSObject (small constant growth)",
++      replacedObjects - insertedObjects >= 1 && replacedObjects - insertedObjects < 10
++    );
++    console.log("reclaimed JSDomStubs:", collectedStubs);
++    LB.expectTrue(
++      "QuickJS GC reclaims the stub of every never-accessed span in the detached subtree",
++      collectedStubs >= n && collectedStubs < n + 5
++    );
++    LB.expectTrue(
++      "the detached subtree's materialized JSObject is collected",
++      weak.deref() === undefined
++    );
++    LB.finish("19-memory-usage");
++  }, 100);
++</script>
++</body>
++</html>
+diff --git a/tests/gc/lazy-binding/functional/lb.js b/tests/gc/lazy-binding/functional/lb.js
+new file mode 100644
+index 00000000000..6fa6433eba2
+--- /dev/null
++++ b/tests/gc/lazy-binding/functional/lb.js
+@@ -0,0 +1,62 @@
++// Shared helpers for the lazy-binding tests in this directory.
++//
++// Every page loads this file with `<script src="lb.js"></script>`. It must not
++// touch `document` or any other DOM object: pages measure the first handoff of
++// those objects, so loading the helpers has to leave the counters untouched.
++
++var LB = (function () {
++  var checks = 0;
++  var failures = 0;
++
++  // Assert that `actual === expected`. Only `materialize_count()` deltas should
++  // be asserted with this; `materialize_calls()` changes with any DOM->JSValue
++  // conversion and is only useful for `calls > 0` style diagnostics.
++  function expect(name, expected, actual) {
++    checks++;
++    var ok = expected === actual;
++    if (!ok) {
++      failures++;
++    }
++    console.log(
++      (ok ? "[PASS] " : "[FAIL] ") +
++        name +
++        " (expected " +
++        expected +
++        ", got " +
++        actual +
++        ")"
++    );
++  }
++
++  function expectTrue(name, value) {
++    checks++;
++    var ok = value === true;
++    if (!ok) {
++      failures++;
++    }
++    console.log((ok ? "[PASS] " : "[FAIL] ") + name + " (got " + value + ")");
++  }
++
++  // Print the per-page summary the runner greps for, then exit. A page that
++  // throws before reaching here produces no summary and is reported as failed.
++  function finish(name) {
++    console.log(
++      (failures === 0 ? "[PASS] " : "[FAIL] ") +
++        name +
++        " (" +
++        checks +
++        " checks, " +
++        failures +
++        " failures)"
++    );
++    window.close();
++  }
++
++  window.addEventListener("error", function (event) {
++    checks++;
++    failures++;
++    console.log("[FAIL] uncaught error: " + (event.message || "unknown"));
++  });
++
++  return { expect: expect, expectTrue: expectTrue, finish: finish };
++})();
+diff --git a/tests/gc/lazy-binding/functional/run.sh b/tests/gc/lazy-binding/functional/run.sh
+new file mode 100755
+index 00000000000..4e752ebbe96
+--- /dev/null
++++ b/tests/gc/lazy-binding/functional/run.sh
+@@ -0,0 +1,100 @@
++#!/usr/bin/env bash
++
++# This Source Code Form is subject to the terms of the Mozilla Public
++# License, v. 2.0. If a copy of the MPL was not distributed with this
++# file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++# Assertions for JSDomStub -> JSObject materialization behavior.
++#
++# Usage:
++#   run.sh [--binary PATH] [--filter STR] [--timeout SECS] [--verbose]
++
++set -o errexit
++set -o nounset
++set -o pipefail
++
++SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
++REPO_ROOT=$(cd "${SCRIPT_DIR}/../../../.." && pwd)
++PREF_FILE="${REPO_ROOT}/resources/wpt-prefs.json"
++
++BINARY="${REPO_ROOT}/target/release/servoshell"
++FILTER=""
++TIMEOUT_SECS=30
++VERBOSE=0
++
++usage() {
++  sed -n '7,10p' "$0" | sed -e 's/^# \{0,1\}//' | sed '/./!d'
++}
++
++while [[ $# -gt 0 ]]; do
++  case "$1" in
++    --binary) BINARY=${2:?--binary needs a path}; shift 2 ;;
++    --binary=*) BINARY=${1#*=}; shift ;;
++    --filter) FILTER=${2:?--filter needs a string}; shift 2 ;;
++    --filter=*) FILTER=${1#*=}; shift ;;
++    --timeout) TIMEOUT_SECS=${2:?--timeout needs seconds}; shift 2 ;;
++    --timeout=*) TIMEOUT_SECS=${1#*=}; shift ;;
++    --verbose|-v) VERBOSE=1; shift ;;
++    -h|--help) usage; exit 0 ;;
++    *) echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
++  esac
++done
++
++[[ "${BINARY}" = /* ]] || BINARY="${REPO_ROOT}/${BINARY}"
++if [[ ! -x "${BINARY}" ]]; then
++  echo "error: ${BINARY} is not executable" >&2
++  exit 2
++fi
++if [[ ! -f "${PREF_FILE}" ]]; then
++  echo "error: ${PREF_FILE} is missing" >&2
++  exit 2
++fi
++
++pages=("${SCRIPT_DIR}"/*.html)
++tmpdir=$(mktemp -d)
++trap 'rm -rf "${tmpdir}"' EXIT
++
++total=0
++failed=0
++skipped=0
++
++for page in "${pages[@]}"; do
++  name=$(basename "${page}")
++  if [[ -n "${FILTER}" && "${name}" != *"${FILTER}"* ]]; then
++    skipped=$((skipped + 1))
++    continue
++  fi
++  total=$((total + 1))
++
++  log=${tmpdir}/${name%.html}.log
++  status=0
++  timeout --kill-after=5 "${TIMEOUT_SECS}s" \
++    env SERVO_LAZY_BINDING_STATS=1 "${BINARY}" -z \
++    --prefs-file "${PREF_FILE}" "file://${page}" \
++    >"${log}" 2>&1 || status=$?
++
++  failures=$(grep -c '^\[FAIL\] ' "${log}" 2>/dev/null || true)
++  summary=$(grep -c "^\[PASS\] ${name%.html} " "${log}" 2>/dev/null || true)
++
++  if [[ ${status} -eq 124 || ${status} -eq 137 ]]; then
++    echo "[FAIL] ${name} (timed out after ${TIMEOUT_SECS}s)"
++    failed=$((failed + 1))
++  elif [[ ${failures} -eq 0 && ${summary} -gt 0 ]]; then
++    echo "[PASS] ${name}"
++  else
++    echo "[FAIL] ${name} (exit ${status}, ${failures} failed checks, ${summary} summaries)"
++    failed=$((failed + 1))
++  fi
++
++  if [[ ${VERBOSE} -eq 1 || ${failures} -gt 0 || ${summary} -eq 0 ]]; then
++    sed 's/^/    /' "${log}"
++  fi
++done
++
++passed=$((total - failed))
++if [[ ${skipped} -gt 0 ]]; then
++  echo "lazy-binding functional: ${passed}/${total} pages passed (${skipped} skipped by --filter)"
++else
++  echo "lazy-binding functional: ${passed}/${total} pages passed"
++fi
++[[ ${failed} -eq 0 ]]
+diff --git a/tests/gc/lazy-binding/runtime/prefs-disabled.html b/tests/gc/lazy-binding/runtime/prefs-disabled.html
+new file mode 100644
+index 00000000000..cc7d0f33209
+--- /dev/null
++++ b/tests/gc/lazy-binding/runtime/prefs-disabled.html
+@@ -0,0 +1,27 @@
++<!DOCTYPE html>
++<html>
++<body>
++<script>
++  var checks = 0;
++  var failures = 0;
++  function expectTrue(name, value) {
++    checks++;
++    if (value !== true) failures++;
++    console.log((value === true ? "[PASS] " : "[FAIL] ") + name);
++  }
++
++  // run.sh passes prefs.json, which explicitly disables dom_testutils_enabled.
++  // SERVO_LAZY_BINDING_STATS is still set, so this checks that the environment
++  // variable alone cannot expose window.runtime.
++  expectTrue(
++    "window.runtime is undefined when dom_testutils_enabled is false",
++    typeof window.runtime === "undefined"
++  );
++  console.log(
++    (failures === 0 ? "[PASS] " : "[FAIL] ") +
++      "prefs-disabled (" + checks + " checks, " + failures + " failures)"
++  );
++  window.close();
++</script>
++</body>
++</html>
+diff --git a/tests/gc/lazy-binding/runtime/prefs.json b/tests/gc/lazy-binding/runtime/prefs.json
+new file mode 100644
+index 00000000000..ccb43e9b88f
+--- /dev/null
++++ b/tests/gc/lazy-binding/runtime/prefs.json
+@@ -0,0 +1,3 @@
++{
++  "dom_testutils_enabled": false
++}
+diff --git a/tests/gc/lazy-binding/runtime/run.sh b/tests/gc/lazy-binding/runtime/run.sh
+new file mode 100755
+index 00000000000..a7c2e456b49
+--- /dev/null
++++ b/tests/gc/lazy-binding/runtime/run.sh
+@@ -0,0 +1,96 @@
++#!/usr/bin/env bash
++
++# This Source Code Form is subject to the terms of the Mozilla Public
++# License, v. 2.0. If a copy of the MPL was not distributed with this
++# file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++# Assertions for the pref-gated QuickJS window.runtime test helper.
++#
++# Usage:
++#   run.sh [--binary PATH] [--filter STR] [--timeout SECS] [--verbose]
++
++set -o errexit
++set -o nounset
++set -o pipefail
++
++SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
++REPO_ROOT=$(cd "${SCRIPT_DIR}/../../../.." && pwd)
++PREF_FILE="${SCRIPT_DIR}/prefs.json"
++
++BINARY="${REPO_ROOT}/target/release/servoshell"
++FILTER=""
++TIMEOUT_SECS=30
++VERBOSE=0
++
++usage() {
++  sed -n '7,10p' "$0" | sed -e 's/^# \{0,1\}//' | sed '/./!d'
++}
++
++while [[ $# -gt 0 ]]; do
++  case "$1" in
++    --binary) BINARY=${2:?--binary needs a path}; shift 2 ;;
++    --binary=*) BINARY=${1#*=}; shift ;;
++    --filter) FILTER=${2:?--filter needs a string}; shift 2 ;;
++    --filter=*) FILTER=${1#*=}; shift ;;
++    --timeout) TIMEOUT_SECS=${2:?--timeout needs seconds}; shift 2 ;;
++    --timeout=*) TIMEOUT_SECS=${1#*=}; shift ;;
++    --verbose|-v) VERBOSE=1; shift ;;
++    -h|--help) usage; exit 0 ;;
++    *) echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
++  esac
++done
++
++[[ "${BINARY}" = /* ]] || BINARY="${REPO_ROOT}/${BINARY}"
++if [[ ! -x "${BINARY}" ]]; then
++  echo "error: ${BINARY} is not executable" >&2
++  exit 2
++fi
++
++pages=("${SCRIPT_DIR}"/*.html)
++tmpdir=$(mktemp -d)
++trap 'rm -rf "${tmpdir}"' EXIT
++
++total=0
++failed=0
++skipped=0
++
++for page in "${pages[@]}"; do
++  name=$(basename "${page}")
++  if [[ -n "${FILTER}" && "${name}" != *"${FILTER}"* ]]; then
++    skipped=$((skipped + 1))
++    continue
++  fi
++  total=$((total + 1))
++
++  log=${tmpdir}/${name%.html}.log
++  status=0
++  timeout --kill-after=5 "${TIMEOUT_SECS}s" \
++    env SERVO_LAZY_BINDING_STATS=1 "${BINARY}" -z --exit \
++    --prefs-file "${PREF_FILE}" "file://${page}" \
++    >"${log}" 2>&1 || status=$?
++
++  failures=$(grep -c '^\[FAIL\] ' "${log}" 2>/dev/null || true)
++  summary=$(grep -c "^\[PASS\] ${name%.html} " "${log}" 2>/dev/null || true)
++
++  if [[ ${status} -eq 124 || ${status} -eq 137 ]]; then
++    echo "[FAIL] ${name} (timed out after ${TIMEOUT_SECS}s)"
++    failed=$((failed + 1))
++  elif [[ ${failures} -eq 0 && ${summary} -gt 0 ]]; then
++    echo "[PASS] ${name}"
++  else
++    echo "[FAIL] ${name} (exit ${status}, ${failures} failed checks, ${summary} summaries)"
++    failed=$((failed + 1))
++  fi
++
++  if [[ ${VERBOSE} -eq 1 || ${failures} -gt 0 || ${summary} -eq 0 ]]; then
++    sed 's/^/    /' "${log}"
++  fi
++done
++
++passed=$((total - failed))
++if [[ ${skipped} -gt 0 ]]; then
++  echo "lazy-binding runtime: ${passed}/${total} pages passed (${skipped} skipped by --filter)"
++else
++  echo "lazy-binding runtime: ${passed}/${total} pages passed"
++fi
++[[ ${failed} -eq 0 ]]
+diff --git a/tests/html/dom-microbenchmark.html b/tests/html/dom-microbenchmark.html
+new file mode 100644
+index 00000000000..ad3a307bed5
+--- /dev/null
++++ b/tests/html/dom-microbenchmark.html
+@@ -0,0 +1,54 @@
++<!DOCTYPE html>
++<html>
++<head>
++  <meta charset="utf-8">
++  <title>DOM binding microbenchmark</title>
++</head>
++<body>
++  <div id="bench-host"><span id="bench-target">benchmark</span></div>
++  <script>
++    (function () {
++      var doc = document;
++      var host = doc.getElementById("bench-host");
++      var element = doc.createElement("div");
++      element.id = "bench-element";
++      host.appendChild(element);
++      var sink = 0;
++
++      function measure(name, iterations, operation) {
++        var warmup = Math.min(iterations, 10000);
++        for (var i = 0; i < warmup; i++) {
++          sink ^= operation() | 0;
++        }
++
++        var start = performance.now();
++        for (var i = 0; i < iterations; i++) {
++          sink ^= operation() | 0;
++        }
++        var elapsed = performance.now() - start;
++        console.log("[BENCH] " + name + " " + iterations + " " + elapsed.toFixed(3));
++      }
++
++      measure("el.id", 1000000, function () {
++        return element.id.length;
++      });
++      measure("document.body", 1000000, function () {
++        return doc.body ? doc.body.nodeType : 0;
++      });
++      measure("el.parentNode", 1000000, function () {
++        return element.parentNode ? element.parentNode.nodeType : 0;
++      });
++      measure("el.setAttribute", 500000, function () {
++        element.setAttribute("a", "b");
++        return 0;
++      });
++      measure("document.getElementById", 1000000, function () {
++        return doc.getElementById("bench-target") ? 1 : 0;
++      });
++
++      console.log("[BENCH-END] sink=" + sink);
++      window.close();
++    })();
++  </script>
++</body>
++</html>

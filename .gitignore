@@ -80,3 +80,7 @@ justfile
 
 # devcontainer
 devcontainer-lock.json
+.agents
+.claude
+local-debug
+.codex

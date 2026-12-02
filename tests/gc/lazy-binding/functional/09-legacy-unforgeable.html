@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html>
+<body>
+<script src="lb.js"></script>
+<script>
+  var doc = document;
+  window.runtime.reset_materialize_stats();
+
+  // `Event.isTrusted` is [LegacyUnforgeable]: it lives on the interface's
+  // unforgeable holder. Direct allocation must copy it onto the new instance.
+  var event = doc.createEvent("Event");
+  LB.expect(
+    "createEvent allocates its result without materialization",
+    0,
+    window.runtime.materialize_count()
+  );
+  LB.expectTrue(
+    "LegacyUnforgeable isTrusted was copied onto the created instance",
+    event.isTrusted === false
+  );
+  LB.expectTrue(
+    "isTrusted is an own property after allocation",
+    Object.prototype.hasOwnProperty.call(event, "isTrusted")
+  );
+
+  void event;
+  LB.finish("09-legacy-unforgeable");
+</script>
+</body>
+</html>

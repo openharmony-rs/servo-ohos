@@ -1,0 +1,231 @@
+{
+  "common": {
+    "materialize": [
+      "<script_bindings::reflector::Reflector>::materialize_if_needed"
+    ],
+    "object-allocation": [
+      "JS_NewObject",
+      "mozjs::sys::generated::root::JS_NewObject",
+      "JS_NewDomStub",
+      "mozjs::engine::class::JS_NewDomStub",
+      "mozjs::sys::generated::root::JS_NewDomStub"
+    ]
+  },
+  "subgroups": {
+    "create": {
+      "materialize": {"include_group": "materialize"}
+    },
+    "append": {
+      "materialize": {"include_group": "materialize"}
+    },
+    "object-allocation": {
+      "JS_NewObject": {
+        "include": [
+          "JS_NewObject",
+          "mozjs::sys::generated::root::JS_NewObject"
+        ],
+        "under": null,
+        "without_ancestor": "materialize"
+      },
+      "JS_NewDomStub": {
+        "include": [
+          "JS_NewDomStub",
+          "mozjs::engine::class::JS_NewDomStub",
+          "mozjs::sys::generated::root::JS_NewDomStub"
+        ],
+        "under": null
+      },
+      "materialize → JS_NewObject": {
+        "include": [
+          "JS_NewObject",
+          "mozjs::sys::generated::root::JS_NewObject"
+        ],
+        "under": "materialize"
+      }
+    },
+    "getter": {
+      "materialize": {
+        "include_group": "materialize"
+      }
+    },
+    "node-type": {
+      "materialize": {
+        "include_group": "materialize"
+      }
+    },
+    "NodeType": {
+      "type_id": {
+        "include_group": "NodeType",
+        "under": null,
+        "address_ranges": {
+          "de8c91831934ce126bccd39f914ac28ad846e48f": ["0x39e0521", "0x39e0541"],
+          "5c5412f81bc962a415be42e91deb5930ddfa254b": ["0x4e53331", "0x4e53352"]
+        }
+      },
+      "get_dom_class": {
+        "include": ["script_bindings::conversions::get_dom_class"]
+      },
+      "JS_GetDomStubDomPtr": {
+        "include": ["mozjs::quickjs::JS_GetDomStubDomPtr", "JS_GetDomStubDomPtr"]
+      }
+    },
+    "walk": {
+      "materialize": {
+        "include_group": "materialize"
+      }
+    },
+    "list-index": {
+      "materialize": {
+        "include_group": "materialize"
+      }
+    },
+    "list-length": {
+      "materialize": {
+        "include_group": "materialize"
+      }
+    },
+    "child-list": {
+      "materialize": {
+        "include_group": "materialize"
+      }
+    },
+    "proxy-get-property": {
+      "materialize": {
+        "include_group": "materialize"
+      }
+    },
+    "lookup": {
+      "materialize": {
+        "include_group": "materialize"
+      }
+    }
+  },
+  "case_aliases": {
+    "element-id-first-access": "element-id",
+    "document-body-first-access": "document-body",
+    "parent-node-first-access": "parent-node",
+    "parent-node-only": "parent-node",
+    "parent-node-type-only": "parent-node",
+    "get-element-by-id-first-access": "get-element-by-id",
+    "query-selector-all-build-read-all": "query-selector-all",
+    "query-selector-all-build-read-20": "query-selector-all"
+  },
+  "cases": {
+    "element-id": {
+      "js-call-internal-other": {
+        "include": ["JS_CallInternal"],
+        "exclude_groups": ["getter"]
+      },
+      "getter": [
+        "script_bindings::codegen::GenericBindings::ElementBinding::Element_Binding::get_id::<"
+      ]
+    },
+    "document-body": {
+      "proxy-get-property": [
+        "mozjs::engine::proxy::proxy_get_property"
+      ],
+      "getter": [
+        "script_bindings::codegen::GenericBindings::DocumentBinding::Document_Binding::get_body::<"
+      ],
+      "node-type": [
+        "script_bindings::codegen::GenericBindings::NodeBinding::Node_Binding::get_nodeType::<"
+      ]
+    },
+    "parent-node": {
+      "NodeType": [
+        "<script::dom::node::node::Node as script_bindings::codegen::GenericBindings::NodeBinding::Node_Binding::NodeMethods<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>>::NodeType"
+      ],
+      "js-call-internal-other": {
+        "include": ["JS_CallInternal"],
+        "exclude_groups": ["getter","node-type"]
+      },
+      "getter": [
+        "script_bindings::codegen::GenericBindings::NodeBinding::Node_Binding::get_parentNode::<"
+      ],
+      "node-type": [
+        "script_bindings::codegen::GenericBindings::NodeBinding::Node_Binding::get_nodeType::<"
+      ]
+    },
+    "set-attribute": {
+      "setter": [
+        "script_bindings::codegen::GenericBindings::ElementBinding::Element_Binding::setAttribute::<"
+      ]
+    },
+    "get-element-by-id": {
+      "lookup": [
+        "script_bindings::codegen::GenericBindings::DocumentBinding::Document_Binding::getElementById::<"
+      ]
+    },
+    "parse": {
+      "inner-html": [
+        "script_bindings::codegen::GenericBindings::ElementBinding::Element_Binding::set_innerHTML::<"
+      ],
+      "child-list": [
+        "script_bindings::codegen::GenericBindings::NodeBinding::Node_Binding::get_childNodes::<",
+        "script_bindings::codegen::GenericBindings::NodeListBinding::NodeList_Binding::get_length::<"
+      ]
+    },
+    "parse-walk": {
+      "js-call-internal-other": {
+        "include": ["JS_CallInternal"],
+        "exclude_groups": ["inner-html","walk"]
+      },
+      "inner-html": [
+        "script_bindings::codegen::GenericBindings::ElementBinding::Element_Binding::set_innerHTML::<"
+      ],
+      "walk": [
+        "script_bindings::codegen::GenericBindings::NodeBinding::Node_Binding::get_firstChild::<",
+        "script_bindings::codegen::GenericBindings::NodeBinding::Node_Binding::get_nextSibling::<"
+      ]
+    },
+    "query-selector-all": {
+      "js-call-internal-other": {
+        "include": ["JS_CallInternal"],
+        "exclude_groups": ["inner-html","query","list-index","list-length","node-type"]
+      },
+      "inner-html": [
+        "script_bindings::codegen::GenericBindings::ElementBinding::Element_Binding::set_innerHTML::<"
+      ],
+      "query": [
+        "script_bindings::codegen::GenericBindings::ElementBinding::Element_Binding::querySelectorAll::<"
+      ],
+      "list-index": [
+        "script_bindings::codegen::GenericBindings::NodeListBinding::NodeList_Binding::get::<"
+      ],
+      "list-length": [
+        "script_bindings::codegen::GenericBindings::NodeListBinding::NodeList_Binding::get_length::<"
+      ],
+      "node-type": [
+        "script_bindings::codegen::GenericBindings::NodeBinding::Node_Binding::get_nodeType::<"
+      ]
+    },
+    "create-append": {
+      "js-call-internal-other": {
+        "include": ["JS_CallInternal"],
+        "exclude_groups": ["create","append"]
+      },
+      "create": [
+        "script_bindings::codegen::GenericBindings::DocumentBinding::Document_Binding::createElement::<"
+      ],
+      "append": [
+        "script_bindings::codegen::GenericBindings::NodeBinding::Node_Binding::appendChild::<"
+      ]
+    },
+    "clone-walk": {
+      "js-call-internal-other": {
+        "include": ["JS_CallInternal"],
+        "exclude_groups": ["inner-html","clone","walk"]
+      },
+      "inner-html": [
+        "script_bindings::codegen::GenericBindings::ElementBinding::Element_Binding::set_innerHTML::<"
+      ],
+      "clone": [
+        "script_bindings::codegen::GenericBindings::NodeBinding::Node_Binding::cloneNode::<"
+      ],
+      "walk": [
+        "script_bindings::codegen::GenericBindings::NodeBinding::Node_Binding::get_firstChild::<",
+        "script_bindings::codegen::GenericBindings::NodeBinding::Node_Binding::get_nextSibling::<"
+      ]
+    }
+  }
+}

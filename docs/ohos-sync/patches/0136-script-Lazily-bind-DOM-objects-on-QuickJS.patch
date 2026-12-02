@@ -1,0 +1,1560 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Qingwei Li <lqw332664203@mail.ustc.edu.cn>
+Date: Mon, 30 Nov 2026 13:03:03 +0800
+Subject: [PATCH] script: Lazily bind DOM objects on QuickJS
+
+Defer wrapper creation for parser-created DOM objects until JavaScript needs them. Materialize in the object's realm, transfer references from its stub, and expose test-only runtime counters and GC hooks. Call the DOM stub operations through js::quickjs and pin the shim that exports them.
+
+Validation: Test by building Servo with SpiderMonkey and with QuickJS, then running the DOM WPT subset with both engines.
+AI-assisted: Earlier agent work assisted debugging and implementation. Codex consolidated the changes, migrated the API imports, and verified the updated shim pin.
+Signed-off-by: Qingwei Li <lqw332664203@mail.ustc.edu.cn>
+---
+ components/dom_struct/domobject.rs            |   6 +-
+ components/dom_struct/lib.rs                  |   4 +-
+ components/script/dom/bindings/constructor.rs |   2 +
+ components/script/dom/bindings/root.rs        |  14 +-
+ .../script/dom/bindings/structuredclone.rs    |   4 +
+ components/script/dom/event/eventtarget.rs    |   2 +
+ .../script/dom/globalscope/globalscope.rs     |   2 +-
+ components/script/dom/indexeddb/idbrequest.rs |   4 +
+ components/script/dom/node/layout_dom.rs      |   9 +
+ components/script/dom/node/node.rs            |  36 +-
+ components/script/dom/promise/promise.rs      |   2 +
+ components/script/dom/testing/testutils.rs    |   6 +
+ .../script/dom/webgl/extensions/wrapper.rs    |   2 +
+ components/script/dom/window/window.rs        |  14 +-
+ .../dom/worklet/paintworkletglobalscope.rs    |   8 +
+ .../script/event_loop/webdriver_handlers.rs   |   2 +
+ components/script/scripting/script_module.rs  |   2 +
+ components/script_bindings/codegen/codegen.py |  18 +-
+ components/script_bindings/conversions.rs     |  27 ++
+ .../script_bindings/lazy_binding_stats.rs     |  71 ++++
+ components/script_bindings/lib.rs             |   3 +
+ .../script_bindings/quickjs_runtime_helper.rs | 338 ++++++++++++++++++
+ components/script_bindings/realms.rs          |   2 +-
+ components/script_bindings/refcounted.rs      |   6 +-
+ components/script_bindings/reflector.rs       | 234 +++++++++++-
+ components/script_bindings/root.rs            |   4 +-
+ components/script_bindings/utils.rs           |   8 +
+ components/script_bindings/wrap.rs            | 144 +++++---
+ support/quickjs/cargo-config.toml             |   2 +-
+ 29 files changed, 909 insertions(+), 67 deletions(-)
+ create mode 100644 components/script_bindings/lazy_binding_stats.rs
+ create mode 100644 components/script_bindings/quickjs_runtime_helper.rs
+
+diff --git a/components/dom_struct/domobject.rs b/components/dom_struct/domobject.rs
+index 745845a1e2c..c3af23fe61b 100644
+--- a/components/dom_struct/domobject.rs
++++ b/components/dom_struct/domobject.rs
+@@ -32,8 +32,10 @@ pub(crate) fn expand_dom_object(input: syn::ItemStruct) -> proc_macro2::TokenStr
+     let items = quote! {
+         impl #impl_generics ::js::conversions::ToJSValConvertible for #name #ty_generics #where_clause {
+             fn to_jsval(&self, cx: &mut js::context::JSContext, rval: js::rust::MutableHandleValue) {
+-                let object = crate::DomObject::reflector(self).get_jsobject();
+-                object.to_jsval(cx, rval);
++                // Go through the reflector's conversion, which materializes the DOM object on
++                // first conversion in QuickJS, instead of handing out the `JSDomStub`.
++                let reflector = crate::DomObject::reflector(self);
++                ::js::conversions::ToJSValConvertible::to_jsval(reflector, cx, rval);
+             }
+         }
+ 
+diff --git a/components/dom_struct/lib.rs b/components/dom_struct/lib.rs
+index fce9545fec8..89d78255547 100644
+--- a/components/dom_struct/lib.rs
++++ b/components/dom_struct/lib.rs
+@@ -126,8 +126,8 @@ fn test_valid_dom_struct_generation() {
+                 cx: &mut js::context::JSContext,
+                 rval: js::rust::MutableHandleValue,
+             ) {
+-                let object = crate::DomObject::reflector(self).get_jsobject();
+-                object.to_jsval(cx, rval);
++                let reflector = crate::DomObject::reflector(self);
++                ::js::conversions::ToJSValConvertible::to_jsval(reflector, cx, rval);
+             }
+         }
+         impl crate::DomObject for DomElement {
+diff --git a/components/script/dom/bindings/constructor.rs b/components/script/dom/bindings/constructor.rs
+index b09cffeeff6..99800552ebd 100644
+--- a/components/script/dom/bindings/constructor.rs
++++ b/components/script/dom/bindings/constructor.rs
+@@ -228,6 +228,8 @@ fn html_constructor(
+         },
+     };
+ 
++    #[cfg(feature = "js-quickjs")]
++    result.reflector().materialize_if_needed();
+     rooted!(&in(cx) let mut element = result.reflector().get_jsobject().get());
+     unsafe {
+         if !JS_WrapObject(cx, element.handle_mut()) {
+diff --git a/components/script/dom/bindings/root.rs b/components/script/dom/bindings/root.rs
+index 9fbc9640f42..70786e6727b 100644
+--- a/components/script/dom/bindings/root.rs
++++ b/components/script/dom/bindings/root.rs
+@@ -29,7 +29,9 @@ use std::default::Default;
+ use std::hash::{Hash, Hasher};
+ use std::mem;
+ 
+-use js::jsapi::{Heap, JSObject, JSTracer, Value};
++#[cfg(not(feature = "js-quickjs"))]
++use js::jsapi::JSObject;
++use js::jsapi::{Heap, JSTracer, Value};
+ use js::rust::HandleValue;
+ use layout_api::TrustedNodeAddress;
+ use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
+@@ -133,10 +135,20 @@ where
+     T: DomObject,
+ {
+     /// Get the reflector.
++    #[cfg(not(feature = "js-quickjs"))]
+     pub(crate) unsafe fn get_jsobject(&self) -> *mut JSObject {
+         assert_in_layout();
+         self.value.reflector().get_jsobject().get()
+     }
++
++    /// Get the address of the DOM object that owns this reflector. Unlike
++    /// [`Self::get_jsobject`], it is stable when the reflector's `JSDomStub` is materialized into
++    /// a real `JSObject`, so it can be used as the node identity from layout.
++    #[cfg(feature = "js-quickjs")]
++    pub(crate) fn get_dom_obj_ptr(&self) -> *mut std::ffi::c_void {
++        assert_in_layout();
++        self.value.reflector().get_dom_obj_ptr()
++    }
+ }
+ 
+ impl<T> Copy for LayoutDom<'_, T> {}
+diff --git a/components/script/dom/bindings/structuredclone.rs b/components/script/dom/bindings/structuredclone.rs
+index 7dc461e9ac2..2b820d00403 100644
+--- a/components/script/dom/bindings/structuredclone.rs
++++ b/components/script/dom/bindings/structuredclone.rs
+@@ -197,6 +197,8 @@ unsafe fn read_object<T: Serializable<crate::DomTypeHolder>>(
+     }
+ 
+     if let Ok(obj) = T::deserialize(cx, owner, serialized) {
++        #[cfg(feature = "js-quickjs")]
++        obj.reflector().materialize_if_needed();
+         let reflector = obj.reflector().get_jsobject().get();
+         sc_reader.roots.push(Heap::boxed(reflector));
+         return reflector;
+@@ -409,6 +411,8 @@ fn receive_object<T: Transferable>(
+     let Ok(received) = T::transfer_receive(cx, owner, id, serialized) else {
+         return Err(());
+     };
++    #[cfg(feature = "js-quickjs")]
++    received.reflector().materialize_if_needed();
+     return_object.set(received.reflector().rootable().get());
+     sc_reader.roots.push(Heap::boxed(return_object.get()));
+     Ok(())
+diff --git a/components/script/dom/event/eventtarget.rs b/components/script/dom/event/eventtarget.rs
+index 5ef42450112..b0f0550997e 100644
+--- a/components/script/dom/event/eventtarget.rs
++++ b/components/script/dom/event/eventtarget.rs
+@@ -752,6 +752,8 @@ impl EventTarget {
+             if let Some(form_owner) = form_owner {
+                 scopechain.append(form_owner.reflector().get_jsobject().get());
+             }
++            #[cfg(feature = "js-quickjs")]
++            element.reflector().materialize_if_needed();
+             scopechain.append(element.reflector().get_jsobject().get());
+         }
+ 
+diff --git a/components/script/dom/globalscope/globalscope.rs b/components/script/dom/globalscope/globalscope.rs
+index 31ef9f556de..5449bc4bcc1 100644
+--- a/components/script/dom/globalscope/globalscope.rs
++++ b/components/script/dom/globalscope/globalscope.rs
+@@ -2008,7 +2008,7 @@ impl GlobalScope {
+     /// was created in.
+     #[expect(unsafe_code)]
+     pub(crate) fn from_reflector<T: DomObject>(reflector: &T) -> DomRoot<Self> {
+-        unsafe { GlobalScope::from_object(*reflector.reflector().get_jsobject()) }
++        unsafe { GlobalScope::from_object(reflector.reflector().rootable().get()) }
+     }
+ 
+     /// Returns the global scope of the realm that the given JS object was created in.
+diff --git a/components/script/dom/indexeddb/idbrequest.rs b/components/script/dom/indexeddb/idbrequest.rs
+index ec7de90e1cf..15c51f30e1e 100644
+--- a/components/script/dom/indexeddb/idbrequest.rs
++++ b/components/script/dom/indexeddb/idbrequest.rs
+@@ -234,11 +234,15 @@ impl RequestListener {
+                     if let Some(cursor) = cursor {
+                         match cursor.downcast::<IDBCursorWithValue>() {
+                             Some(cursor_with_value) => {
++                                #[cfg(feature = "js-quickjs")]
++                                cursor_with_value.reflector().materialize_if_needed();
+                                 answer.handle_mut().set(ObjectValue(
+                                     *cursor_with_value.reflector().get_jsobject(),
+                                 ));
+                             },
+                             None => {
++                                #[cfg(feature = "js-quickjs")]
++                                cursor.reflector().materialize_if_needed();
+                                 answer
+                                     .handle_mut()
+                                     .set(ObjectValue(*cursor.reflector().get_jsobject()));
+diff --git a/components/script/dom/node/layout_dom.rs b/components/script/dom/node/layout_dom.rs
+index e2b1c8a8e31..3fcd84141de 100644
+--- a/components/script/dom/node/layout_dom.rs
++++ b/components/script/dom/node/layout_dom.rs
+@@ -349,11 +349,20 @@ impl<'dom> LayoutDom<'dom, Node> {
+             .and_then(|iframe_element| iframe_element.pipeline_id())
+     }
+ 
++    /// The identity of the node is the address of its DOM object, not of its JS object: the
++    /// latter changes when the `JSDomStub` is materialized into a real `JSObject`, while layout
++    /// and style cache this identity for as long as the node lives.
++    #[cfg(not(feature = "js-quickjs"))]
+     #[expect(unsafe_code)]
+     pub(crate) fn opaque(self) -> OpaqueNode {
+         unsafe { OpaqueNode(self.get_jsobject() as usize) }
+     }
+ 
++    #[cfg(feature = "js-quickjs")]
++    pub(crate) fn opaque(self) -> OpaqueNode {
++        OpaqueNode(self.get_dom_obj_ptr() as usize)
++    }
++
+     #[expect(unsafe_code)]
+     pub(crate) fn implemented_pseudo_element(&self) -> Option<PseudoElement> {
+         unsafe {
+diff --git a/components/script/dom/node/node.rs b/components/script/dom/node/node.rs
+index 39cd10c1fa6..93eb1738e5e 100644
+--- a/components/script/dom/node/node.rs
++++ b/components/script/dom/node/node.rs
+@@ -22,6 +22,7 @@ use euclid::{Point2D, Rect};
+ use html5ever::serialize::HtmlSerializer;
+ use html5ever::{Namespace, Prefix, QualName, ns, serialize as html_serialize};
+ use js::context::{JSContext, NoGC};
++#[cfg(not(feature = "js-quickjs"))]
+ use js::jsapi::JSObject;
+ use js::rust::HandleObject;
+ use keyboard_types::Modifiers;
+@@ -72,7 +73,9 @@ use crate::dom::bindings::codegen::Bindings::ShadowRootBinding::{
+ };
+ use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
+ use crate::dom::bindings::codegen::UnionTypes::NodeOrString;
+-use crate::dom::bindings::conversions::{self, DerivedFrom};
++#[cfg(not(feature = "js-quickjs"))]
++use crate::dom::bindings::conversions;
++use crate::dom::bindings::conversions::DerivedFrom;
+ use crate::dom::bindings::domname::namespace_from_domstring;
+ use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
+ use crate::dom::bindings::inheritance::{
+@@ -596,10 +599,19 @@ impl Node {
+         Self::complete_move_subtree(cx, child)
+     }
+ 
++    #[cfg(not(feature = "js-quickjs"))]
+     pub(crate) fn to_opaque(&self) -> OpaqueNode {
+         OpaqueNode(self.reflector().get_jsobject().get() as usize)
+     }
+ 
++    /// The identity of the node is the address of its DOM object, not of its JS object: the
++    /// latter changes when the `JSDomStub` is materialized into a real `JSObject`, while layout
++    /// and style cache this identity for as long as the node lives.
++    #[cfg(feature = "js-quickjs")]
++    pub(crate) fn to_opaque(&self) -> OpaqueNode {
++        OpaqueNode(self.reflector().get_dom_obj_ptr() as usize)
++    }
++
+     pub(crate) fn as_custom_element(&self) -> Option<DomRoot<Element>> {
+         self.downcast::<Element>().and_then(|element| {
+             if element.is_custom() {
+@@ -3478,6 +3490,7 @@ impl Node {
+     ///
+     /// Callers should ensure they pass an UntrustedNodeAddress that points to a valid [`JSObject`]
+     /// in memory that represents a [`Node`].
++    #[cfg(not(feature = "js-quickjs"))]
+     #[expect(unsafe_code)]
+     pub(crate) unsafe fn from_untrusted_node_address(
+         candidate: UntrustedNodeAddress,
+@@ -3492,6 +3505,27 @@ impl Node {
+         unsafe { &*(conversions::private_from_object(object) as *const Self) }
+     }
+ 
++    /// If the given untrusted node address represents a valid DOM node in the given runtime,
++    /// returns it.
++    ///
++    /// # Safety
++    ///
++    /// Callers should ensure they pass an UntrustedNodeAddress that is [`Self::to_opaque`] of a
++    /// live [`Node`].
++    #[cfg(feature = "js-quickjs")]
++    #[expect(unsafe_code)]
++    pub(crate) unsafe fn from_untrusted_node_address(
++        candidate: UntrustedNodeAddress,
++    ) -> &'static Self {
++        // https://github.com/servo/servo/issues/6383
++        let node = candidate.0 as *const Self;
++        if node.is_null() {
++            panic!("Attempted to create a `Node` from an invalid pointer!")
++        }
++
++        unsafe { &*node }
++    }
++
+     pub(crate) fn html_serialize(
+         &self,
+         cx: &mut JSContext,
+diff --git a/components/script/dom/promise/promise.rs b/components/script/dom/promise/promise.rs
+index e89e92974e5..373c6c03913 100644
+--- a/components/script/dom/promise/promise.rs
++++ b/components/script/dom/promise/promise.rs
+@@ -384,6 +384,8 @@ impl Promise {
+         handler: &PromiseNativeHandler,
+     ) {
+         let global = GlobalScope::from_current_realm(cx);
++        #[cfg(feature = "js-quickjs")]
++        handler.reflector().materialize_if_needed();
+         run_a_script::<DomTypeHolder, _, _>(cx, &global, |cx| {
+             rooted!(&in(cx) let resolve_func =
+                 create_native_handler_function(cx,
+diff --git a/components/script/dom/testing/testutils.rs b/components/script/dom/testing/testutils.rs
+index 283b3fd0843..3ac38c947b9 100644
+--- a/components/script/dom/testing/testutils.rs
++++ b/components/script/dom/testing/testutils.rs
+@@ -31,6 +31,12 @@ impl TestUtilsMethods<crate::DomTypeHolder> for TestUtils {
+         // We need to spin the event-loop in order get the GC to actually run.
+         // We do this by queuing a task that calls the GC and then resolves the promise.
+         let task = task!(testutils_gc: move |cx| {
++            // QuickJS: values the engine handed to Rust in earlier tasks are held by the
++            // autorelease pool, which is Servo-side bookkeeping and invisible to a GC. Release
++            // them first, otherwise this GC cannot collect what the pool still pins. Mirrors
++            // `runtime.drain_pool_gc()`, which the lazy-binding tests use for the same reason.
++            #[cfg(feature = "js-quickjs")]
++            js::quickjs::drain_autorelease_pool();
+             unsafe {
+                 JS_GC(cx.raw_cx(), GCReason::DOM_TESTUTILS);
+             }
+diff --git a/components/script/dom/webgl/extensions/wrapper.rs b/components/script/dom/webgl/extensions/wrapper.rs
+index f605c0b1f32..7e99ffd210a 100644
+--- a/components/script/dom/webgl/extensions/wrapper.rs
++++ b/components/script/dom/webgl/extensions/wrapper.rs
+@@ -64,6 +64,8 @@ where
+         if !enabled {
+             self.enable(ext);
+         }
++        #[cfg(feature = "js-quickjs")]
++        extension.reflector().materialize_if_needed();
+         rval.set(extension.reflector().get_jsobject().get());
+     }
+ 
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index 839a8d71c83..fcd55a747ac 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -2386,7 +2386,7 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
+     /// <https://dom.spec.whatwg.org/#dom-window-event>
+     fn Event(&self, cx: &mut JSContext, rval: MutableHandleValue) {
+         if let Some(ref event) = self.current_event.get() {
+-            event.reflector().get_jsobject().to_jsval(cx, rval);
++            event.to_jsval(cx, rval);
+         }
+     }
+ 
+@@ -4358,7 +4358,17 @@ impl Window {
+             close_watcher_manager: CloseWatcherManager::new(),
+         });
+ 
+-        WindowBinding::Wrap::<crate::DomTypeHolder>(cx, &origin, win)
++        let window = WindowBinding::Wrap::<crate::DomTypeHolder>(cx, &origin, win);
++        #[cfg(feature = "js-quickjs")]
++        {
++            if pref!(dom_testutils_enabled) {
++                script_bindings::quickjs_runtime_helper::init_runtime_helper(
++                    cx,
++                    window.reflector().get_jsobject(),
++                );
++            }
++        }
++        window
+     }
+ 
+     pub(crate) fn task_manager(&self) -> Rc<TaskManager> {
+diff --git a/components/script/dom/worklet/paintworkletglobalscope.rs b/components/script/dom/worklet/paintworkletglobalscope.rs
+index c43876b040c..44b2881352e 100644
+--- a/components/script/dom/worklet/paintworkletglobalscope.rs
++++ b/components/script/dom/worklet/paintworkletglobalscope.rs
+@@ -319,11 +319,19 @@ impl PaintWorkletGlobalScope {
+         rooted_vec!(let mut arguments_values);
+         for argument in arguments {
+             let style_value = CSSStyleValue::new(cx, self.upcast(), argument.clone());
++            #[cfg(feature = "js-quickjs")]
++            style_value.reflector().materialize_if_needed();
+             arguments_values.push(ObjectValue(style_value.reflector().get_jsobject().get()));
+         }
+         let arguments_value_array = HandleValueArray::from(&arguments_values);
+         rooted!(&in(cx) let argument_object = unsafe { NewArrayObject(cx, &arguments_value_array) });
+ 
++        #[cfg(feature = "js-quickjs")]
++        rendering_context.reflector().materialize_if_needed();
++        #[cfg(feature = "js-quickjs")]
++        paint_size.reflector().materialize_if_needed();
++        #[cfg(feature = "js-quickjs")]
++        properties.reflector().materialize_if_needed();
+         rooted_vec!(let mut callback_args);
+         callback_args.push(ObjectValue(
+             rendering_context.reflector().get_jsobject().get(),
+diff --git a/components/script/event_loop/webdriver_handlers.rs b/components/script/event_loop/webdriver_handlers.rs
+index f6ef6403214..26cc1722de1 100644
+--- a/components/script/event_loop/webdriver_handlers.rs
++++ b/components/script/event_loop/webdriver_handlers.rs
+@@ -1776,6 +1776,8 @@ pub(crate) fn handle_get_property(
+                 let mut realm = enter_auto_realm(cx, &*document);
+                 let cx = &mut realm.current_realm();
+ 
++                #[cfg(feature = "js-quickjs")]
++                element.reflector().materialize_if_needed();
+                 rooted!(&in(cx) let mut property = UndefinedValue());
+                 match get_property_jsval(
+                     cx,
+diff --git a/components/script/scripting/script_module.rs b/components/script/scripting/script_module.rs
+index ab15eef6a40..37ccbbaaa66 100644
+--- a/components/script/scripting/script_module.rs
++++ b/components/script/scripting/script_module.rs
+@@ -345,6 +345,8 @@ impl ModuleTree {
+         }
+ 
+         // Step 7. Set script's record to the result of CreateDefaultExportSyntheticModule(sheet).
++        #[cfg(feature = "js-quickjs")]
++        sheet.reflector().materialize_if_needed();
+         rooted!(&in(cx) let sheet = ObjectValue(sheet.reflector().get_jsobject().get()));
+         rooted!(&in(cx) let module_script = unsafe { CreateDefaultExportSyntheticModule(cx, sheet.handle()) });
+         script.set_record(module_script.handle());
+diff --git a/components/script_bindings/codegen/codegen.py b/components/script_bindings/codegen/codegen.py
+index abfaf5584d3..515b5903a2e 100644
+--- a/components/script_bindings/codegen/codegen.py
++++ b/components/script_bindings/codegen/codegen.py
+@@ -2686,6 +2686,9 @@ def DOMClass(descriptor: Descriptor) -> str:
+         globals_ = camel_to_upper_snake(descriptor.name)
+     else:
+         globals_ = 'EMPTY'
++    # Per-interface data that materializing a `JSDomStub` needs, shared by every object of the
++    # interface instead of being copied onto each reflector.
++    hasLegacyUnforgeableMembers = 'true' if descriptor.hasLegacyUnforgeableMembers else 'false'
+     return f"""
+ DOMClass {{
+     interface_chain: [ {prototypeChainString} ],
+@@ -2693,6 +2696,8 @@ DOMClass {{
+     type_id: {DOMClassTypeId(descriptor)},
+     malloc_size_of: {mallocSizeOf} as unsafe fn(&mut _, _) -> _,
+     global: Globals::{globals_},
++    proto_object_fn: GetProtoObject::<D>,
++    has_legacy_unforgeable_members: {hasLegacyUnforgeableMembers},
+ }}"""
+ 
+ 
+@@ -7297,6 +7302,17 @@ def finalizeHook(descriptor: Descriptor, hookName: str, context: str) -> str:
+                 slotIndex=memberReservedSlot(m, descriptor),
+             ))
+ 
++    # QuickJS: a never-materialized `JSDomStub` has no reserved slots, so the observable-array
++    # cleanup must not touch it (it cannot own observable proxies either). The release below must
++    # still run: it is what finalizes the DOM node for a stub.
++    if cleanup:
++        cleanup = ["\n".join([
++            "// QuickJS: `JSDomStub`s have no reserved slots and no observable proxies.",
++            "if !crate::conversions::is_dom_stub(obj) {",
++            *cleanup,
++            "}",
++        ])]
++
+     if descriptor.isGlobal():
+         release = "finalize_global(obj, this);"
+     elif descriptor.weakReferenceable:
+@@ -9780,7 +9796,7 @@ class GlobalGenRoots():
+         #[allow(dead_code)]
+         pub(crate) fn type_id(&self) -> &'static {base}TypeId {{
+             unsafe {{
+-                &get_dom_class(self.reflector().get_jsobject().get())
++                &get_dom_class(self.reflector().rootable().get())
+                     .unwrap()
+                     .type_id
+                     .{base.lower()}
+diff --git a/components/script_bindings/conversions.rs b/components/script_bindings/conversions.rs
+index a5420bb0df2..8c76e948009 100644
+--- a/components/script_bindings/conversions.rs
++++ b/components/script_bindings/conversions.rs
+@@ -175,6 +175,11 @@ impl FromJSValConvertible for ByteString {
+ 
+ impl<T> ToJSValConvertible for Reflector<T> {
+     fn to_jsval(&self, cx: &mut JSContext, mut rval: MutableHandleValue) {
++        // QuickJS: the DOM object is still a `JSDomStub` until it is first handed to JS.
++        // Materialize it before the value leaves the embedder, as QuickJS treats it as a regular
++        // object (e.g. `ResolvePromise` reads its `then` property).
++        #[cfg(feature = "js-quickjs")]
++        self.materialize_if_needed();
+         let obj = self.get_jsobject().get();
+         assert!(!obj.is_null());
+         rval.set(ObjectValue(obj));
+@@ -246,11 +251,33 @@ pub unsafe fn is_dom_proxy(obj: *mut JSObject) -> bool {
+ // globals and non-globals.
+ pub const DOM_OBJECT_SLOT: u32 = 0;
+ 
++/// Whether `obj` is a `JSDomStub`, i.e. not yet materialized into a real `JSObject`.
++///
++/// Always false when not building with QuickJS.
++#[inline]
++pub fn is_dom_stub(obj: *mut JSObject) -> bool {
++    #[cfg(feature = "js-quickjs")]
++    {
++        unsafe { js::quickjs::JS_IsDomStub(obj) }
++    }
++    #[cfg(not(feature = "js-quickjs"))]
++    {
++        let _ = obj;
++        false
++    }
++}
++
+ /// Get the private pointer of a DOM object from a given reflector.
+ ///
+ /// # Safety
+ /// obj must point to a valid non-null JS object.
+ pub unsafe fn private_from_object(obj: *mut JSObject) -> *const libc::c_void {
++    #[cfg(feature = "js-quickjs")]
++    if is_dom_stub(obj) {
++        // A `JSDomStub` is not a `JSObject`: it stores the DOM node directly.
++        return unsafe { js::quickjs::JS_GetDomStubDomPtr(obj) };
++    }
++
+     let mut value = UndefinedValue();
+     unsafe {
+         if is_dom_object(obj) {
+diff --git a/components/script_bindings/lazy_binding_stats.rs b/components/script_bindings/lazy_binding_stats.rs
+new file mode 100644
+index 00000000000..afd90b92ce4
+--- /dev/null
++++ b/components/script_bindings/lazy_binding_stats.rs
+@@ -0,0 +1,71 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Counters for `JSDomStub` materialization, used by the lazy-binding regression tests.
++//!
++//! They are thread-local: each script thread (each pipeline) has its own counts, so a page
++//! never observes materializations performed for another pipeline's realm.
++#![cfg(feature = "js-quickjs")]
++
++use std::cell::Cell;
++use std::sync::OnceLock;
++
++/// Whether the counters are enabled for this process.
++///
++/// Reading a process environment variable on every conversion would be far more expensive than
++/// the counters themselves, so it is read once. A disabled process pays only a `OnceLock` load
++/// and a predictable branch per call.
++#[inline]
++pub fn enabled() -> bool {
++    static ENABLED: OnceLock<bool> = OnceLock::new();
++    *ENABLED.get_or_init(|| {
++        std::env::var_os("SERVO_LAZY_BINDING_STATS").is_some_and(|value| !value.is_empty())
++    })
++}
++
++/// Accumulated materialization counters for the current script thread.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct Stats {
++    /// Every call to `Reflector::materialize_if_needed`, including no-ops on objects that were
++    /// already materialized (or are proxies).
++    pub calls: u64,
++    /// Calls that actually turned a `JSDomStub` into a real `JSObject`.
++    pub materialized: u64,
++}
++
++thread_local! {
++    static STATS: Cell<Stats> = const { Cell::new(Stats { calls: 0, materialized: 0 }) };
++}
++
++#[inline]
++pub(crate) fn record_call() {
++    if !enabled() {
++        return;
++    }
++    STATS.with(|stats| {
++        let mut value = stats.get();
++        value.calls = value.calls.wrapping_add(1);
++        stats.set(value);
++    });
++}
++
++#[inline]
++pub(crate) fn record_materialized() {
++    if !enabled() {
++        return;
++    }
++    STATS.with(|stats| {
++        let mut value = stats.get();
++        value.materialized = value.materialized.wrapping_add(1);
++        stats.set(value);
++    });
++}
++
++pub fn stats() -> Stats {
++    STATS.with(Cell::get)
++}
++
++pub fn reset() {
++    STATS.with(|stats| stats.set(Stats::default()));
++}
+diff --git a/components/script_bindings/lib.rs b/components/script_bindings/lib.rs
+index ce1f16712f6..187d3144567 100644
+--- a/components/script_bindings/lib.rs
++++ b/components/script_bindings/lib.rs
+@@ -34,6 +34,7 @@ pub mod interface;
+ pub mod interfaces;
+ pub mod iterable;
+ pub mod js;
++pub mod lazy_binding_stats;
+ pub mod like;
+ mod lock;
+ mod mem;
+@@ -43,6 +44,8 @@ pub mod observablearray;
+ pub mod permanent_root;
+ pub mod principals;
+ pub mod proxyhandler;
++#[cfg(feature = "js-quickjs")]
++pub mod quickjs_runtime_helper;
+ pub mod realms;
+ pub mod record;
+ pub mod refcounted;
+diff --git a/components/script_bindings/quickjs_runtime_helper.rs b/components/script_bindings/quickjs_runtime_helper.rs
+new file mode 100644
+index 00000000000..871fb16d49a
+--- /dev/null
++++ b/components/script_bindings/quickjs_runtime_helper.rs
+@@ -0,0 +1,338 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! A `runtime` object exposed on the global object, for tests that need to poke
++//! at the QuickJS engine from a page:
++//!
++//! ```js
++//! runtime.qjs_gc();            // force a full QuickJS GC
++//! runtime.qjs_refcount(div);   // the QuickJS reference count of `div`
++//! runtime.drain_pool();        // release the autorelease pool now
++//! runtime.drain_pool_gc();     // release the pool, then run a full GC
++//! runtime.materialize_count(); // DOM objects materialized on this script thread
++//! runtime.materialize_calls(); // calls to `materialize_if_needed`, including no-ops
++//! runtime.reset_materialize_stats();
++//! runtime.dom_stub_count();    // live DOM stubs on this script thread
++//! runtime.dom_stub_size();     // bytes those stubs occupy (32B each, the stub itself)
++//! runtime.obj_count();         // live JSObjects on this script thread
++//! runtime.obj_size();          // bytes those objects occupy (the JSObject itself, 64B each)
++//! runtime.memory_usage();      // [objCount, objSize, domStubCount, domStubSize] in one heap walk
++//! runtime.memory_stats();      // append JSObject/property/DOM-stub sizes + pool count/size to a CSV
++//! ```
++//!
++//! The `materialize_*` functions only exist when the process environment variable
++//! `SERVO_LAZY_BINDING_STATS` is set; see `tests/gc/lazy-binding/`.
++//!
++//! `memory_stats()` appends one row to `$SERVO_MEMORY_STATS_PATH` through the
++//! engine's `js::quickjs::append_memory_stats`, which owns the CSV format and the
++//! sampling during runtime shutdown. The CSV is opt-in.
++//!
++//! This is a debug hook, not a web API: it is installed on a `Window` only when
++//! the `dom_testutils_enabled` preference is set and should not be relied on by
++//! ordinary pages.
++
++use std::ffi::CStr;
++use std::ptr::NonNull;
++
++use js::context::JSContext;
++use js::jsapi::{
++    CallArgs, GCReason, HandleValueArray, JS_GetFunctionObject, JSContext as RawJSContext,
++    JSPROP_ENUMERATE,
++};
++use js::jsval::{DoubleValue, Int32Value, JSVal, ObjectValue, UndefinedValue};
++use js::realm::AutoRealm;
++use js::rust::HandleObject;
++use js::rust::wrappers2::{
++    JS_DefineProperty3, JS_GC, JS_NewFunction, JS_NewPlainObject, NewArrayObject,
++};
++
++/// The QuickJS reference count of the object behind `val`, or `0` for values
++/// that do not carry one (numbers, strings, booleans, null, undefined).
++///
++/// This is the engine's own count: it includes every `Dup` on the object, i.e.
++/// references from JS, from the Servo-side `Dom<T>` wrappers, and the
++/// autorelease pool. It is not the number of JS variables pointing at it.
++///
++/// Reading a value passed to a native function sees one extra count: the VM
++/// stack copy the caller made when pushing the argument, freed after the call.
++/// `qjs_refcount` subtracts it; other callers must do the same if they want the
++/// count at rest.
++#[expect(unsafe_code)]
++pub fn get_ref_count(val: &JSVal) -> i32 {
++    let val = val.to_qjs();
++    if !val.has_ref_count() || val.ptr().is_null() {
++        return 0;
++    }
++    // SAFETY: `val` carries a reference count, so the count lives in the
++    // `JSGCObjectHeader` its pointer points to.
++    unsafe { js::qjs::JS_GetRefCount(val) }
++}
++
++#[expect(unsafe_code)]
++unsafe extern "C" fn qjs_gc(cx: *mut RawJSContext, _argc: u32, _vp: *mut JSVal) -> bool {
++    let mut cx = unsafe {
++        // SAFETY: We are in a JS hook, so `cx` is a valid `JSContext`.
++        JSContext::from_ptr(NonNull::new(cx).expect("JSContext is not null in a JS hook"))
++    };
++    // SAFETY: `cx` is valid; `GCReason::API` is the generic "the embedder asked" reason.
++    unsafe { JS_GC(&mut cx, GCReason::API) };
++    true
++}
++
++#[expect(unsafe_code)]
++unsafe extern "C" fn qjs_refcount(_cx: *mut RawJSContext, argc: u32, vp: *mut JSVal) -> bool {
++    // SAFETY: We are in a JS hook, and `vp`/`argc` describe its arguments.
++    let args = unsafe { CallArgs::from_vp(vp, argc) };
++    // Reading the argument we are handling is itself a reference: the caller's
++    // `get_loc`/`get_field` duplicates the value onto the VM stack, and the
++    // caller frees that copy once this function returns (`OP_call` in
++    // quickjs.c, `for (i = -1; i < call_argc; i++) JS_FreeValue(...)`).
++    // Subtract it so the result is the count the object has at rest.
++    let count = get_ref_count(&args.get(0).get()).saturating_sub(1);
++    args.rval().set(Int32Value(count));
++    true
++}
++
++/// Drains the autorelease pool immediately, instead of at the end of the task.
++///
++/// Every value the engine handed to Rust, and every last reference Rust
++/// dropped, is released now. Values the JS engine still holds (globals, locals,
++/// the operand stack) keep their own references, so they survive; but a Rust
++/// frame further up the stack that is holding a raw value from the pool will
++/// have it freed underneath it.
++#[expect(unsafe_code)]
++unsafe extern "C" fn drain_pool(_cx: *mut RawJSContext, _argc: u32, _vp: *mut JSVal) -> bool {
++    js::quickjs::drain_autorelease_pool();
++    true
++}
++
++/// Drains the autorelease pool and then runs a full GC, as one operation, so a page can measure
++/// the combined cost of both. With `DRAIN_STATS=1` the total time is recorded as one
++/// `drain_pool_gc` line.
++#[expect(unsafe_code)]
++unsafe extern "C" fn drain_pool_gc(_cx: *mut RawJSContext, _argc: u32, _vp: *mut JSVal) -> bool {
++    js::quickjs::drain_pool_and_gc();
++    true
++}
++
++/// Number of DOM stubs alive on this script thread.
++///
++/// A stub is a lazy-binding placeholder: it stands in for a DOM object that has not been
++/// materialized yet (or that materialized but is still referenced through its stub). The count
++/// walks the engine's GC object list, so it reflects every stub the runtime still owns,
++/// including those held by the autorelease pool.
++#[expect(unsafe_code)]
++unsafe extern "C" fn dom_stub_count(_cx: *mut RawJSContext, argc: u32, vp: *mut JSVal) -> bool {
++    // SAFETY: We are in a JS hook, and `vp`/`argc` describe its arguments.
++    let args = unsafe { CallArgs::from_vp(vp, argc) };
++    let (count, _) = js::quickjs::dom_stub_usage();
++    args.rval().set(count_value(count as u64));
++    true
++}
++
++/// Bytes occupied by the DOM stubs alive on this script thread: 32 bytes each on 64-bit, i.e.
++/// `sizeof(JSDomStub)`. Allocator block headers are not included; use `memory_stats()`'s
++/// `malloc_size` column for the allocator's view.
++#[expect(unsafe_code)]
++unsafe extern "C" fn dom_stub_size(_cx: *mut RawJSContext, argc: u32, vp: *mut JSVal) -> bool {
++    // SAFETY: We are in a JS hook, and `vp`/`argc` describe its arguments.
++    let args = unsafe { CallArgs::from_vp(vp, argc) };
++    let (_, size) = js::quickjs::dom_stub_usage();
++    args.rval().set(count_value(size as u64));
++    true
++}
++
++/// Number of JSObjects alive on this script thread.
++///
++/// Counts every object in the engine's GC object list: DOM wrappers, plain objects and
++/// functions. `JSDomStub`s are not `JSObject`s; use `dom_stub_count()` for those. Like the stub
++/// counters, the walk includes objects the autorelease pool still holds, so drain the pool
++/// before comparing counts taken at different points.
++#[expect(unsafe_code)]
++unsafe extern "C" fn obj_count(_cx: *mut RawJSContext, argc: u32, vp: *mut JSVal) -> bool {
++    // SAFETY: We are in a JS hook, and `vp`/`argc` describe its arguments.
++    let args = unsafe { CallArgs::from_vp(vp, argc) };
++    let (count, _) = js::quickjs::obj_usage();
++    args.rval().set(count_value(count as u64));
++    true
++}
++
++/// Bytes occupied by the JSObjects alive on this script thread: `sizeof(JSObject)` each
++/// (64 bytes on 64-bit). Property slots, shapes and strings are not included; `memory_stats()`
++/// records those separately.
++#[expect(unsafe_code)]
++unsafe extern "C" fn obj_size(_cx: *mut RawJSContext, argc: u32, vp: *mut JSVal) -> bool {
++    // SAFETY: We are in a JS hook, and `vp`/`argc` describe its arguments.
++    let args = unsafe { CallArgs::from_vp(vp, argc) };
++    let (_, size) = js::quickjs::obj_usage();
++    args.rval().set(count_value(size as u64));
++    true
++}
++
++/// The live memory counters of this script thread, in one full heap walk, as a four-element
++/// array: `[objCount, objSize, domStubCount, domStubSize]`.
++///
++/// ```js
++/// const [objCount, objSize, stubCount, stubSize] = runtime.memory_usage();
++/// ```
++///
++/// The values are the same ones `obj_count()`, `obj_size()`, `dom_stub_count()` and
++/// `dom_stub_size()` return, but those four each walk the engine's whole GC object list, while
++/// this function reads all of them from a single walk. `objSize` counts one `sizeof(JSObject)`
++/// per object and `stubSize` one `sizeof(JSDomStub)` per stub; property slots, shapes, strings
++/// and allocator overhead are excluded (`memory_stats()` records those).
++#[expect(unsafe_code)]
++unsafe extern "C" fn memory_usage(cx: *mut RawJSContext, argc: u32, vp: *mut JSVal) -> bool {
++    let mut cx = unsafe {
++        // SAFETY: We are in a JS hook, so `cx` is a valid `JSContext`.
++        JSContext::from_ptr(NonNull::new(cx).expect("JSContext is not null in a JS hook"))
++    };
++    // SAFETY: We are in a JS hook, and `vp`/`argc` describe its arguments.
++    let args = unsafe { CallArgs::from_vp(vp, argc) };
++    let (obj_count, obj_size, stub_count, stub_size) = js::quickjs::memory_usage();
++    // SAFETY: `cx` is the context of this hook; `array` is rooted while we set the result.
++    unsafe {
++        rooted!(&in(cx) let values = vec![
++            count_value(obj_count as u64),
++            count_value(obj_size as u64),
++            count_value(stub_count as u64),
++            count_value(stub_size as u64),
++        ]);
++        rooted!(&in(cx) let array = NewArrayObject(&mut cx, &HandleValueArray::from(&values)));
++        assert!(
++            !array.get().is_null(),
++            "Failed to allocate the memory_usage array"
++        );
++        args.rval().set(ObjectValue(array.get()));
++    }
++    true
++}
++
++/// Appends one row with the current runtime's JSObject, Property and DOM stub sizes/counts,
++/// `memory_used_size`, `malloc_size`, and the number/size of values in the Rust-side
++/// autorelease pool, to `$SERVO_MEMORY_STATS_PATH`. Does nothing when the environment variable
++/// is not set (the CSV is opt-in) or when there is no live runtime.
++///
++/// The engine defines the CSV format and uses the same runtime ID for page and shutdown samples.
++#[expect(unsafe_code)]
++unsafe extern "C" fn memory_stats(_cx: *mut RawJSContext, argc: u32, vp: *mut JSVal) -> bool {
++    // SAFETY: We are in a JS hook, and `vp`/`argc` describe its arguments.
++    let args = unsafe { CallArgs::from_vp(vp, argc) };
++    js::quickjs::append_memory_stats();
++    args.rval().set(UndefinedValue());
++    true
++}
++
++/// A JS number for a counter value: `Int32Value` while it fits, `DoubleValue` above that.
++///
++/// Both are JS Numbers (`typeof` is `"number"`); the int tag is just the compact
++/// representation. Values stay exact well past anything these counters reach.
++fn count_value(count: u64) -> JSVal {
++    if count <= i32::MAX as u64 {
++        Int32Value(count as i32)
++    } else {
++        DoubleValue(count as f64)
++    }
++}
++
++/// Number of DOM objects actually materialized on this script thread.
++#[expect(unsafe_code)]
++unsafe extern "C" fn materialize_count(_cx: *mut RawJSContext, argc: u32, vp: *mut JSVal) -> bool {
++    // SAFETY: We are in a JS hook, and `vp`/`argc` describe its arguments.
++    let args = unsafe { CallArgs::from_vp(vp, argc) };
++    let stats = crate::lazy_binding_stats::stats();
++    args.rval().set(count_value(stats.materialized));
++    true
++}
++
++/// Number of calls to `materialize_if_needed` on this script thread, including no-ops.
++#[expect(unsafe_code)]
++unsafe extern "C" fn materialize_calls(_cx: *mut RawJSContext, argc: u32, vp: *mut JSVal) -> bool {
++    // SAFETY: We are in a JS hook, and `vp`/`argc` describe its arguments.
++    let args = unsafe { CallArgs::from_vp(vp, argc) };
++    let stats = crate::lazy_binding_stats::stats();
++    args.rval().set(count_value(stats.calls));
++    true
++}
++
++/// Clears both materialization counters for this script thread.
++#[expect(unsafe_code)]
++unsafe extern "C" fn reset_materialize_stats(
++    _cx: *mut RawJSContext,
++    argc: u32,
++    vp: *mut JSVal,
++) -> bool {
++    crate::lazy_binding_stats::reset();
++    // SAFETY: We are in a JS hook, and `vp`/`argc` describe its arguments.
++    let args = unsafe { CallArgs::from_vp(vp, argc) };
++    args.rval().set(UndefinedValue());
++    true
++}
++
++/// Defines `name` on `obj` as a native function calling `call`.
++#[expect(unsafe_code)]
++unsafe fn define_method(
++    cx: &mut JSContext,
++    obj: HandleObject,
++    name: &CStr,
++    call: unsafe extern "C" fn(*mut RawJSContext, u32, *mut JSVal) -> bool,
++) {
++    // SAFETY: `cx` is in the realm of `obj`, and every pointer checked below
++    // comes from the engine.
++    unsafe {
++        let function = JS_NewFunction(cx, Some(call), 0, 0, name.as_ptr());
++        assert!(!function.is_null());
++        let function_object = JS_GetFunctionObject(function);
++        rooted!(&in(cx) let mut function_object = function_object);
++        let defined = JS_DefineProperty3(
++            cx,
++            obj,
++            name.as_ptr(),
++            function_object.handle(),
++            JSPROP_ENUMERATE as u32,
++        );
++        assert!(defined);
++    }
++}
++
++/// Installs the `runtime` object on `global` (the Window's global object).
++#[expect(unsafe_code)]
++pub fn init_runtime_helper(cx: &mut JSContext, global: HandleObject) {
++    let mut realm = AutoRealm::new_from_handle(cx, global);
++    let cx = &mut realm;
++    unsafe {
++        rooted!(&in(cx) let mut runtime = JS_NewPlainObject(cx));
++        let runtime = runtime.handle();
++        define_method(cx, runtime, c"qjs_gc", qjs_gc);
++        define_method(cx, runtime, c"qjs_refcount", qjs_refcount);
++        define_method(cx, runtime, c"drain_pool", drain_pool);
++        define_method(cx, runtime, c"drain_pool_gc", drain_pool_gc);
++        define_method(cx, runtime, c"dom_stub_count", dom_stub_count);
++        define_method(cx, runtime, c"dom_stub_size", dom_stub_size);
++        define_method(cx, runtime, c"obj_count", obj_count);
++        define_method(cx, runtime, c"obj_size", obj_size);
++        define_method(cx, runtime, c"memory_usage", memory_usage);
++        define_method(cx, runtime, c"memory_stats", memory_stats);
++        // Off by default: the accessors are a test hook, not a web API, and exposing them
++        // changes the properties visible on `window.runtime`.
++        if crate::lazy_binding_stats::enabled() {
++            define_method(cx, runtime, c"materialize_count", materialize_count);
++            define_method(cx, runtime, c"materialize_calls", materialize_calls);
++            define_method(
++                cx,
++                runtime,
++                c"reset_materialize_stats",
++                reset_materialize_stats,
++            );
++        }
++        let defined = JS_DefineProperty3(
++            cx,
++            global,
++            c"runtime".as_ptr(),
++            runtime,
++            JSPROP_ENUMERATE as u32,
++        );
++        assert!(defined);
++    }
++}
+diff --git a/components/script_bindings/realms.rs b/components/script_bindings/realms.rs
+index 91b36661622..6b605012cd3 100644
+--- a/components/script_bindings/realms.rs
++++ b/components/script_bindings/realms.rs
+@@ -16,6 +16,6 @@ pub fn enter_auto_realm<'cx, D: DomTypes>(
+ ) -> AutoRealm<'cx> {
+     AutoRealm::new(
+         cx,
+-        NonNull::new(object.reflector().get_jsobject().get()).unwrap(),
++        NonNull::new(object.reflector().rootable().get()).unwrap(),
+     )
+ }
+diff --git a/components/script_bindings/refcounted.rs b/components/script_bindings/refcounted.rs
+index 77aa4451e6a..a19128ee8bd 100644
+--- a/components/script_bindings/refcounted.rs
++++ b/components/script_bindings/refcounted.rs
+@@ -183,7 +183,7 @@ impl LiveDOMReferences {
+                 // QuickJS: a table entry holds a count on the object until it is swept.
+                 #[cfg(feature = "js-quickjs")]
+                 unsafe {
+-                    js::quickjs::retain_object((*(ptr as *const Reflector)).get_jsobject().get())
++                    js::quickjs::retain_object((*(ptr as *const Reflector)).rootable().get())
+                 };
+                 let refcount = Arc::new(unsafe { TrustedReference::new(ptr) });
+                 entry.insert(Arc::downgrade(&refcount));
+@@ -215,9 +215,7 @@ pub fn sweep_live_references() {
+             if Weak::upgrade(value).is_some() {
+                 return true;
+             }
+-            unsafe {
+-                js::quickjs::release_object((*(*ptr as *const Reflector)).get_jsobject().get())
+-            };
++            unsafe { js::quickjs::release_object((*(*ptr as *const Reflector)).rootable().get()) };
+             false
+         });
+     });
+diff --git a/components/script_bindings/reflector.rs b/components/script_bindings/reflector.rs
+index 361a6130cb6..9154b822489 100644
+--- a/components/script_bindings/reflector.rs
++++ b/components/script_bindings/reflector.rs
+@@ -5,18 +5,41 @@
+ #![cfg_attr(crown, allow(crown::jscontext_first_arg))]
+ 
+ use std::cell::Cell;
++#[cfg(feature = "js-quickjs")]
++use std::ffi::c_void;
+ use std::rc::Rc;
+ 
+ use js::context::JSContext;
++#[cfg(feature = "js-quickjs")]
++use js::jsapi::JS_SetReservedSlot;
+ use js::jsapi::{AddAssociatedMemory, Heap, JSObject, MemoryUse, RemoveAssociatedMemory};
+-use js::rust::HandleObject;
++#[cfg(feature = "js-quickjs")]
++use js::jsapi::{JSAutoRealm, JSClass};
++#[cfg(feature = "js-quickjs")]
++use js::jsval::{PrivateValue, UndefinedValue};
++#[cfg(feature = "js-quickjs")]
++use js::quickjs::{
++    JS_GetDomStubDomPtr, JS_GetDomStubInfo, JS_GetDomStubPoolRefCount, JS_GetDomStubRefCount,
++    JS_IsDomStub, JS_UnbindDomStub,
++};
++#[cfg(feature = "js-quickjs")]
++use js::rust::wrappers2::{
++    JS_InitializePropertiesFromCompatibleNativeObject, JS_NewObjectWithGivenProto,
++};
++use js::rust::{HandleObject, MutableHandleObject};
+ use malloc_size_of_derive::MallocSizeOf;
+ 
++#[cfg(feature = "js-quickjs")]
++use crate::conversions::DOM_OBJECT_SLOT;
+ use crate::conversions::DerivedFrom;
++#[cfg(feature = "js-quickjs")]
++use crate::import::module::JS_GetReservedSlot;
+ use crate::interfaces::GlobalScopeHelpers;
+ use crate::iterable::{Iterable, IterableIterator};
+ use crate::realms::enter_auto_realm;
+ use crate::root::{Dom, DomRoot, Root};
++#[cfg(feature = "js-quickjs")]
++use crate::utils::{DOM_PROTO_UNFORGEABLE_HOLDER_SLOT, DOMJSClass};
+ use crate::{DomTypes, JSTraceable};
+ 
+ pub trait AssociatedMemorySize: Default {
+@@ -38,6 +61,10 @@ impl AssociatedMemorySize for AssociatedMemory {
+     }
+ }
+ 
++/// The generated `GetProtoObject` of an interface: returns its prototype in the realm of
++/// `global`, creating the prototype, its interface object and its unforgeable holder if needed.
++pub type ProtoObjectFn = fn(&mut js::context::JSContext, HandleObject<'_>, MutableHandleObject<'_>);
++
+ /// A struct to store a reference to the reflector of a DOM object.
+ #[derive(MallocSizeOf)]
+ #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+@@ -45,6 +72,14 @@ impl AssociatedMemorySize for AssociatedMemory {
+ // QuickJS: `Dom<T>` reads `object` through a `*const Reflector<()>`, whatever `T` is.
+ #[cfg_attr(feature = "js-quickjs", repr(C))]
+ pub struct Reflector<T = ()> {
++    /// QuickJS: the interface's class (`WrapConfig::class`), recorded by `wrap`.
++    ///
++    /// A `JSDomStub` stores only its DOM node and realm; the shim reads this back from the node
++    /// pointer at offset 0 to find the interface's finalizer and trace hook. **It must stay the
++    /// first field**: mozjs's `engine::class::ReflectorHeader` mirrors that.
++    #[cfg(feature = "js-quickjs")]
++    #[ignore_malloc_size_of = "shared per interface, owned by codegen"]
++    dom_js_class: Cell<*const DOMJSClass>,
+     #[ignore_malloc_size_of = "defined and measured in rust-mozjs"]
+     object: Heap<*mut JSObject>,
+     /// Associated memory size (of rust side). Used for memory reporting to SM.
+@@ -56,6 +91,11 @@ pub struct Reflector<T = ()> {
+     counted: Cell<bool>,
+ }
+ 
++/// The QuickJS shim reads the interface class of a `JSDomStub` from the DOM node pointer at
++/// offset 0 (mozjs `engine::class::ReflectorHeader`), so `dom_js_class` must stay first.
++#[cfg(feature = "js-quickjs")]
++const _: () = assert!(std::mem::offset_of!(Reflector<()>, dom_js_class) == 0);
++
+ unsafe impl<T> js::gc::Traceable for Reflector<T> {
+     unsafe fn trace(&self, tracer: *mut js::jsapi::JSTracer) {
+         // QuickJS: only a counted object may be marked.
+@@ -89,13 +129,49 @@ impl<T> PartialEq for Reflector<T> {
+ }
+ 
+ impl<T> Reflector<T> {
+-    /// Get the reflector.
+     #[inline]
+     pub fn get_jsobject(&self) -> HandleObject<'_> {
++        // A `JSDomStub` is not a `JSObject`: handing it out as one makes QuickJS read the stub's
++        // fields as `JSObject` fields. Materialize before calling this.
++        #[cfg(feature = "js-quickjs")]
++        unsafe {
++            if JS_IsDomStub(self.object.get()) {
++                panic!("get_jsobject() called on a reflector whose object is a JSDomStub");
++            }
++        }
+         // We're rooted, so it's safe to hand out a handle to object in Heap
+         unsafe { HandleObject::from_raw(self.object.handle()) }
+     }
+ 
++    /// QuickJS: the interface's class, recorded by `wrap`; null for objects that were never
++    /// wrapped (and for every reflector in non-QuickJS builds).
++    #[cfg(feature = "js-quickjs")]
++    #[inline]
++    pub fn dom_js_class(&self) -> *const DOMJSClass {
++        self.dom_js_class.get()
++    }
++
++    /// QuickJS: record the interface's class, before creating the object's `JSDomStub`.
++    #[cfg(feature = "js-quickjs")]
++    #[inline]
++    pub(crate) fn set_dom_js_class(&self, class: *const DOMJSClass) {
++        self.dom_js_class.set(class);
++    }
++
++    /// Return a raw pointer to the DOM object that owns this `Reflector`.
++    ///
++    /// By Servo convention, every DOM struct has its `Reflector` as its first field, so the
++    /// address of the `Reflector` is also the address of the surrounding DOM struct. This is the
++    /// pointer stored in `DOM_OBJECT_SLOT` of the corresponding JS object.
++    ///
++    /// Unlike [`Self::get_jsobject`], this does not change when a `JSDomStub` is materialized into
++    /// a real `JSObject`, so it can be used as a stable node identity (e.g. for `OpaqueNode`).
++    #[cfg(feature = "js-quickjs")]
++    #[inline]
++    pub fn get_dom_obj_ptr(&self) -> *mut c_void {
++        self as *const Reflector<T> as *mut c_void
++    }
++
+     /// Get the cached prototype ID.
+     #[inline]
+     pub fn proto_id(&self) -> u16 {
+@@ -145,12 +221,164 @@ impl<T> Reflector<T> {
+         unsafe { *self.object.get_unsafe() = std::ptr::null_mut() };
+     }
+ 
++    /// QuickJS: replaces the object the reflector points at, e.g. when a `JSDomStub` is
++    /// materialized into a real `JSObject`. The old object must already have been freed or
++    /// otherwise made unreachable.
++    ///
++    /// # Safety
++    ///
++    /// The provided [`JSObject`] pointer must point to a valid [`JSObject`].
++    #[cfg(feature = "js-quickjs")]
++    pub(crate) unsafe fn rebind_jsobject(&self, object: *mut JSObject) {
++        assert!(!self.object.get().is_null(), "Reflector not initialized");
++        assert!(!object.is_null());
++        assert!(!self.counted.get(), "Cannot rebind a counted reflector");
++        unsafe {
++            *self.object.get_unsafe() = object;
++            crate::root::quickjs_refs::register(self as *const Self as *const Reflector, object);
++        }
++    }
++
+     /// Return a pointer to the memory location at which the JS reflector
+     /// object is stored. Used to root the reflector, as
+     /// required by the JSAPI rooting APIs.
+     pub fn rootable(&self) -> &Heap<*mut JSObject> {
+         &self.object
+     }
++
++    /// Materialize the object the reflector points at, if it is still a `JSDomStub`.
++    ///
++    /// The reflector's old `JSDomStub` is unbound from the DOM node: it stays allocated until the
++    /// pool drops the references it holds, but no longer finalizes the node. The stub's non-pool
++    /// references are carried over to the new `JSObject`; its pool references remain in the pool
++    /// until the next drain. Afterwards the reflector points at the new `JSObject`.
++    ///
++    /// Everything materialization needs is read from the stub (DOM node, realm) or from the
++    /// per-interface class recorded on the reflector (`DOMJSClass`: the `JSClass` itself, the
++    /// canonical prototype function, the unforgeable members). The stub is always materialized
++    /// with the interface's canonical prototype, which is created here; an object created with a
++    /// caller-given prototype (a subclassed DOM constructor) is a real `JSObject` from the start
++    /// and never a stub.
++    /// The new object is created with the class and realm recorded on the stub (the object's
++    /// actual interface), not with those of the static type it is currently handled as. E.g.
++    /// `document.getElementById` returns `Element`, but the object may be an `HTMLDivElement`:
++    /// using `Element` would fail `this` checks for members declared on subinterfaces and would
++    /// finalize the object through the wrong Rust type.
++    ///
++    /// The interface's canonical prototype is created here, lazily: an object that is never handed
++    /// to JS does not create its interface's prototype or interface object.
++    ///
++    /// This must run before the object is handed to JS: QuickJS inspects the value as a regular
++    /// object in some conversions (e.g. `ResolvePromise` reads its `then` property), which a
++    /// `JSDomStub` cannot support.
++    #[cfg(feature = "js-quickjs")]
++    pub fn materialize_if_needed(&self) {
++        crate::lazy_binding_stats::record_call();
++        let stub = self.object.get();
++        if !unsafe { JS_IsDomStub(stub) } {
++            // Already materialized, or a proxy: neither is a `JSDomStub`.
++            return;
++        }
++        crate::lazy_binding_stats::record_materialized();
++
++        unsafe {
++            let dom_ptr = JS_GetDomStubDomPtr(stub);
++            assert!(!dom_ptr.is_null(), "JSDomStub without a DOM object");
++
++            // Read the realm's global and shim context before unbinding the stub:
++            // `JS_UnbindDomStub` clears the realm and releases the stub's reference to it.
++            let mut scope: *mut JSObject = std::ptr::null_mut();
++            let mut raw_cx: *mut js::jsapi::JSContext = std::ptr::null_mut();
++            JS_GetDomStubInfo(stub, &mut scope, &mut raw_cx);
++            assert!(!scope.is_null());
++            assert!(!raw_cx.is_null(), "JSDomStub without a live runtime");
++
++            // The per-interface data, recorded on the reflector by `wrap`: the class and the
++            // `DOMClass` shared by every object of the interface.
++            let dom_js_class = self.dom_js_class();
++            assert!(
++                !dom_js_class.is_null(),
++                "JSDomStub without an interface class"
++            );
++            // `DOMJSClass::base` is its first field, so this pointer also names the `JSClass`.
++            let class = dom_js_class as *const JSClass;
++            let dom_class = &(*dom_js_class).dom_class;
++
++            // Recover the shim context from the stub's realm, which the stub keeps alive, rather
++            // than from the thread-local one.
++            let mut cx = JSContext::from_ptr(std::ptr::NonNull::new_unchecked(raw_cx));
++            let cx = &mut cx;
++
++            rooted!(&in(cx) let mut rval = std::ptr::null_mut::<JSObject>());
++
++            // The stub was created inside the realm of its global: create the canonical prototype
++            // and the real object there, not in whatever realm triggered materialization. The
++            // guard also restores the realm if an assert below panics.
++            let _ac = JSAutoRealm::new(cx.raw_cx(), scope);
++
++            // Create the interface's canonical prototype (and its unforgeable holder), lazily.
++            // The global is kept alive by its realm, so a handle into this stack slot is valid
++            // for the duration of the call.
++            rooted!(&in(cx) let mut canonical_proto = std::ptr::null_mut::<JSObject>());
++            (dom_class.proto_object_fn)(
++                cx,
++                HandleObject::from_marked_location(&scope),
++                canonical_proto.handle_mut(),
++            );
++            assert!(!canonical_proto.is_null());
++
++            // Bind to a real JSObject, carrying over the stub's non-pool references. The pool
++            // entries that keep the stub alive are dropped by a later drain; only `k - m`
++            // references belong to Rust or JS. The new object's initial count is itself adopted
++            // into the pool and will be released by that drain, so retain all `k - m` transferred
++            // references without adding pool entries.
++            let ref_count = JS_GetDomStubRefCount(stub);
++            let pool_ref_count = JS_GetDomStubPoolRefCount(stub);
++            assert!(
++                pool_ref_count <= ref_count as u32,
++                "JSDomStub pool has more references than the object"
++            );
++            let transferred_ref_count = ref_count - pool_ref_count as i32;
++            assert!(
++                transferred_ref_count >= 1,
++                "materializing a JSDomStub with no non-pool reference"
++            );
++            let proto = canonical_proto.get();
++            rval.set(JS_NewObjectWithGivenProto(
++                cx,
++                class,
++                HandleObject::from_marked_location(&proto),
++            ));
++            assert!(!rval.is_null());
++            js::quickjs::retain_object_count(rval.get(), transferred_ref_count as u32);
++            JS_SetReservedSlot(rval.get(), DOM_OBJECT_SLOT, &PrivateValue(dom_ptr));
++
++            // Copy the legacy unforgeable properties, which the interface defines on its holder,
++            // onto the instance.
++            if dom_class.has_legacy_unforgeable_members {
++                let mut slot = UndefinedValue();
++                JS_GetReservedSlot(
++                    canonical_proto.get(),
++                    DOM_PROTO_UNFORGEABLE_HOLDER_SLOT,
++                    &mut slot,
++                );
++                rooted!(&in(cx) let mut unforgeable_holder = std::ptr::null_mut::<JSObject>());
++                unforgeable_holder.handle_mut().set(slot.to_object());
++                assert!(JS_InitializePropertiesFromCompatibleNativeObject(
++                    cx,
++                    rval.handle(),
++                    unforgeable_holder.handle(),
++                ));
++            }
++
++            // The new object holds its own realm reference (`ObjectData::new`): only now is it
++            // safe to detach the stub's node and drop the stub's reference to the realm. The
++            // stub must no longer finalize the node before its non-pool references are released.
++            JS_UnbindDomStub(cx, stub);
++            js::quickjs::release_dom_stub_count(stub, transferred_ref_count as u32);
++            self.rebind_jsobject(rval.get());
++        }
++    }
+ }
+ 
+ impl<T: AssociatedMemorySize> Reflector<T> {
+@@ -159,6 +387,8 @@ impl<T: AssociatedMemorySize> Reflector<T> {
+     #[expect(clippy::new_without_default)]
+     pub fn new() -> Reflector<T> {
+         Reflector {
++            #[cfg(feature = "js-quickjs")]
++            dom_js_class: Cell::new(std::ptr::null()),
+             object: Heap::default(),
+             proto_id: Cell::new(u16::MAX),
+             size: T::default(),
+diff --git a/components/script_bindings/root.rs b/components/script_bindings/root.rs
+index 559d07a5a1b..6c271b6ecb6 100644
+--- a/components/script_bindings/root.rs
++++ b/components/script_bindings/root.rs
+@@ -581,7 +581,7 @@ pub(crate) mod quickjs_refs {
+     /// # Safety
+     /// `reflector` must be the reflector of a live DOM object.
+     pub(crate) unsafe fn retain(reflector: *const Reflector) {
+-        let object = unsafe { (*reflector).get_jsobject().get() };
++        let object = unsafe { (*reflector).rootable().get() };
+         if object.is_null() {
+             PENDING.with(|p| *p.borrow_mut().entry(reflector as usize).or_insert(0) += 1);
+             return;
+@@ -606,7 +606,7 @@ pub(crate) mod quickjs_refs {
+                 },
+             }
+         } else {
+-            unsafe { (*reflector).get_jsobject().get() }
++            unsafe { (*reflector).rootable().get() }
+         };
+         if object.is_null() {
+             assert!(
+diff --git a/components/script_bindings/utils.rs b/components/script_bindings/utils.rs
+index 45eed507ed2..49dba3243ea 100644
+--- a/components/script_bindings/utils.rs
++++ b/components/script_bindings/utils.rs
+@@ -70,6 +70,14 @@ pub struct DOMClass {
+ 
+     /// The `Globals` flag for this global interface, if any.
+     pub global: Globals,
++
++    /// Creates this interface's canonical prototype lazily, when a `JSDomStub` of this
++    /// interface is first materialized into a real `JSObject`.
++    pub proto_object_fn: crate::reflector::ProtoObjectFn,
++
++    /// Whether this interface has `[LegacyUnforgeable]` members to copy into materialized
++    /// objects.
++    pub has_legacy_unforgeable_members: bool,
+ }
+ unsafe impl Sync for DOMClass {}
+ 
+diff --git a/components/script_bindings/wrap.rs b/components/script_bindings/wrap.rs
+index 4590a039558..fd3677b6b88 100644
+--- a/components/script_bindings/wrap.rs
++++ b/components/script_bindings/wrap.rs
+@@ -8,25 +8,27 @@ use js::JSCLASS_IS_GLOBAL;
+ use js::context::JSContext;
+ use js::gc::{HandleObject, MutableHandleObject};
+ use js::glue::SetProxyReservedSlot;
+-use js::jsapi::{JS_SetReservedSlot, JSAutoRealm, JSClass, JSObject};
++use js::jsapi::{JSAutoRealm, JSClass, JSObject};
+ use js::jsval::{PrivateValue, UndefinedValue};
++#[cfg(feature = "js-quickjs")]
++use js::quickjs::JS_NewDomStub;
+ use js::rust::wrappers2::{
+-    JS_InitializePropertiesFromCompatibleNativeObject, JS_WrapObject, NewProxyObject,
++    JS_InitializePropertiesFromCompatibleNativeObject, JS_NewObjectWithGivenProto, JS_WrapObject,
++    NewProxyObject,
+ };
+ use js::rust::{Handle, get_context_realm, get_object_class, get_object_realm};
+ 
+ use crate::codegen::PrototypeList;
+ use crate::conversions::DOM_OBJECT_SLOT;
+-use crate::import::module::JS_GetReservedSlot;
+-use crate::js::JS_NewObjectWithGivenProto;
++use crate::import::module::{JS_GetReservedSlot, JS_SetReservedSlot};
+ use crate::proxyhandler::ensure_expando_object;
++use crate::reflector::ProtoObjectFn;
+ use crate::root::{DomRoot, MaybeUnreflectedDom, Root};
+ use crate::utils::DOM_PROTO_UNFORGEABLE_HOLDER_SLOT;
++#[cfg(feature = "js-quickjs")]
++use crate::utils::DOMJSClass;
+ use crate::{DomObject, DomTypes, MutDomObject};
+ 
+-type ProtoObjectFn = fn(&mut js::context::JSContext, HandleObject, MutableHandleObject);
+-
+-/// TODO: unforgeable is missing
+ pub(crate) struct WrapConfig {
+     pub(crate) is_maybe_cross_origin_object: bool,
+     pub(crate) is_proxy: bool,
+@@ -48,11 +50,20 @@ pub(crate) unsafe fn wrap<T: MutDomObject, D: DomTypes>(
+ ) -> DomRoot<T> {
+     unsafe {
+         rooted!(&in(cx) let mut obj = ptr::null_mut::<JSObject>());
++        let dom_ptr = raw.as_ptr();
++        #[cfg(feature = "js-quickjs")]
++        if !config.is_proxy {
++            // Record the interface class on the reflector; the shim reads it back from the node
++            // pointer to find the interface's finalizer and trace hook.
++            (*dom_ptr)
++                .reflector()
++                .set_dom_js_class(config.class.unwrap() as *const JSClass as *const DOMJSClass);
++        }
+         wrap_object(
+             cx,
+             &scope.reflector().get_jsobject(),
+             given_proto,
+-            raw.as_ptr() as *const c_void,
++            dom_ptr as *const c_void,
+             &config,
+             obj.handle_mut(),
+         );
+@@ -76,11 +87,58 @@ unsafe fn wrap_object(
+         assert!(((*get_object_class(scope.get())).flags & JSCLASS_IS_GLOBAL) != 0);
+         let _ac = JSAutoRealm::new(cx.raw_cx(), scope.get());
+ 
++        // Not a proxy object: either a lazily created `JSDomStub` (the common case in QuickJS),
++        // or a real object created eagerly.
++        if !config.is_proxy {
++            let class = config.class.unwrap();
++
++            // QuickJS, the common case: no caller-given prototype. Keep the object lazy. The
++            // canonical prototype, and this interface's unforgeable holder with it, is created the
++            // first time the object is handed to JS (see `Reflector::materialize_if_needed`): an
++            // object that is never exposed does not create its interface's prototype.
++            #[cfg(feature = "js-quickjs")]
++            if given_proto.is_none() {
++                rval.set(JS_NewDomStub(cx, class, raw as *mut c_void));
++                assert!(!rval.is_null());
++                return;
++            }
++
++            // The canonical prototype still has to exist: it holds this interface's unforgeable
++            // members, even when the instance does not use it.
++            rooted!(&in(cx) let mut canonical_proto = ptr::null_mut::<JSObject>());
++            (config.proto_object_fn)(cx, *scope, canonical_proto.handle_mut());
++            assert!(!canonical_proto.is_null());
++
++            // A caller-given prototype (a subclassed DOM constructor, i.e.
++            // `new.target.prototype`) cannot be carried by a `JSDomStub` in QuickJS: a stub is
++            // always materialized with the interface's canonical prototype. Create the real
++            // object now, exactly as `Reflector::materialize_if_needed` would.
++            rooted!(&in(cx) let mut proto = canonical_proto.get());
++            if let Some(given) = given_proto {
++                proto.set(*given);
++                // The proto may come from another realm (e.g. a subclassed DOM constructor called
++                // across realms); make it a wrapper in this one first.
++                if get_context_realm(cx.raw_cx()) != get_object_realm(proto.get()) {
++                    assert!(JS_WrapObject(cx, proto.handle_mut()));
++                }
++            }
++
++            rval.set(JS_NewObjectWithGivenProto(cx, class, proto.handle()));
++            assert!(!rval.is_null());
++            JS_SetReservedSlot(rval.get(), DOM_OBJECT_SLOT, &PrivateValue(raw));
++
++            if config.has_legacy_unforgeable_members {
++                copy_legacy_unforgeable_members(cx, rval, canonical_proto.get());
++            }
++            return;
++        }
++
++        // Proxies are real objects from the start and need the canonical prototype now.
+         rooted!(&in(cx) let mut canonical_proto = ptr::null_mut::<JSObject>());
+         (config.proto_object_fn)(cx, *scope, canonical_proto.handle_mut());
+         assert!(!canonical_proto.is_null());
+ 
+-        if config.is_proxy {
++        {
+             let handler: *const libc::c_void = config.proxy_handler.unwrap();
+ 
+             if config.is_maybe_cross_origin_object {
+@@ -105,47 +163,39 @@ unsafe fn wrap_object(
+ 
+             assert!(!rval.is_null());
+             SetProxyReservedSlot(rval.get(), 0, &PrivateValue(raw));
+-        } else {
+-            rooted!(&in(cx) let mut proto = ptr::null_mut::<JSObject>());
+-            if let Some(given) = given_proto {
+-                proto.set(*given);
+-                if get_context_realm(cx.raw_cx()) != get_object_realm(*given) {
+-                    assert!(JS_WrapObject(cx, proto.handle_mut()));
+-                }
+-            } else {
+-                proto.set(*canonical_proto);
+-            }
+-            rval.set(JS_NewObjectWithGivenProto(
+-                cx,
+-                Some(config.class.unwrap()),
+-                proto.handle(),
+-            ));
+-            assert!(!rval.is_null());
+-            JS_SetReservedSlot(rval.get(), DOM_OBJECT_SLOT, &PrivateValue(raw));
+-        };
++        }
+ 
+-        // From here on we copy the legacy unforgeable properties to instance which was originally in a different function.
++        // A proxy cannot hold the properties itself: they go on its expando object, which the
++        // proxy handler forwards to.
+         if config.has_legacy_unforgeable_members {
+             rooted!(&in(cx) let mut expando = ptr::null_mut::<JSObject>());
+-            if config.is_proxy {
+-                ensure_expando_object(cx, rval.handle(), expando.handle_mut());
+-            }
+-
+-            let copy_fn = JS_InitializePropertiesFromCompatibleNativeObject;
+-
+-            let mut slot = UndefinedValue();
+-            JS_GetReservedSlot(
+-                canonical_proto.get(),
+-                DOM_PROTO_UNFORGEABLE_HOLDER_SLOT,
+-                &mut slot,
+-            );
+-            rooted!(&in(cx) let mut unforgeable_holder = ptr::null_mut::<JSObject>());
+-            unforgeable_holder.handle_mut().set(slot.to_object());
+-            if config.is_proxy {
+-                assert!(copy_fn(cx, expando.handle(), unforgeable_holder.handle()));
+-            } else {
+-                assert!(copy_fn(cx, rval.handle(), unforgeable_holder.handle()));
+-            }
++            ensure_expando_object(cx, rval.handle(), expando.handle_mut());
++            copy_legacy_unforgeable_members(cx, expando.handle_mut(), canonical_proto.get());
+         }
+     }
+ }
++
++/// Copies the interface's legacy unforgeable properties onto `target`, taking them from the
++/// unforgeable holder recorded on the interface's canonical prototype. They become
++/// non-configurable own properties of `target`.
++unsafe fn copy_legacy_unforgeable_members(
++    cx: &mut JSContext,
++    target: MutableHandleObject,
++    canonical_proto: *mut JSObject,
++) {
++    unsafe {
++        let mut slot = UndefinedValue();
++        JS_GetReservedSlot(
++            canonical_proto,
++            DOM_PROTO_UNFORGEABLE_HOLDER_SLOT,
++            &mut slot,
++        );
++        rooted!(&in(cx) let mut unforgeable_holder = ptr::null_mut::<JSObject>());
++        unforgeable_holder.handle_mut().set(slot.to_object());
++        assert!(JS_InitializePropertiesFromCompatibleNativeObject(
++            cx,
++            target.handle(),
++            unforgeable_holder.handle(),
++        ));
++    }
++}
+diff --git a/support/quickjs/cargo-config.toml b/support/quickjs/cargo-config.toml
+index a339f1e8dbf..540bd5ce287 100644
+--- a/support/quickjs/cargo-config.toml
++++ b/support/quickjs/cargo-config.toml
+@@ -10,4 +10,4 @@
+ SERVO_QUICKJS_DEBUGGER = "1"
+ 
+ [patch.crates-io]
+-mozjs = { git = "https://github.com/openharmony-rs/servo-quickjs", rev = "6ac4a17b197264851600edb124c7ef2b508c8f90" }
++mozjs = { git = "https://github.com/openharmony-rs/servo-quickjs.git", rev = "f75044482f5fef24a8570fad7560b5e6efd685b2" }

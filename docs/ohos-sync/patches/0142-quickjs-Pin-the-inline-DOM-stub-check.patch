@@ -1,0 +1,24 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "lqw@wsl" <lqw332664203@mail.ustc.edu.cn>
+Date: Wed, 2 Dec 2026 22:51:30 +0800
+Subject: [PATCH] quickjs: Pin the inline DOM stub check
+
+Use the published fork revision containing the GC header check for release performance measurement.
+
+Validation: Test by resolving the pinned revision on the QuickJS fork and checking the mozjs test targets with cargo check.
+AI-assisted: Codex verified the published revision and updated the Servo pin.
+Signed-off-by: Qingwei Li <lqw332664203@mail.ustc.edu.cn>
+---
+ support/quickjs/cargo-config.toml | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/support/quickjs/cargo-config.toml b/support/quickjs/cargo-config.toml
+index 540bd5ce287..cc86dafd5b9 100644
+--- a/support/quickjs/cargo-config.toml
++++ b/support/quickjs/cargo-config.toml
+@@ -10,4 +10,4 @@
+ SERVO_QUICKJS_DEBUGGER = "1"
+ 
+ [patch.crates-io]
+-mozjs = { git = "https://github.com/openharmony-rs/servo-quickjs.git", rev = "f75044482f5fef24a8570fad7560b5e6efd685b2" }
++mozjs = { git = "https://github.com/Lslightly/servo-quickjs.git", rev = "83c145b37ea55c718a58c268a2f9c36736bc424f" }

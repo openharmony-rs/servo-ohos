@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html>
+<body>
+<div id="host"></div>
+<script src="mb.js"></script>
+<script>
+  // Parse a subtree with insertAdjacentHTML, then access just its first child from JavaScript.
+  var runtime = window.runtime;
+  var host = document.getElementById("host");
+
+  // Warm up the parser before measuring to account for one-time allocations.
+  host.insertAdjacentHTML("beforeend", "<div></div>");
+  host.innerHTML = "";
+  void host.offsetWidth;
+  runtime.drain_pool_gc();
+
+  var N = 200;
+  var ROUNDS = 5;
+  // Initialize the console before the baseline so logging setup does not skew object counts.
+  console.log("warm-up");
+  // Allocate snapshot records before the baseline.
+  var base = MB.record();
+  var inserted = MB.record();
+  var queried = MB.record();
+  var deleted = MB.record();
+
+  var html = "";
+  for (var i = 0; i < N; i++) {
+    html += "<div></div>";
+  }
+
+  var round = 0;
+
+  // Collect in the next task so GC can reclaim parser fragment bookkeeping objects.
+  function runRound() {
+    host.insertAdjacentHTML("beforeend", html);
+    if (round === 0) {
+      MB.counts(inserted);
+    }
+
+    var first = host.firstElementChild;
+    if (round === 0) {
+      MB.counts(queried);
+    }
+
+    // Clear the host and flush layout to release references to the removed nodes.
+    first = null;
+    host.innerHTML = "";
+    void host.offsetWidth;
+    window.setTimeout(collect, 100);
+  }
+
+  function collect() {
+    runtime.drain_pool_gc();
+    MB.counts(deleted);
+
+    // Use a fixed tolerance each round to catch any cumulative growth.
+    MB.expectRange("object count returns to baseline after removal", -2, 4, MB.delta(deleted, base, "objects"));
+    MB.expectRange("object bytes return to baseline after removal", -128, 320, MB.delta(deleted, base, "objectBytes"));
+    MB.expectRange("stub count returns to baseline after removal", 0, 0, MB.delta(deleted, base, "stubs"));
+    MB.expectRange("stub bytes return to baseline after removal", 0, 0, MB.delta(deleted, base, "stubBytes"));
+
+    round++;
+    if (round < ROUNDS) {
+      runRound();
+      return;
+    }
+
+    MB.expectRange("the parser creates one stub per element", N, N + 5, MB.delta(inserted, base, "stubs")); // N+2
+    MB.expectRange("stub bytes grow with the stub count", N * 32, (N + 5) * 32, MB.delta(inserted, base, "stubBytes"));
+    MB.expectRange("parsing adds only fragment bookkeeping objects", -1, 3, MB.delta(inserted, base, "objects"));
+    MB.expectRange("parsing leaves object bytes near baseline", -128, 128, MB.delta(inserted, base, "objectBytes"));
+    MB.expectRange("accessing one parsed node materializes one JSObject", 1, 1, MB.delta(queried, inserted, "objects"));
+    MB.expectRange("accessing the node adds object bytes for one JSObject", 1, 64, MB.delta(queried, inserted, "objectBytes"));
+    MB.expectRange("accessing the parsed node releases its stub", -2, -1, MB.delta(queried, inserted, "stubs"));
+    MB.expectRange("accessing the node removes bytes for one stub", -64, -32, MB.delta(queried, inserted, "stubBytes"));
+
+    MB.finish("03-parser-insertadjacenthtml");
+  }
+
+  // Take the baseline in a later task so GC can reclaim the warm-up parser fragment.
+  window.setTimeout(function () {
+    runtime.drain_pool_gc();
+    MB.counts(base);
+    runRound();
+  }, 100);
+</script>
+</body>
+</html>

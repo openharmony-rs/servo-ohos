@@ -1,0 +1,1440 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Qingwei Li <lqw332664203@mail.ustc.edu.cn>
+Date: Wed, 2 Dec 2026 22:49:56 +0800
+Subject: [PATCH] tests: Add lazy-binding performance benchmarks and profiles
+
+Add the paired DOM microbenchmark, Samply recording and analysis, and Criterion benchmarks for class lookup and JS value conversion. Check for stats-free builds and support legacy baselines and reproducible reports.
+
+Validation: Test by comparing two QuickJS release builds for 15 paired runs, regenerating the CSV, and recording getElementById, parentNode, and nodeType with Samply.
+Validation: Test by running the QuickJS get_dom_class and to_jsval Criterion benchmarks.
+AI-assisted: Codex implemented and verified the runners, profile analysis, and benchmarks, and folded their follow-up fixes.
+Signed-off-by: Qingwei Li <lqw332664203@mail.ustc.edu.cn>
+---
+ .gitignore                                    |   4 +
+ components/script_bindings/Cargo.toml         |  10 +
+ .../script_bindings/benches/get_dom_class.rs  |  93 +++++++
+ .../script_bindings/benches/support/mod.rs    |  37 +++
+ .../script_bindings/benches/to_jsval.rs       | 156 ++++++++++++
+ tests/gc/lazy-binding/perf/analyze-profile.py | 230 +++++++++++++++++
+ tests/gc/lazy-binding/perf/compare.py         | 226 +++++++++++++++++
+ .../lazy-binding/perf/dom-microbenchmark.html | 109 +++++++++
+ .../perf/materialize-stats-probe.html         |  19 ++
+ .../perf/materialize_stats_probe.py           |  36 +++
+ .../lazy-binding/perf/profile-functions.json  | 231 ++++++++++++++++++
+ tests/gc/lazy-binding/perf/profile.py         | 112 +++++++++
+ tests/html/dom-microbenchmark.html            |  54 ----
+ 13 files changed, 1263 insertions(+), 54 deletions(-)
+ create mode 100644 components/script_bindings/benches/get_dom_class.rs
+ create mode 100644 components/script_bindings/benches/support/mod.rs
+ create mode 100644 components/script_bindings/benches/to_jsval.rs
+ create mode 100644 tests/gc/lazy-binding/perf/analyze-profile.py
+ create mode 100755 tests/gc/lazy-binding/perf/compare.py
+ create mode 100644 tests/gc/lazy-binding/perf/dom-microbenchmark.html
+ create mode 100644 tests/gc/lazy-binding/perf/materialize-stats-probe.html
+ create mode 100644 tests/gc/lazy-binding/perf/materialize_stats_probe.py
+ create mode 100644 tests/gc/lazy-binding/perf/profile-functions.json
+ create mode 100644 tests/gc/lazy-binding/perf/profile.py
+ delete mode 100644 tests/html/dom-microbenchmark.html
+
+diff --git a/.gitignore b/.gitignore
+index 3f52a1586c2..e074e135802 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -80,3 +80,7 @@ justfile
+ 
+ # devcontainer
+ devcontainer-lock.json
++.agents
++.claude
++local-debug
++.codex
+diff --git a/components/script_bindings/Cargo.toml b/components/script_bindings/Cargo.toml
+index fa17a96272f..d3850128889 100644
+--- a/components/script_bindings/Cargo.toml
++++ b/components/script_bindings/Cargo.toml
+@@ -73,6 +73,16 @@ name = "dom_partial_eq"
+ path = "benches/dom_partial_eq.rs"
+ harness = false
+ 
++[[bench]]
++name = "get_dom_class"
++harness = false
++required-features = ["js-quickjs"]
++
++[[bench]]
++name = "to_jsval"
++harness = false
++required-features = ["js-quickjs"]
++
+ [features]
+ bluetooth = []
+ devtools = []
+diff --git a/components/script_bindings/benches/get_dom_class.rs b/components/script_bindings/benches/get_dom_class.rs
+new file mode 100644
+index 00000000000..6c7a043a8cb
+--- /dev/null
++++ b/components/script_bindings/benches/get_dom_class.rs
+@@ -0,0 +1,93 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Measures the generated EventTarget::type_id lookup on warm QuickJS objects.
++
++mod support;
++
++use std::cell::Cell;
++use std::hint::black_box;
++use std::ptr;
++
++use criterion::{Criterion, criterion_group, criterion_main};
++use js::jsapi::{JSObject, OnNewGlobalHookOption};
++use js::quickjs::{JS_IsDomStub, JS_NewDomStub};
++use js::realm::AutoRealm;
++use js::rooted;
++use js::rust::wrappers2::{JS_NewGlobalObject, JS_NewObjectWithGivenProto};
++use js::rust::{JSEngine, RealmOptions, Runtime, SIMPLE_GLOBAL_CLASS};
++use script_bindings::codegen::InheritTypes::EventTargetTypeId;
++use script_bindings::conversions::get_dom_class;
++use script_bindings::reflector::{MutDomObject, Reflector};
++use support::EVENT_TARGET_CLASS;
++
++fn type_id(reflector: &Reflector) -> &'static EventTargetTypeId {
++    // SAFETY: Both benchmark reflectors hold live objects of EVENT_TARGET_CLASS.
++    unsafe {
++        &get_dom_class(reflector.rootable().get())
++            .unwrap()
++            .type_id
++            .eventtarget
++    }
++}
++
++fn bench(c: &mut Criterion) {
++    // The shim reads only the class pointer at offset zero of the stub's DOM pointer.
++    // With no class hooks, this stand-in for the Reflector header is never read as a full
++    // Rust DOM object. It outlives the runtime, including stub finalization.
++    let stub_header = Cell::new(ptr::from_ref(&EVENT_TARGET_CLASS.base));
++    let engine = JSEngine::init().unwrap();
++    let mut runtime = Runtime::new(engine.handle());
++    let cx = runtime.cx();
++
++    // SAFETY: Both objects are created and rooted in the same live realm. The class and
++    // the stub header outlive both roots and the runtime.
++    unsafe {
++        rooted!(&in(cx) let global = JS_NewGlobalObject(
++            cx,
++            &SIMPLE_GLOBAL_CLASS,
++            ptr::null_mut(),
++            OnNewGlobalHookOption::FireOnNewGlobalHook,
++            &*RealmOptions::default(),
++        ));
++        assert!(!global.get().is_null());
++        let mut realm = AutoRealm::new_from_handle(cx, global.handle());
++        let cx = &mut *realm;
++        rooted!(&in(cx) let null_proto = ptr::null_mut::<JSObject>());
++        rooted!(&in(cx) let object = JS_NewObjectWithGivenProto(
++            cx, &EVENT_TARGET_CLASS.base, null_proto.handle(),
++        ));
++        rooted!(&in(cx) let stub = JS_NewDomStub(
++            cx,
++            &EVENT_TARGET_CLASS.base,
++            stub_header.as_ptr().cast(),
++        ));
++        assert!(!stub.get().is_null() && JS_IsDomStub(stub.get()));
++        assert!(!object.get().is_null() && !JS_IsDomStub(object.get()));
++
++        let stub_reflector = Reflector::new();
++        let object_reflector = Reflector::new();
++        stub_reflector.init_reflector_without_associated_memory(stub.get());
++        object_reflector.init_reflector_without_associated_memory(object.get());
++        assert_eq!(type_id(&stub_reflector), &EventTargetTypeId::EventTarget);
++        assert!(ptr::eq(
++            type_id(&stub_reflector),
++            type_id(&object_reflector)
++        ));
++
++        let mut group = c.benchmark_group("get_dom_class");
++        for (name, reflector) in [
++            ("JSDomStub", &stub_reflector),
++            ("JSObject", &object_reflector),
++        ] {
++            group.bench_function(name, |b| {
++                b.iter(|| black_box(type_id(black_box(reflector))))
++            });
++        }
++        group.finish();
++    }
++}
++
++criterion_group!(benches, bench);
++criterion_main!(benches);
+diff --git a/components/script_bindings/benches/support/mod.rs b/components/script_bindings/benches/support/mod.rs
+new file mode 100644
+index 00000000000..180dbdf0cfe
+--- /dev/null
++++ b/components/script_bindings/benches/support/mod.rs
+@@ -0,0 +1,37 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use std::ptr;
++
++use js::JSCLASS_IS_DOMJSCLASS;
++use js::jsapi::{JSCLASS_RESERVED_SLOTS_SHIFT, JSClass};
++use js::rust::wrappers2::GetRealmObjectPrototype;
++use script_bindings::codegen::Globals::Globals;
++use script_bindings::codegen::InheritTypes::{EventTargetTypeId, TopTypeId};
++use script_bindings::codegen::PrototypeList::{ID, MAX_PROTO_CHAIN_LENGTH};
++use script_bindings::utils::{DOMClass, DOMJSClass};
++
++pub(crate) static EVENT_TARGET_CLASS: DOMJSClass = DOMJSClass {
++    base: JSClass {
++        name: c"BenchEventTarget".as_ptr(),
++        // A materialized DOM object stores its reflector in reserved slot zero.
++        flags: JSCLASS_IS_DOMJSCLASS | (1 << JSCLASS_RESERVED_SLOTS_SHIFT),
++        cOps: ptr::null(),
++        spec: ptr::null(),
++        ext: ptr::null(),
++        oOps: ptr::null(),
++    },
++    dom_class: DOMClass {
++        interface_chain: [ID::EventTarget; MAX_PROTO_CHAIN_LENGTH],
++        depth: 0,
++        type_id: TopTypeId {
++            eventtarget: EventTargetTypeId::EventTarget,
++        },
++        malloc_size_of: |_, _| 0,
++        global: Globals::empty(),
++        // Reuse the realm's initialized prototype, as for an interface with a warm prototype.
++        proto_object_fn: |cx, _, mut proto| proto.set(unsafe { GetRealmObjectPrototype(cx) }),
++        has_legacy_unforgeable_members: false,
++    },
++};
+diff --git a/components/script_bindings/benches/to_jsval.rs b/components/script_bindings/benches/to_jsval.rs
+new file mode 100644
+index 00000000000..aa41a9ed8b1
+--- /dev/null
++++ b/components/script_bindings/benches/to_jsval.rs
+@@ -0,0 +1,156 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Compares the steady-state and first-access costs of converting DOM objects to JS values.
++
++mod support;
++
++use std::cell::Cell;
++use std::hint::black_box;
++use std::ptr::{self, NonNull};
++use std::time::{Duration, Instant};
++
++use criterion::{Criterion, criterion_group, criterion_main};
++use js::context::JSContext;
++use js::conversions::ToJSValConvertible;
++use js::jsapi::OnNewGlobalHookOption;
++use js::jsval::{ObjectValue, UndefinedValue};
++use js::quickjs::{
++    AutoreleasePoolScope, JS_IsDomStub, JS_NewDomStub, release_object, retain_object,
++};
++use js::realm::AutoRealm;
++use js::rooted;
++use js::rust::wrappers2::{GetRealmObjectPrototype, JS_NewGlobalObject};
++use js::rust::{
++    JSEngine, MutableHandleValue, RealmOptions, Runtime, SIMPLE_GLOBAL_CLASS, maybe_wrap_value,
++};
++use script_bindings::reflector::{MutDomObject, Reflector};
++use script_bindings::utils::DOMJSClass;
++use support::EVENT_TARGET_CLASS;
++
++/// The body of Reflector::to_jsval with the materialization check removed.
++fn to_jsval_without_check(reflector: &Reflector, cx: &mut JSContext, mut rval: MutableHandleValue) {
++    let obj = reflector.get_jsobject().get();
++    assert!(!obj.is_null());
++    rval.set(ObjectValue(obj));
++    maybe_wrap_value(cx, rval);
++}
++
++// Owns the backing Rust allocations until all of the stub pool references have been drained.
++struct StubBatch {
++    pool: Option<AutoreleasePoolScope>,
++    reflectors: Vec<NonNull<Reflector>>,
++}
++
++impl StubBatch {
++    fn new(cx: &mut JSContext, count: usize) -> Self {
++        let mut batch = Self {
++            // SAFETY: This scope is dropped on the current runtime, before the backing
++            // reflectors. The caller clears the output root before dropping the batch.
++            pool: Some(unsafe { AutoreleasePoolScope::new() }),
++            reflectors: Vec::with_capacity(count),
++        };
++        for _ in 0..count {
++            let dom_ptr = Box::into_raw(Box::new(Reflector::new()));
++            // SAFETY: The QuickJS repr(C) Reflector starts with this Cell (the shim
++            // relies on the same layout). The class and heap allocation outlive the stub.
++            let stub = unsafe {
++                (*dom_ptr.cast::<Cell<*const DOMJSClass>>()).set(&EVENT_TARGET_CLASS);
++                JS_NewDomStub(cx, &EVENT_TARGET_CLASS.base, dom_ptr.cast())
++            };
++            if stub.is_null() {
++                // SAFETY: No stub was created to hold this allocation's address.
++                unsafe { drop(Box::from_raw(dom_ptr)) };
++                panic!("failed to allocate benchmark stub");
++            }
++            // SAFETY: The stub is live in the autorelease pool. The extra reference models
++            // a rooted DOM object, and materialization transfers it to the new JSObject.
++            unsafe {
++                (*dom_ptr).init_reflector_without_associated_memory(stub);
++                retain_object(stub);
++            }
++            batch.reflectors.push(NonNull::new(dom_ptr).unwrap());
++        }
++        batch
++    }
++}
++
++impl Drop for StubBatch {
++    fn drop(&mut self) {
++        for reflector in &self.reflectors {
++            // SAFETY: Every entry owns a live Reflector and one reference to its current object.
++            unsafe { release_object(reflector.as_ref().rootable().get()) };
++        }
++        drop(self.pool.take());
++        for reflector in &self.reflectors {
++            // SAFETY: The pool has released the stubs and every entry came from Box::into_raw.
++            unsafe { drop(Box::from_raw(reflector.as_ptr())) };
++        }
++    }
++}
++
++fn bench(c: &mut Criterion) {
++    let engine = JSEngine::init().unwrap();
++    let mut runtime = Runtime::new(engine.handle());
++    let cx = runtime.cx();
++
++    // SAFETY: All JS values and reflectors are local to this live runtime and realm.
++    unsafe {
++        rooted!(&in(cx) let global = JS_NewGlobalObject(
++            cx,
++            &SIMPLE_GLOBAL_CLASS,
++            ptr::null_mut(),
++            OnNewGlobalHookOption::FireOnNewGlobalHook,
++            &*RealmOptions::default(),
++        ));
++        assert!(!global.get().is_null());
++        let mut realm = AutoRealm::new_from_handle(cx, global.handle());
++        let cx = &mut *realm;
++        assert!(!GetRealmObjectPrototype(cx).is_null());
++        let ready = StubBatch::new(cx, 1);
++        let reflector = ready.reflectors[0].as_ref();
++        rooted!(&in(cx) let mut rval = UndefinedValue());
++
++        assert!(JS_IsDomStub(reflector.rootable().get()));
++        reflector.to_jsval(cx, rval.handle_mut());
++        let object = reflector.rootable().get();
++        assert!(!JS_IsDomStub(object));
++        assert_eq!(rval.get().to_object(), object);
++        reflector.to_jsval(cx, rval.handle_mut());
++        assert_eq!(rval.get().to_object(), object);
++        to_jsval_without_check(reflector, cx, rval.handle_mut());
++        assert_eq!(rval.get().to_object(), object);
++
++        let mut group = c.benchmark_group("to_jsval");
++        group.bench_function("JSObject_without_check", |b| {
++            b.iter(|| to_jsval_without_check(black_box(reflector), cx, rval.handle_mut()));
++        });
++        group.bench_function("JSObject_with_check", |b| {
++            b.iter(|| black_box(reflector).to_jsval(cx, rval.handle_mut()));
++        });
++        group.bench_function("JSDomStub_first_access", |b| {
++            b.iter_custom(|iterations| {
++                let mut elapsed = Duration::ZERO;
++                let mut remaining = iterations;
++                while remaining > 0 {
++                    let count = remaining.min(128);
++                    let batch = StubBatch::new(cx, count as usize);
++                    rval.set(UndefinedValue());
++                    let start = Instant::now();
++                    for reflector in &batch.reflectors {
++                        black_box(reflector.as_ref()).to_jsval(cx, rval.handle_mut());
++                    }
++                    elapsed += start.elapsed();
++                    rval.set(UndefinedValue());
++                    remaining -= count;
++                }
++                elapsed
++            });
++        });
++        group.finish();
++    }
++}
++
++criterion_group!(benches, bench);
++criterion_main!(benches);
+diff --git a/tests/gc/lazy-binding/perf/analyze-profile.py b/tests/gc/lazy-binding/perf/analyze-profile.py
+new file mode 100644
+index 00000000000..ed5f7195360
+--- /dev/null
++++ b/tests/gc/lazy-binding/perf/analyze-profile.py
+@@ -0,0 +1,230 @@
++#!/usr/bin/env python3
++# This Source Code Form is subject to the terms of the Mozilla Public
++# License, v. 2.0. If a copy of the MPL was not distributed with this
++# file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++import argparse
++import csv
++import gzip
++import json
++from collections import Counter
++from pathlib import Path
++from statistics import median
++
++
++def load_symbols(libs, sidecar):
++    strings = sidecar["string_table"]
++    by_build = {(lib["debug_name"], lib["code_id"]): lib for lib in sidecar["data"]}
++    resolved = []
++    for lib in libs:
++        symbols = by_build.get((lib["debugName"], lib["codeId"]))
++        addresses = {}
++        if symbols:
++            table = symbols["symbol_table"]
++            for address, index in symbols["known_addresses"]:
++                entry = table[index]
++                names = {strings[entry["symbol"]]}
++                names.update(strings[frame["function"]] for frame in entry.get("frames", [])
++                             if frame.get("function") is not None)
++                addresses[address] = names
++        resolved.append(addresses)
++    return resolved
++
++
++def stack_matches(thread, symbols, prefixes, subgroups):
++    strings = thread["stringArray"]
++    frames = thread["frameTable"]
++    funcs = thread["funcTable"]
++    resources = thread["resourceTable"]
++    frame_matches = []
++    for frame, func in enumerate(frames["func"]):
++        name = strings[funcs["name"][func]]
++        resource = funcs["resource"][func]
++        lib = resources["lib"][resource] if resource is not None and resource >= 0 else None
++        address = frames["address"][frame]
++        names = symbols[lib].get(address) if lib is not None and lib >= 0 else None
++        unresolved = names is None and name.startswith("0x")
++        matches = frozenset(prefix for prefix in prefixes
++                            if any(symbol.startswith(prefix) for symbol in (names or {name})))
++        frame_matches.append((matches, unresolved, lib, address))
++
++    stacks = thread["stackTable"]
++    masks = []
++    for frame, parent in zip(stacks["frame"], stacks["prefix"], strict=True):
++        matches, unresolved, lib, address = frame_matches[frame]
++        parent_matches, parent_unresolved, children = (
++            masks[parent] if parent is not None else (frozenset(), False, frozenset())
++        )
++        children = children | {
++            key for key, (include, under, without_ancestor, address_range) in subgroups.items()
++            if matches.intersection(include)
++            and (under is None or parent_matches.intersection(under))
++            and parent_matches.isdisjoint(without_ancestor)
++            and (address_range is None or
++                 (lib == address_range[0] and address_range[1] <= address < address_range[2]))
++        }
++        masks.append((matches | parent_matches, unresolved or parent_unresolved, children))
++    return masks
++
++
++def resolve_subgroup_ranges(libs, subgroups):
++    resolved = {}
++    for key, (include, under, without_ancestor, ranges) in subgroups.items():
++        if ranges is None:
++            resolved[key] = include, under, without_ancestor, None
++            continue
++        # An inlined region is specific to a linked binary. Leave it unavailable for other builds.
++        for lib, library in enumerate(libs):
++            bounds = ranges.get(library["codeId"])
++            if bounds is not None:
++                start, end = (int(bound, 0) for bound in bounds)
++                resolved[key] = include, under, without_ancestor, (lib, start, end)
++                break
++    return resolved
++
++
++def summarize(profile_dir, case, build, groups, exclusions, subgroups):
++    stem = profile_dir / f"{case}.{build}"
++    with gzip.open(f"{stem}.json.gz", "rt", encoding="utf-8") as stream:
++        profile = json.load(stream)
++    sidecar = json.loads(Path(f"{stem}.json.syms.json").read_text(encoding="utf-8"))
++    if profile["meta"]["sampleUnits"].get("threadCPUDelta") != "µs":
++        raise ValueError(f"{stem}: expected threadCPUDelta in microseconds")
++    symbols = load_symbols(profile["libs"], sidecar)
++    subgroups = resolve_subgroup_ranges(profile["libs"], subgroups)
++    prefixes = {prefix for group in groups.values() for prefix in group}
++    prefixes.update(prefix for include, _, _, _ in subgroups.values() for prefix in include)
++    threads = [thread for thread in profile["threads"] if thread["name"].startswith("Script#")]
++    if not threads or len({thread["pid"] for thread in threads}) != len(threads):
++        raise ValueError(f"{stem}: expected one script thread per process")
++
++    counts = Counter()
++    observed = set()
++    process_cpu_us = {key: [] for key in [(name, "") for name in groups] + list(subgroups)}
++    process_total_cpu_us = []
++    total_samples = 0
++    unresolved_samples = 0
++    for thread in threads:
++        masks = stack_matches(thread, symbols, prefixes, subgroups)
++        cpu_us = Counter()
++        samples = thread["samples"]
++        process_total_cpu_us.append(sum(samples["threadCPUDelta"]))
++        for stack, delta in zip(samples["stack"], samples["threadCPUDelta"], strict=True):
++            total_samples += 1
++            if stack is None:
++                unresolved_samples += 1
++                continue
++            matches, unresolved, children = masks[stack]
++            unresolved_samples += unresolved
++            observed.update(matches)
++            matched_groups = {
++                name for name, group in groups.items()
++                if matches.intersection(group) and matches.isdisjoint(exclusions.get(name, ()))
++            }
++            for key in [(name, "") for name in matched_groups] + [
++                key for key in children if key[0] in matched_groups
++            ]:
++                counts[key] += 1
++                cpu_us[key] += delta
++        for key in process_cpu_us:
++            process_cpu_us[key].append(cpu_us[key])
++
++    return counts, process_cpu_us, observed, total_samples, unresolved_samples, process_total_cpu_us
++
++
++def median_cpu_share(group_cpu_us, total_cpu_us):
++    shares = [100 * group / total for group, total in zip(group_cpu_us, total_cpu_us, strict=True) if total]
++    return f"{median(shares):.2f}" if shares else "n/a"
++
++
++def main():
++    parser = argparse.ArgumentParser(description="Compare inclusive CPU samples by function prefix.")
++    parser.add_argument("profile_dir", type=Path)
++    parser.add_argument("--config", type=Path, default=Path(__file__).with_name("profile-functions.json"))
++    parser.add_argument("--case", action="append", help="profile case ID; repeat to select multiple cases")
++    parser.add_argument("--output", type=Path, help="CSV path (default: inclusive-comparison.csv in profile_dir)")
++    args = parser.parse_args()
++    config = json.loads(args.config.read_text(encoding="utf-8"))
++    aliases = config.get("case_aliases", {})
++    cases = args.case or [
++        case for case in config["cases"] | aliases
++        if any((args.profile_dir / f"{case}.{build}.json.gz").is_file()
++               for build in ("baseline", "candidate"))
++    ]
++    if not cases:
++        parser.error("no configured profiles found")
++    rows = []
++    for case in cases:
++        configured_case = aliases.get(case, case)
++        if configured_case not in config["cases"]:
++            parser.error(f"unknown case: {case}")
++        rules = config["common"] | config["cases"][configured_case]
++        groups = {
++            name: rule["include"] if isinstance(rule, dict) else rule
++            for name, rule in rules.items()
++        }
++        exclusions = {
++            name: {prefix for excluded in rule["exclude_groups"] for prefix in groups[excluded]}
++            for name, rule in rules.items() if isinstance(rule, dict)
++        }
++        subgroups = {}
++        for name, children in config.get("subgroups", {}).items():
++            if name not in groups:
++                continue
++            for child, rule in children.items():
++                ancestor = rule.get("under", name)
++                subgroups[name, child] = (
++                    groups[rule["include_group"]] if "include_group" in rule else rule["include"],
++                    groups[ancestor] if ancestor is not None else None,
++                    groups[rule["without_ancestor"]] if "without_ancestor" in rule else (),
++                    rule.get("address_ranges"),
++                )
++        baseline, candidate = (
++            summarize(args.profile_dir, case, build, groups, exclusions, subgroups)
++            for build in ("baseline", "candidate")
++        )
++        statistics = {}
++        for name, prefixes in groups.items():
++            statistics[name, ""] = prefixes
++            statistics.update({key: rule[0] for key, rule in subgroups.items() if key[0] == name})
++        for key, prefixes in statistics.items():
++            name, child = key
++            b_count, b_cpu, b_seen, b_total, b_unresolved, b_total_cpu = baseline
++            c_count, c_cpu, c_seen, c_total, c_unresolved, c_total_cpu = candidate
++            b_values, c_values = b_cpu.get(key), c_cpu.get(key)
++            b_ms = median(b_values) / 1000 if b_values is not None else None
++            c_ms = median(c_values) / 1000 if c_values is not None else None
++            rows.append((
++                case, name, child, len(b_total_cpu), len(c_total_cpu),
++                b_count[key] if b_values is not None else "n/a",
++                c_count[key] if c_values is not None else "n/a",
++                f"{b_ms:.3f}" if b_ms is not None else "n/a",
++                f"{c_ms:.3f}" if c_ms is not None else "n/a",
++                f"{c_ms - b_ms:+.3f}" if b_ms is not None and c_ms is not None else "n/a",
++                median_cpu_share(b_values, b_total_cpu) if b_values is not None else "n/a",
++                median_cpu_share(c_values, c_total_cpu) if c_values is not None else "n/a",
++                median_cpu_share(b_values, b_cpu[name, ""]) if child and b_values is not None else "",
++                median_cpu_share(c_values, c_cpu[name, ""]) if child and c_values is not None else "",
++                b_total, c_total, b_unresolved, c_unresolved,
++                " | ".join(prefix for prefix in prefixes if prefix not in b_seen),
++                " | ".join(prefix for prefix in prefixes if prefix not in c_seen),
++            ))
++    output = args.output or args.profile_dir / "inclusive-comparison.csv"
++    with output.open("w", encoding="utf-8", newline="") as report:
++        writer = csv.writer(report)
++        writer.writerow((
++            "case", "group", "subgroup", "baseline_runs", "candidate_runs",
++            "baseline_inclusive_samples", "candidate_inclusive_samples",
++            "baseline_median_cpu_ms", "candidate_median_cpu_ms", "delta_median_cpu_ms",
++            "baseline_median_script_cpu_share_pct", "candidate_median_script_cpu_share_pct",
++            "baseline_median_parent_cpu_share_pct", "candidate_median_parent_cpu_share_pct",
++            "baseline_script_samples", "candidate_script_samples",
++            "baseline_samples_with_unresolved_frames", "candidate_samples_with_unresolved_frames",
++            "baseline_unmatched_prefixes", "candidate_unmatched_prefixes",
++        ))
++        writer.writerows(rows)
++    print(output)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tests/gc/lazy-binding/perf/compare.py b/tests/gc/lazy-binding/perf/compare.py
+new file mode 100755
+index 00000000000..f7a2c524f17
+--- /dev/null
++++ b/tests/gc/lazy-binding/perf/compare.py
+@@ -0,0 +1,226 @@
++#!/usr/bin/env python3
++# This Source Code Form is subject to the terms of the Mozilla Public
++# License, v. 2.0. If a copy of the MPL was not distributed with this
++# file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++import argparse
++import csv
++import json
++import re
++import subprocess
++from datetime import datetime
++from math import comb
++from pathlib import Path
++from statistics import median
++from tempfile import mkdtemp
++from urllib.parse import urlencode
++
++from materialize_stats_probe import require_stats_disabled
++
++
++def paired_statistics(baseline, candidate):
++    if 0 in baseline:
++        return ("n/a", "n/a", "n/a", "n/a")
++
++    changes = sorted(100 * (after - before) / before for before, after in zip(baseline, candidate))
++    count = len(changes)
++    lower = upper = "n/a"
++    tail = 0
++    # Invert the two-sided sign test to get an order-statistic interval
++    # with at least 95% coverage when enough pairs are available.
++    for index in range(count // 2):
++        tail += comb(count, index)
++        if 40 * tail > 1 << count:
++            break
++        lower = f"{changes[index]:+.2f}"
++        upper = f"{changes[-index - 1]:+.2f}"
++
++    # The exact two-sided sign test excludes pairs with identical times.
++    faster = sum(after < before for before, after in zip(baseline, candidate))
++    slower = sum(after > before for before, after in zip(baseline, candidate))
++    tail = sum(comb(faster + slower, index) for index in range(min(faster, slower) + 1))
++    p_value = min(1.0, 2 * tail / (1 << (faster + slower)))
++    return (f"{median(changes):+.2f}", lower, upper, f"{p_value:.6g}")
++
++
++def repository_version(path, *excluded):
++    def git(*args):
++        return subprocess.check_output(["git", "-C", path, *args], text=True).strip()
++
++    dirty = git(
++        "status", "--porcelain", "--untracked-files=all", "--", ".",
++        ":(exclude)local-debug", ":(exclude,glob)**/*.log", *excluded,
++    )
++    if dirty:
++        raise SystemExit(
++            f"{path}: commit code and configuration changes before benchmarking:\n{dirty}"
++        )
++    return {
++        "branch": git("branch", "--show-current") or None,
++        "commit": git("rev-parse", "HEAD"),
++    }
++
++
++def read_samples(log, expected_cases=None):
++    output = log.read_text(errors="replace")
++    rows = re.findall(r"^\[BENCH\] (.+) ([0-9]+\.[0-9]{3})$", output, re.MULTILINE)
++    samples = {name: int(elapsed.replace(".", "")) for name, elapsed in rows}
++    if (
++        not samples
++        or len(rows) != len(samples)
++        or "[BENCH-END]" not in output
++        or (expected_cases is not None and list(samples) != expected_cases)
++    ):
++        raise SystemExit(f"{log}: incomplete benchmark output or unexpected cases")
++    return samples
++
++
++def write_report(logs):
++    metadata = logs / "meta.json"
++    run_count = json.loads(metadata.read_text()).get("runs") if metadata.is_file() else None
++    run_ids = {}
++    for label in ("baseline", "candidate"):
++        run_ids[label] = {
++            int(match[1])
++            for path in logs.glob(f"{label}-*.log")
++            if (match := re.fullmatch(rf"{label}-([1-9][0-9]*)\.log", path.name))
++        }
++    count = run_count if run_count is not None else max(run_ids["baseline"], default=0)
++    if count < 1 or any(ids != set(range(1, count + 1)) for ids in run_ids.values()):
++        raise SystemExit(f"{logs}: missing or unmatched benchmark runs")
++
++    samples = {label: {} for label in run_ids}
++    expected = None
++    for run in range(1, count + 1):
++        for label in samples:
++            values = read_samples(logs / f"{label}-{run}.log", expected)
++            if expected is None:
++                expected = list(values)
++            for name, elapsed in values.items():
++                samples[label].setdefault(name, []).append(elapsed)
++    rows = [
++        (
++            "case",
++            "base_median_ms",
++            "cand_median_ms",
++            "delta_of_medians (%)",
++            "median_of_pair_delta (%)",
++            "ci95_lower (%)",
++            "ci95_upper (%)",
++            "sign_test_p",
++        )
++    ]
++    for name in expected:
++        baseline_samples = samples["baseline"][name]
++        candidate_samples = samples["candidate"][name]
++        baseline = median(baseline_samples)
++        candidate = median(candidate_samples)
++        change = f"{(candidate / baseline - 1) * 100:+.2f}%" if baseline else "n/a"
++        rows.append(
++            (
++                name,
++                f"{baseline / 1000:.3f}",
++                f"{candidate / 1000:.3f}",
++                change,
++                *paired_statistics(baseline_samples, candidate_samples),
++            )
++        )
++    with (logs / "comparison.csv").open("w", encoding="utf-8", newline="") as report:
++        csv.writer(report).writerows(rows)
++    for row in rows:
++        print("\t".join(row))
++
++
++def main():
++    directory = Path(__file__).resolve().parent
++    root = directory.parents[3]
++    parser = argparse.ArgumentParser(description="Compare lazy-binding benchmark times.")
++    mode = parser.add_mutually_exclusive_group(required=True)
++    mode.add_argument("--report-only", type=Path, metavar="RUN_DIR", help="regenerate CSV from saved logs")
++    mode.add_argument(
++        "--baseline-binary",
++        type=Path,
++        help="baseline QuickJS build with materialize_stats disabled",
++    )
++    parser.add_argument(
++        "--binary",
++        type=Path,
++        default=root / "target/release/servoshell",
++        help="candidate QuickJS build with materialize_stats disabled",
++    )
++    parser.add_argument("--runs", type=int, default=5, help="process runs per build")
++    parser.add_argument("--case", help="exact benchmark name (default: run the full page)")
++    parser.add_argument("--timeout", type=int, default=120, help="seconds per process")
++    args = parser.parse_args()
++    if args.report_only is not None:
++        write_report(args.report_only.resolve())
++        return
++    if args.runs < 1 or args.timeout < 1:
++        parser.error("--runs and --timeout must be positive")
++
++    binaries = {"baseline": args.baseline_binary.resolve(), "candidate": args.binary.resolve()}
++    for binary in binaries.values():
++        if not binary.is_file():
++            parser.error(f"binary not found: {binary}")
++
++    servo_version = repository_version(
++        root,
++        ":(top,exclude)servo-quickjs",
++        ":(top,exclude,literal).gitignore",
++        ":(top,exclude,literal)Cargo.lock",
++    )
++    quickjs = root / "servo-quickjs"
++    quickjs_version = repository_version(quickjs) if (quickjs / ".git").exists() else None
++    started = datetime.now().astimezone()
++    log_root = root / "local-debug/logs/local-tests"
++    log_root.mkdir(parents=True, exist_ok=True)
++    logs = Path(mkdtemp(prefix=f"{started:%Y%m%d-%H%M%S}-lazy-binding-perf-", dir=log_root))
++    print(f"Results: {logs}", flush=True)
++    page = (directory / "dom-microbenchmark.html").as_uri()
++    if args.case is not None:
++        page += "?" + urlencode({"case": args.case})
++    commands = {label: [str(binary), "-z", "--exit", page] for label, binary in binaries.items()}
++    prefs = root / "resources/wpt-prefs.json"
++    require_stats_disabled(binaries, prefs, logs, timeout=args.timeout)
++    metadata = {
++        "servo": servo_version,
++        "servo-quickjs": quickjs_version,
++        "run_time_local": started.isoformat(timespec="seconds"),
++        "run_time_source": "benchmark runner clock",
++        "version_notes": "Git revisions describe the current checkouts. Both binaries passed the feature probe.",
++        "binaries": {label: str(binary) for label, binary in binaries.items()},
++        "commands": commands,
++        "runs": args.runs,
++        "case": args.case,
++    }
++    (logs / "meta.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
++    expected = [args.case] if args.case is not None else None
++    if args.case in ("el.id", "document.body", "el.parentNode", "document.getElementById"):
++        expected.insert(0, args.case + " (with first access)")
++    for run in range(1, args.runs + 1):
++        order = list(binaries) if run % 2 else list(reversed(binaries))
++        for label in order:
++            print(f"{label} {run}/{args.runs}", flush=True)
++            log = logs / f"{label}-{run}.log"
++            with log.open("w") as output:
++                try:
++                    subprocess.run(
++                        commands[label],
++                        stdout=output,
++                        stderr=subprocess.STDOUT,
++                        timeout=args.timeout,
++                        check=True,
++                    )
++                except (OSError, subprocess.SubprocessError) as error:
++                    raise SystemExit(f"{log}: {error}")
++            cases = list(read_samples(log, expected))
++            if expected is None:
++                if len(cases) != 18:
++                    raise SystemExit(f"{log}: expected 18 benchmark cases")
++                expected = cases
++
++    write_report(logs)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tests/gc/lazy-binding/perf/dom-microbenchmark.html b/tests/gc/lazy-binding/perf/dom-microbenchmark.html
+new file mode 100644
+index 00000000000..77dd3164be8
+--- /dev/null
++++ b/tests/gc/lazy-binding/perf/dom-microbenchmark.html
+@@ -0,0 +1,109 @@
++<!DOCTYPE html>
++<meta charset="utf-8">
++<title>lazy binding bench</title>
++<body>
++<div id="bench-host"><span id="bench-target">benchmark</span></div>
++<div id="work"></div>
++<script>
++(function () {
++  if (window.runtime !== undefined) {
++    console.error("[FAIL] window.runtime must be undefined during benchmarking");
++    return;
++  }
++  var doc = document, host = doc.getElementById("bench-host"), work = doc.getElementById("work");
++  var element = doc.createElement("div");
++  element.id = "bench-element";
++  host.appendChild(element);
++  var selectedCase = new URLSearchParams(location.search).get("case");
++  var matched = false;
++  var sink = 0;
++  function measure(name, iterations, operation) {
++    if (selectedCase !== null && selectedCase !== name && selectedCase + " (with first access)" !== name) return;
++    matched = true;
++    var start = performance.now();
++    for (var i = 0; i < iterations; i++) sink ^= operation() | 0;
++    console.log("[BENCH] " + name + " " + (performance.now() - start).toFixed(3));
++  }
++  function once(name, setup, operation) {
++    if (selectedCase !== null && selectedCase !== name) return;
++    matched = true;
++    var total = 0;
++    for (var r = 0; r < 5; r++) {
++      setup();
++      var start = performance.now();
++      sink ^= operation() | 0;
++      total += performance.now() - start;
++    }
++    console.log("[BENCH] " + name + " " + total.toFixed(3));
++  }
++
++  // property access. Expection: first access is slow for lazy-binding. Then subsequent access is as fast as baseline.
++  measure("el.id (with first access)", 1000000, function () { return element.id.length; }); // with first JS access.
++  measure("el.id", 1000000, function () { return element.id.length; });
++  measure("document.body (with first access)", 1000000, function () { return doc.body ? doc.body.nodeType : 0; }); // with first JS access.
++  measure("document.body", 1000000, function () { return doc.body ? doc.body.nodeType : 0; }); // no JS first access
++  measure("el.parentNode (with first access)", 1000000, function () { return element.parentNode ? element.parentNode.nodeType : 0; });
++  measure("el.parentNode", 1000000, function () { return element.parentNode ? element.parentNode.nodeType : 0; });
++  if (selectedCase === null || selectedCase === "el.parentNode only" || selectedCase === "parent.nodeType only") {
++    var parent = element.parentNode;
++    measure("el.parentNode only", 1000000, function () { return element.parentNode ? 1 : 0; });
++    measure("parent.nodeType only", 1000000, function () { return parent.nodeType; });
++  }
++  measure("document.getElementById (with first access)", 1000000, function () { return doc.getElementById("bench-target") ? 1 : 0; });
++  measure("document.getElementById", 1000000, function () { return doc.getElementById("bench-target") ? 1 : 0; });
++
++  // set attribute. Expectation: as fast as baseline
++  measure("el.setAttribute", 500000, function () { element.setAttribute("a", "b"); return 0; });
++
++  // TODO: 静态/动态懒绑定开关
++
++  // createElement then append. Expectation: as fast as baseline
++  once("createElement+append 20k", function () { work.textContent = ""; }, function () {
++    for (var i = 0; i < 20000; i++) work.appendChild(doc.createElement("span")); // TODO: 特化优化createXXX路径，防止DOMStub对象创建
++    return 0;
++  });
++
++  var html = "<span></span>".repeat(20000);
++
++  // parse 20k spans. Expectation: because lazy-binding don't create JSObject and only create JSDomStub, it should be faster than baseline.
++  once("parse 20k spans (innerHTML)", function () { work.textContent = ""; }, function () {
++    work.innerHTML = html;
++    return work.childNodes.length;
++  });
++  // parse 20k spans then walk children. Expectation: lazy-binding don't create JSObject first. But then walk children will trigger lazy-binding and create JSObject. So it should be slower than baseline.
++  once("parse 20k + walk children", function () { work.textContent = ""; }, function () {
++    work.innerHTML = html;
++    var n = 0;
++    for (var c = work.firstChild; c; c = c.nextSibling) n++;
++    return n;
++  });
++  function queryAndReadNodes() {
++    var l = work.querySelectorAll("span"), n = 0;
++    for (var i = 0; i < l.length; i++) n += l[i].nodeType;
++    return n;
++  }
++  // querySelectorAll 20k then read all. Expectation: lazy-binding don't create JSObject first. But then read all will trigger lazy-binding and create JSObject. So it should be slower than baseline.
++  once("querySelectorAll 20k read all", function () { work.textContent = ""; work.innerHTML = html; }, queryAndReadNodes);
++  // build 20k then read all. Expectation: there is time saving in build. The gap between lazy-binding and baseline should be smaller than the previous case.
++  once("querySelectorAll 20k build + read all", function () { work.textContent = ""; }, function () {
++    work.innerHTML = html;
++    return queryAndReadNodes();
++  });
++  // build 20k then read 20%. Expectation: the gap between lazy-binding and baseline should be smaller than the previous case.
++  once("querySelectorAll 20k build + read 20%", function () { work.textContent = ""; }, function () {
++    work.innerHTML = html;
++    var list = work.querySelectorAll("span"), sum = 0;
++    var count = Math.floor(list.length / 5);
++    for (var i = 0; i < count; i++) sum += list[i].nodeType;
++    return sum;
++  });
++  // cloneNode 20k then walk children. Expectation: lazy-binding don't create JSObject first. But then walk children will trigger lazy-binding and create JSObject. So it should be slower than baseline.
++  once("cloneNode(true) 20k + walk", function () { work.textContent = ""; work.innerHTML = html; }, function () {
++    var c = work.cloneNode(true), n = 0;
++    for (var e = c.firstChild; e; e = e.nextSibling) n++;
++    return n;
++  });
++  if (!matched) throw new Error("Unknown benchmark case: " + selectedCase);
++  console.log("[BENCH-END] sink=" + sink);
++})();
++</script>
+diff --git a/tests/gc/lazy-binding/perf/materialize-stats-probe.html b/tests/gc/lazy-binding/perf/materialize-stats-probe.html
+new file mode 100644
+index 00000000000..e54aa3e064b
+--- /dev/null
++++ b/tests/gc/lazy-binding/perf/materialize-stats-probe.html
+@@ -0,0 +1,19 @@
++<!DOCTYPE html>
++<meta charset="utf-8">
++<title>QuickJS materialize_stats probe</title>
++<script>
++  try {
++    const helper = window.runtime;
++    if (helper === undefined) {
++      console.log("[INFO] window.runtime is unavailable");
++    } else if (typeof helper.materialize_count !== "function") {
++      console.log("[FAIL] runtime.materialize_count is unavailable");
++    } else if (helper.materialize_count() === undefined) {
++      console.log("[PASS] materialize_stats is disabled");
++    } else {
++      console.log("[FAIL] materialize_stats is enabled");
++    }
++  } finally {
++    window.close();
++  }
++</script>
+diff --git a/tests/gc/lazy-binding/perf/materialize_stats_probe.py b/tests/gc/lazy-binding/perf/materialize_stats_probe.py
+new file mode 100644
+index 00000000000..8bbba64a22c
+--- /dev/null
++++ b/tests/gc/lazy-binding/perf/materialize_stats_probe.py
+@@ -0,0 +1,36 @@
++# This Source Code Form is subject to the terms of the Mozilla Public
++# License, v. 2.0. If a copy of the MPL was not distributed with this
++# file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++import subprocess
++from pathlib import Path
++
++
++def require_stats_disabled(binaries, prefs, log_dir, *, timeout=120, env=None):
++    page = Path(__file__).with_name("materialize-stats-probe.html").resolve().as_uri()
++    for label, binary in binaries.items():
++        log = log_dir / f"{label}.materialize-stats-probe.log"
++        try:
++            with log.open("w", encoding="utf-8") as output:
++                subprocess.run(
++                    [binary, "-z", "--exit", "--prefs-file", prefs, page],
++                    env=env,
++                    stdout=output,
++                    stderr=subprocess.STDOUT,
++                    timeout=timeout,
++                    check=True,
++                )
++        except (OSError, subprocess.SubprocessError) as error:
++            raise SystemExit(f"{label} materialize_stats probe failed: {error}. See {log}") from error
++
++        lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
++        if label == "baseline" and "[INFO] window.runtime is unavailable" in lines:
++            print(f"{label}: legacy build without window.runtime", flush=True)
++            continue
++        if "[PASS] materialize_stats is disabled" not in lines:
++            reason = next(
++                (line.removeprefix("[FAIL] ") for line in lines if line.startswith("[FAIL] ")),
++                "probe did not confirm that materialize_stats is disabled",
++            )
++            raise SystemExit(f"{label}: {reason}. See {log}")
++        print(f"{label}: materialize_stats is disabled", flush=True)
+diff --git a/tests/gc/lazy-binding/perf/profile-functions.json b/tests/gc/lazy-binding/perf/profile-functions.json
+new file mode 100644
+index 00000000000..4efc5aed8b1
+--- /dev/null
++++ b/tests/gc/lazy-binding/perf/profile-functions.json
+@@ -0,0 +1,231 @@
++{
++  "common": {
++    "materialize": [
++      "<script_bindings::reflector::Reflector>::materialize_if_needed"
++    ],
++    "object-allocation": [
++      "JS_NewObject",
++      "mozjs::sys::generated::root::JS_NewObject",
++      "JS_NewDomStub",
++      "mozjs::engine::class::JS_NewDomStub",
++      "mozjs::sys::generated::root::JS_NewDomStub"
++    ]
++  },
++  "subgroups": {
++    "create": {
++      "materialize": {"include_group": "materialize"}
++    },
++    "append": {
++      "materialize": {"include_group": "materialize"}
++    },
++    "object-allocation": {
++      "JS_NewObject": {
++        "include": [
++          "JS_NewObject",
++          "mozjs::sys::generated::root::JS_NewObject"
++        ],
++        "under": null,
++        "without_ancestor": "materialize"
++      },
++      "JS_NewDomStub": {
++        "include": [
++          "JS_NewDomStub",
++          "mozjs::engine::class::JS_NewDomStub",
++          "mozjs::sys::generated::root::JS_NewDomStub"
++        ],
++        "under": null
++      },
++      "materialize → JS_NewObject": {
++        "include": [
++          "JS_NewObject",
++          "mozjs::sys::generated::root::JS_NewObject"
++        ],
++        "under": "materialize"
++      }
++    },
++    "getter": {
++      "materialize": {
++        "include_group": "materialize"
++      }
++    },
++    "node-type": {
++      "materialize": {
++        "include_group": "materialize"
++      }
++    },
++    "NodeType": {
++      "type_id": {
++        "include_group": "NodeType",
++        "under": null,
++        "address_ranges": {
++          "de8c91831934ce126bccd39f914ac28ad846e48f": ["0x39e0521", "0x39e0541"],
++          "5c5412f81bc962a415be42e91deb5930ddfa254b": ["0x4e53331", "0x4e53352"]
++        }
++      },
++      "get_dom_class": {
++        "include": ["script_bindings::conversions::get_dom_class"]
++      },
++      "JS_GetDomStubDomPtr": {
++        "include": ["mozjs::quickjs::JS_GetDomStubDomPtr", "JS_GetDomStubDomPtr"]
++      }
++    },
++    "walk": {
++      "materialize": {
++        "include_group": "materialize"
++      }
++    },
++    "list-index": {
++      "materialize": {
++        "include_group": "materialize"
++      }
++    },
++    "list-length": {
++      "materialize": {
++        "include_group": "materialize"
++      }
++    },
++    "child-list": {
++      "materialize": {
++        "include_group": "materialize"
++      }
++    },
++    "proxy-get-property": {
++      "materialize": {
++        "include_group": "materialize"
++      }
++    },
++    "lookup": {
++      "materialize": {
++        "include_group": "materialize"
++      }
++    }
++  },
++  "case_aliases": {
++    "element-id-first-access": "element-id",
++    "document-body-first-access": "document-body",
++    "parent-node-first-access": "parent-node",
++    "parent-node-only": "parent-node",
++    "parent-node-type-only": "parent-node",
++    "get-element-by-id-first-access": "get-element-by-id",
++    "query-selector-all-build-read-all": "query-selector-all",
++    "query-selector-all-build-read-20": "query-selector-all"
++  },
++  "cases": {
++    "element-id": {
++      "js-call-internal-other": {
++        "include": ["JS_CallInternal"],
++        "exclude_groups": ["getter"]
++      },
++      "getter": [
++        "script_bindings::codegen::GenericBindings::ElementBinding::Element_Binding::get_id::<"
++      ]
++    },
++    "document-body": {
++      "proxy-get-property": [
++        "mozjs::engine::proxy::proxy_get_property"
++      ],
++      "getter": [
++        "script_bindings::codegen::GenericBindings::DocumentBinding::Document_Binding::get_body::<"
++      ],
++      "node-type": [
++        "script_bindings::codegen::GenericBindings::NodeBinding::Node_Binding::get_nodeType::<"
++      ]
++    },
++    "parent-node": {
++      "NodeType": [
++        "<script::dom::node::node::Node as script_bindings::codegen::GenericBindings::NodeBinding::Node_Binding::NodeMethods<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>>::NodeType"
++      ],
++      "js-call-internal-other": {
++        "include": ["JS_CallInternal"],
++        "exclude_groups": ["getter","node-type"]
++      },
++      "getter": [
++        "script_bindings::codegen::GenericBindings::NodeBinding::Node_Binding::get_parentNode::<"
++      ],
++      "node-type": [
++        "script_bindings::codegen::GenericBindings::NodeBinding::Node_Binding::get_nodeType::<"
++      ]
++    },
++    "set-attribute": {
++      "setter": [
++        "script_bindings::codegen::GenericBindings::ElementBinding::Element_Binding::setAttribute::<"
++      ]
++    },
++    "get-element-by-id": {
++      "lookup": [
++        "script_bindings::codegen::GenericBindings::DocumentBinding::Document_Binding::getElementById::<"
++      ]
++    },
++    "parse": {
++      "inner-html": [
++        "script_bindings::codegen::GenericBindings::ElementBinding::Element_Binding::set_innerHTML::<"
++      ],
++      "child-list": [
++        "script_bindings::codegen::GenericBindings::NodeBinding::Node_Binding::get_childNodes::<",
++        "script_bindings::codegen::GenericBindings::NodeListBinding::NodeList_Binding::get_length::<"
++      ]
++    },
++    "parse-walk": {
++      "js-call-internal-other": {
++        "include": ["JS_CallInternal"],
++        "exclude_groups": ["inner-html","walk"]
++      },
++      "inner-html": [
++        "script_bindings::codegen::GenericBindings::ElementBinding::Element_Binding::set_innerHTML::<"
++      ],
++      "walk": [
++        "script_bindings::codegen::GenericBindings::NodeBinding::Node_Binding::get_firstChild::<",
++        "script_bindings::codegen::GenericBindings::NodeBinding::Node_Binding::get_nextSibling::<"
++      ]
++    },
++    "query-selector-all": {
++      "js-call-internal-other": {
++        "include": ["JS_CallInternal"],
++        "exclude_groups": ["inner-html","query","list-index","list-length","node-type"]
++      },
++      "inner-html": [
++        "script_bindings::codegen::GenericBindings::ElementBinding::Element_Binding::set_innerHTML::<"
++      ],
++      "query": [
++        "script_bindings::codegen::GenericBindings::ElementBinding::Element_Binding::querySelectorAll::<"
++      ],
++      "list-index": [
++        "script_bindings::codegen::GenericBindings::NodeListBinding::NodeList_Binding::get::<"
++      ],
++      "list-length": [
++        "script_bindings::codegen::GenericBindings::NodeListBinding::NodeList_Binding::get_length::<"
++      ],
++      "node-type": [
++        "script_bindings::codegen::GenericBindings::NodeBinding::Node_Binding::get_nodeType::<"
++      ]
++    },
++    "create-append": {
++      "js-call-internal-other": {
++        "include": ["JS_CallInternal"],
++        "exclude_groups": ["create","append"]
++      },
++      "create": [
++        "script_bindings::codegen::GenericBindings::DocumentBinding::Document_Binding::createElement::<"
++      ],
++      "append": [
++        "script_bindings::codegen::GenericBindings::NodeBinding::Node_Binding::appendChild::<"
++      ]
++    },
++    "clone-walk": {
++      "js-call-internal-other": {
++        "include": ["JS_CallInternal"],
++        "exclude_groups": ["inner-html","clone","walk"]
++      },
++      "inner-html": [
++        "script_bindings::codegen::GenericBindings::ElementBinding::Element_Binding::set_innerHTML::<"
++      ],
++      "clone": [
++        "script_bindings::codegen::GenericBindings::NodeBinding::Node_Binding::cloneNode::<"
++      ],
++      "walk": [
++        "script_bindings::codegen::GenericBindings::NodeBinding::Node_Binding::get_firstChild::<",
++        "script_bindings::codegen::GenericBindings::NodeBinding::Node_Binding::get_nextSibling::<"
++      ]
++    }
++  }
++}
+diff --git a/tests/gc/lazy-binding/perf/profile.py b/tests/gc/lazy-binding/perf/profile.py
+new file mode 100644
+index 00000000000..3a05d0cfd53
+--- /dev/null
++++ b/tests/gc/lazy-binding/perf/profile.py
+@@ -0,0 +1,112 @@
++#!/usr/bin/env python3
++# This Source Code Form is subject to the terms of the Mozilla Public
++# License, v. 2.0. If a copy of the MPL was not distributed with this
++# file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++import argparse
++import os
++import subprocess
++from datetime import datetime
++from pathlib import Path
++from tempfile import TemporaryDirectory, mkdtemp
++from urllib.parse import urlencode
++
++from materialize_stats_probe import require_stats_disabled
++
++
++CASES = {
++    "element-id-first-access": "el.id (with first access)",
++    "element-id": "el.id",
++    "document-body-first-access": "document.body (with first access)",
++    "document-body": "document.body",
++    "parent-node-first-access": "el.parentNode (with first access)",
++    "parent-node": "el.parentNode",
++    "parent-node-only": "el.parentNode only",
++    "parent-node-type-only": "parent.nodeType only",
++    "set-attribute": "el.setAttribute",
++    "get-element-by-id-first-access": "document.getElementById (with first access)",
++    "get-element-by-id": "document.getElementById",
++    "parse": "parse 20k spans (innerHTML)",
++    "parse-walk": "parse 20k + walk children",
++    "query-selector-all": "querySelectorAll 20k read all",
++    "query-selector-all-build-read-all": "querySelectorAll 20k build + read all",
++    "query-selector-all-build-read-20": "querySelectorAll 20k build + read 20%",
++    "create-append": "createElement+append 20k",
++    "clone-walk": "cloneNode(true) 20k + walk",
++}
++
++
++def main():
++    directory = Path(__file__).resolve().parent
++    root = directory.parents[3]
++    parser = argparse.ArgumentParser(description="Record one Samply profile per case and build.")
++    parser.add_argument(
++        "--baseline-binary",
++        type=Path,
++        required=True,
++        help="baseline QuickJS build with materialize_stats disabled",
++    )
++    parser.add_argument(
++        "--binary",
++        type=Path,
++        default=root / "target/release/servoshell",
++        help="candidate QuickJS build with materialize_stats disabled",
++    )
++    parser.add_argument("--output-dir", type=Path, help="override the timestamped local test results directory")
++    parser.add_argument("--case", choices=CASES, action="append", help="repeat to select multiple cases")
++    parser.add_argument("--iterations", type=int, default=5, help="fresh processes per profile")
++    args = parser.parse_args()
++    if args.iterations < 1:
++        parser.error("--iterations must be positive")
++
++    binaries = {"baseline": args.baseline_binary.resolve(), "candidate": args.binary.resolve()}
++    for binary in binaries.values():
++        if not binary.is_file() or not os.access(binary, os.X_OK):
++            parser.error(f"binary is not executable: {binary}")
++
++    if args.output_dir is None:
++        log_root = root / "local-debug/logs/local-tests"
++        log_root.mkdir(parents=True, exist_ok=True)
++        started = datetime.now().astimezone()
++        output_dir = Path(mkdtemp(prefix=f"{started:%Y%m%d-%H%M%S}-lazy-binding-profile-", dir=log_root))
++    else:
++        output_dir = args.output_dir.resolve()
++        output_dir.mkdir(parents=True, exist_ok=True)
++    print(f"Results: {output_dir}", flush=True)
++    page = (directory / "dom-microbenchmark.html").as_uri()
++    prefs = root / "resources/wpt-prefs.json"
++    benchmark_prefs = directory.parent / "runtime/prefs.json"
++    with TemporaryDirectory(prefix="servo-profile-") as config:
++        env = dict(os.environ, XDG_CONFIG_HOME=config)
++        require_stats_disabled(binaries, prefs, output_dir, env=env)
++        for key in dict.fromkeys(args.case or CASES):
++            case = CASES[key]
++            url = page + "?" + urlencode({"case": case})
++            for label, binary in binaries.items():
++                profile = output_dir / f"{key}.{label}.json.gz"
++                log = output_dir / f"{key}.{label}.record.log"
++                if profile.exists():
++                    parser.error(f"profile already exists: {profile}")
++                print(f"Recording {label} | {case}", flush=True)
++                command = [
++                    "samply", "record", "--save-only", "--unstable-presymbolicate",
++                    "--iteration-count", str(args.iterations),
++                    "--profile-name", f"{label} | {case}",
++                    "-o", profile, "--", binary, "-z", "--exit", "--prefs-file", prefs,
++                    "--prefs-file", benchmark_prefs, url,
++                ]
++                with log.open("w", encoding="utf-8") as stream:
++                    try:
++                        subprocess.run(command, env=env, stdout=stream, stderr=subprocess.STDOUT, check=True)
++                    except (OSError, subprocess.CalledProcessError) as error:
++                        raise SystemExit(f"{error}\nSee {log}") from error
++                text = log.read_text(encoding="utf-8", errors="replace")
++                measured_runs = sum(
++                    line.rpartition(" ")[0] == f"[BENCH] {case}" for line in text.splitlines()
++                )
++                if not profile.is_file() or measured_runs != args.iterations:
++                    raise SystemExit(f"Missing profile or incomplete benchmark output. See {log}")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tests/html/dom-microbenchmark.html b/tests/html/dom-microbenchmark.html
+deleted file mode 100644
+index ad3a307bed5..00000000000
+--- a/tests/html/dom-microbenchmark.html
++++ /dev/null
+@@ -1,54 +0,0 @@
+-<!DOCTYPE html>
+-<html>
+-<head>
+-  <meta charset="utf-8">
+-  <title>DOM binding microbenchmark</title>
+-</head>
+-<body>
+-  <div id="bench-host"><span id="bench-target">benchmark</span></div>
+-  <script>
+-    (function () {
+-      var doc = document;
+-      var host = doc.getElementById("bench-host");
+-      var element = doc.createElement("div");
+-      element.id = "bench-element";
+-      host.appendChild(element);
+-      var sink = 0;
+-
+-      function measure(name, iterations, operation) {
+-        var warmup = Math.min(iterations, 10000);
+-        for (var i = 0; i < warmup; i++) {
+-          sink ^= operation() | 0;
+-        }
+-
+-        var start = performance.now();
+-        for (var i = 0; i < iterations; i++) {
+-          sink ^= operation() | 0;
+-        }
+-        var elapsed = performance.now() - start;
+-        console.log("[BENCH] " + name + " " + iterations + " " + elapsed.toFixed(3));
+-      }
+-
+-      measure("el.id", 1000000, function () {
+-        return element.id.length;
+-      });
+-      measure("document.body", 1000000, function () {
+-        return doc.body ? doc.body.nodeType : 0;
+-      });
+-      measure("el.parentNode", 1000000, function () {
+-        return element.parentNode ? element.parentNode.nodeType : 0;
+-      });
+-      measure("el.setAttribute", 500000, function () {
+-        element.setAttribute("a", "b");
+-        return 0;
+-      });
+-      measure("document.getElementById", 1000000, function () {
+-        return doc.getElementById("bench-target") ? 1 : 0;
+-      });
+-
+-      console.log("[BENCH-END] sink=" + sink);
+-      window.close();
+-    })();
+-  </script>
+-</body>
+-</html>

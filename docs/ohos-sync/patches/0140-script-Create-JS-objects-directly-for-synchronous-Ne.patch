@@ -1,0 +1,393 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Qingwei Li <lqw332664203@mail.ustc.edu.cn>
+Date: Wed, 2 Dec 2026 22:49:55 +0800
+Subject: [PATCH] script: Create JS objects directly for synchronous NewObject
+ bindings
+
+Scope eager allocation to synchronous NewObject binding bodies with a DOM return type. Reuse the eager wrapper path and keep the scope local to the Rust JSContext wrapper.
+
+Validation: Test by running tests/gc/lazy-binding/functional/run.sh with a QuickJS build that enables materialize_stats.
+AI-assisted: Codex implemented the scoped allocation, updated the tests, and integrated the patch.
+Signed-off-by: Qingwei Li <lqw332664203@mail.ustc.edu.cn>
+---
+ components/script_bindings/codegen/codegen.py | 27 +++++++++++-
+ components/script_bindings/wrap.rs            | 43 +++++++++++++++++--
+ .../functional/02-create-element.html         | 33 ++++++++------
+ .../functional/05-conversion-idempotent.html  | 10 ++---
+ .../functional/08-prototype-identity.html     | 19 ++++----
+ .../functional/09-legacy-unforgeable.html     | 13 +++---
+ .../functional/12-materialize-gc.html         |  8 +++-
+ .../13-same-call-materialize-gc.html          | 10 +++--
+ 8 files changed, 114 insertions(+), 49 deletions(-)
+
+diff --git a/components/script_bindings/codegen/codegen.py b/components/script_bindings/codegen/codegen.py
+index 515b5903a2e..b715ef666b4 100644
+--- a/components/script_bindings/codegen/codegen.py
++++ b/components/script_bindings/codegen/codegen.py
+@@ -4330,7 +4330,8 @@ class CGCallGenerator(CGThing):
+                  is_implicit_cx_attribute: bool,
+                  static: bool,
+                  object: str = "this",
+-                 hasCEReactions: bool = False
++                 hasCEReactions: bool = False,
++                 eager_dom_objects: bool = False,
+                  ) -> None:
+         CGThing.__init__(self)
+ 
+@@ -4404,6 +4405,18 @@ class CGCallGenerator(CGThing):
+             call = CGWrapper(call, pre=f"{object}.")
+         call = CGList([call, CGWrapper(args, pre="(", post=")")])
+ 
++        if eager_dom_objects:
++            call = CGWrapper(
++                call,
++                pre=(
++                    "{\n"
++                    '    #[cfg(feature = "js-quickjs")]\n'
++                    "    let _allocation = crate::wrap::EagerDomAllocation::enter(cx);\n"
++                    "    "
++                ),
++                post="\n}",
++            )
++
+         if hasCEReactions:
+             self.cgRoot.append(CGGeneric("<D as DomHelpers<D>>::push_new_element_queue();\n"))
+ 
+@@ -4509,11 +4522,21 @@ class CGPerSignatureCall(CGThing):
+             hasCEReactions = idlNode.getExtendedAttribute("CEReactions") or False
+             is_event_listener = isinstance(idlNode, IDLAttribute) and isEventHandlerCallback(idlNode)
+             is_implicit_cx_attribute = is_event_listener or descriptor.implicitCxSetters and idlNode.isAttr() and nativeMethodName.startswith('Set')
++            eager_dom_objects = (
++                isinstance(idlNode, IDLMethod)
++                and not isinstance(idlNode, IDLConstructor)
++                and idlNode.getExtendedAttribute("NewObject") is not None
++                and returnType is not None
++                and not returnType.isPromise()
++                and returnType.isInterface()
++                and isDomInterface(returnType)
++            )
+             cgThings.append(CGCallGenerator(
+                 errorResult,
+                 self.getArguments(), self.argsPre, returnType,
+                 self.extendedAttributes, descriptor, nativeMethodName,
+-                is_implicit_cx_attribute, static, hasCEReactions=hasCEReactions))
++                is_implicit_cx_attribute, static, hasCEReactions=hasCEReactions,
++                eager_dom_objects=eager_dom_objects))
+ 
+         self.cgRoot = CGList(cgThings, "\n")
+ 
+diff --git a/components/script_bindings/wrap.rs b/components/script_bindings/wrap.rs
+index fd3677b6b88..30497d17ff4 100644
+--- a/components/script_bindings/wrap.rs
++++ b/components/script_bindings/wrap.rs
+@@ -1,6 +1,8 @@
+ /* This Source Code Form is subject to the terms of the Mozilla Public
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++#[cfg(feature = "js-quickjs")]
++use std::cell::Cell;
+ use std::ffi::c_void;
+ use std::ptr;
+ 
+@@ -29,6 +31,39 @@ use crate::utils::DOM_PROTO_UNFORGEABLE_HOLDER_SLOT;
+ use crate::utils::DOMJSClass;
+ use crate::{DomObject, DomTypes, MutDomObject};
+ 
++#[cfg(feature = "js-quickjs")]
++thread_local! {
++    static EAGER_DOM_CONTEXT: Cell<*const JSContext> = const { Cell::new(ptr::null()) };
++}
++
++/// The native body of a WebIDL operation that synchronously returns a new DOM object.
++#[cfg(feature = "js-quickjs")]
++pub(crate) struct EagerDomAllocation {
++    previous: *const JSContext,
++}
++
++#[cfg(feature = "js-quickjs")]
++impl EagerDomAllocation {
++    pub(crate) fn enter(cx: &JSContext) -> Self {
++        // Use the Rust context wrapper's identity. Reentrant JS bindings receive a
++        // new wrapper and should make their own allocation decision.
++        Self {
++            previous: EAGER_DOM_CONTEXT.replace(ptr::from_ref(cx)),
++        }
++    }
++
++    fn active(cx: &JSContext) -> bool {
++        EAGER_DOM_CONTEXT.get() == ptr::from_ref(cx)
++    }
++}
++
++#[cfg(feature = "js-quickjs")]
++impl Drop for EagerDomAllocation {
++    fn drop(&mut self) {
++        EAGER_DOM_CONTEXT.set(self.previous);
++    }
++}
++
+ pub(crate) struct WrapConfig {
+     pub(crate) is_maybe_cross_origin_object: bool,
+     pub(crate) is_proxy: bool,
+@@ -92,12 +127,13 @@ unsafe fn wrap_object(
+         if !config.is_proxy {
+             let class = config.class.unwrap();
+ 
+-            // QuickJS, the common case: no caller-given prototype. Keep the object lazy. The
++            // QuickJS: keep the object lazy unless the call requests eager allocation or
++            // supplies a prototype. In the lazy case, the
+             // canonical prototype, and this interface's unforgeable holder with it, is created the
+             // first time the object is handed to JS (see `Reflector::materialize_if_needed`): an
+             // object that is never exposed does not create its interface's prototype.
+             #[cfg(feature = "js-quickjs")]
+-            if given_proto.is_none() {
++            if given_proto.is_none() && !EagerDomAllocation::active(cx) {
+                 rval.set(JS_NewDomStub(cx, class, raw as *mut c_void));
+                 assert!(!rval.is_null());
+                 return;
+@@ -111,8 +147,7 @@ unsafe fn wrap_object(
+ 
+             // A caller-given prototype (a subclassed DOM constructor, i.e.
+             // `new.target.prototype`) cannot be carried by a `JSDomStub` in QuickJS: a stub is
+-            // always materialized with the interface's canonical prototype. Create the real
+-            // object now, exactly as `Reflector::materialize_if_needed` would.
++            // always materialized with the interface's canonical prototype.
+             rooted!(&in(cx) let mut proto = canonical_proto.get());
+             if let Some(given) = given_proto {
+                 proto.set(*given);
+diff --git a/tests/gc/lazy-binding/functional/02-create-element.html b/tests/gc/lazy-binding/functional/02-create-element.html
+index d28e31bcd6e..93f92e04482 100644
+--- a/tests/gc/lazy-binding/functional/02-create-element.html
++++ b/tests/gc/lazy-binding/functional/02-create-element.html
+@@ -3,35 +3,40 @@
+ <body>
+ <script src="lb.js"></script>
+ <script>
+-  // Warm-up: `document` materializes itself the first time it is handed to JS.
+-  // Reset afterwards so the first measured delta only covers createElement.
+   var doc = document;
+   window.runtime.reset_materialize_stats();
+ 
+   var div1 = doc.createElement("div");
+   LB.expect(
+-    "createElement materializes its result",
+-    1,
++    "createElement allocates its result without materialization",
++    0,
+     window.runtime.materialize_count()
+   );
+ 
+-  var div2 = doc.createElement("div");
++  var div2 = doc.createElementNS("http://www.w3.org/1999/xhtml", "div");
+   LB.expect(
+-    "each createElement result materializes separately",
++    "createElementNS allocates its result without materialization",
++    0,
++    window.runtime.materialize_count()
++  );
++
++  // This checkout does not mark cloneNode [NewObject].
++  var clone = div1.cloneNode();
++  LB.expect(
++    "cloneNode materializes its result",
+     1,
+-    window.runtime.materialize_count() - 1
++    window.runtime.materialize_count()
+   );
++  LB.expectTrue("cloneNode returns a distinct HTMLDivElement",
++    clone !== div1 && clone instanceof HTMLDivElement);
+ 
+-  // Reading properties of an already materialized element does not rematerialize.
+-  void div1.id;
++  void div2.id;
+   LB.expect(
+-    "reading properties of a materialized element does not rematerialize",
+-    0,
+-    window.runtime.materialize_count() - 2
++    "reading properties does not materialize anything",
++    1,
++    window.runtime.materialize_count()
+   );
+ 
+-  void div1;
+-  void div2;
+   LB.finish("02-create-element");
+ </script>
+ </body>
+diff --git a/tests/gc/lazy-binding/functional/05-conversion-idempotent.html b/tests/gc/lazy-binding/functional/05-conversion-idempotent.html
+index d13e02cb991..3b85f83d350 100644
+--- a/tests/gc/lazy-binding/functional/05-conversion-idempotent.html
++++ b/tests/gc/lazy-binding/functional/05-conversion-idempotent.html
+@@ -3,11 +3,11 @@
+ <body>
+ <script src="lb.js"></script>
+ <script>
+-  // Warm-up: Document and body are lazy objects of their own.
++  // Warm up the parser-created body before measuring conversions.
+   //
+   // `window` is a Rust accessor returning a WindowProxy (Window.webidl:9), so
+   // every evaluation re-enters the generic to_jsval conversion and counts one
+-  // `materialize_calls` entry; the proxy never populates the materialize cache,
++  // `materialize_calls` entry; the proxy already has a JSObject,
+   // so `materialize_count` does not change. Cache `runtime` so that measuring
+   // the counters does not itself evaluate `window`.
+   var doc = document;
+@@ -17,14 +17,14 @@
+ 
+   var el = doc.createElement("div");
+   LB.expect(
+-    "createElement materializes its result",
+-    1,
++    "createElement allocates its result without materialization",
++    0,
+     runtime.materialize_count()
+   );
+ 
+   // Returning a DOM object from a native API converts it to a JS value again.
+   // The conversion calls materialize_if_needed (so `calls` grows), but the
+-  // element is already materialized (so `materialized` does not).
++  // element already has a JSObject (so `materialized` does not grow).
+   var materialized = runtime.materialize_count();
+   var calls = runtime.materialize_calls();
+   var returned = body.appendChild(el);
+diff --git a/tests/gc/lazy-binding/functional/08-prototype-identity.html b/tests/gc/lazy-binding/functional/08-prototype-identity.html
+index c078f24c476..cbc726a701f 100644
+--- a/tests/gc/lazy-binding/functional/08-prototype-identity.html
++++ b/tests/gc/lazy-binding/functional/08-prototype-identity.html
+@@ -4,26 +4,23 @@
+ <span id="s"></span>
+ <script src="lb.js"></script>
+ <script>
+-  // Warm-up: Document itself is lazy too.
+   var doc = document;
+   window.runtime.reset_materialize_stats();
+ 
+-  // The materialized object must be created with the class and realm recorded
+-  // on the stub (the object's actual interface), and with that interface's
+-  // canonical prototype -- not with a prototype of the static type it was
+-  // handled as.
++  // Direct allocation uses the concrete interface's canonical prototype.
++  // The declared return type of createElement is Element.
+   var div = doc.createElement("div");
+   LB.expect(
+-    "createElement materializes its result",
+-    1,
++    "createElement allocates its result without materialization",
++    0,
+     window.runtime.materialize_count()
+   );
+   LB.expectTrue(
+-    "materialized div uses HTMLDivElement.prototype",
++    "created div uses HTMLDivElement.prototype",
+     Object.getPrototypeOf(div) === HTMLDivElement.prototype
+   );
+-  LB.expectTrue("materialized div is an HTMLDivElement", div instanceof HTMLDivElement);
+-  LB.expectTrue("materialized div is an Element", div instanceof Element);
++  LB.expectTrue("created div is an HTMLDivElement", div instanceof HTMLDivElement);
++  LB.expectTrue("created div is an Element", div instanceof Element);
+ 
+   // getElementById is declared to return Element, but the stub records
+   // HTMLSpanElement; materialization must pick the latter.
+@@ -31,7 +28,7 @@
+   LB.expect(
+     "getElementById materializes the parser-created span",
+     1,
+-    window.runtime.materialize_count() - 1
++    window.runtime.materialize_count()
+   );
+   LB.expectTrue(
+     "getElementById result uses its actual interface prototype",
+diff --git a/tests/gc/lazy-binding/functional/09-legacy-unforgeable.html b/tests/gc/lazy-binding/functional/09-legacy-unforgeable.html
+index 058599ffb33..344a6c2741f 100644
+--- a/tests/gc/lazy-binding/functional/09-legacy-unforgeable.html
++++ b/tests/gc/lazy-binding/functional/09-legacy-unforgeable.html
+@@ -3,26 +3,23 @@
+ <body>
+ <script src="lb.js"></script>
+ <script>
+-  // Warm-up: Document itself is lazy too.
+   var doc = document;
+   window.runtime.reset_materialize_stats();
+ 
+   // `Event.isTrusted` is [LegacyUnforgeable]: it lives on the interface's
+-  // unforgeable holder, not on the prototype. Materialization copies those
+-  // properties onto the new instance; if it did not, the property would be
+-  // missing from the object.
+-  var event = new Event("test");
++  // unforgeable holder. Direct allocation must copy it onto the new instance.
++  var event = doc.createEvent("Event");
+   LB.expect(
+-    "constructing an Event materializes it",
++    "createEvent allocates its result without materialization",
+     0,
+     window.runtime.materialize_count()
+   );
+   LB.expectTrue(
+-    "LegacyUnforgeable isTrusted was copied onto the materialized instance",
++    "LegacyUnforgeable isTrusted was copied onto the created instance",
+     event.isTrusted === false
+   );
+   LB.expectTrue(
+-    "isTrusted is an own property after materialization",
++    "isTrusted is an own property after allocation",
+     Object.prototype.hasOwnProperty.call(event, "isTrusted")
+   );
+ 
+diff --git a/tests/gc/lazy-binding/functional/12-materialize-gc.html b/tests/gc/lazy-binding/functional/12-materialize-gc.html
+index 2f0d564769b..e5b2cedc4b6 100644
+--- a/tests/gc/lazy-binding/functional/12-materialize-gc.html
++++ b/tests/gc/lazy-binding/functional/12-materialize-gc.html
+@@ -6,7 +6,13 @@
+   // Materialization transfers the stub's Rust/JS references to the new JSObject and releases the
+   // stub's own counts. If the new object is over-retained, a detached element stays alive forever.
+   var runtime = window.runtime;
+-  var element = document.createElement("div");
++  var body = document.body;
++  body.insertAdjacentHTML("beforeend", '<div id="lazy-target"></div>');
++  runtime.reset_materialize_stats();
++  var element = document.getElementById("lazy-target");
++  LB.expect("the parser-created element materializes on lookup", 1,
++    runtime.materialize_count());
++  element.remove();
+   var weak = new WeakRef(element);
+ 
+   runtime.drain_pool();
+diff --git a/tests/gc/lazy-binding/functional/13-same-call-materialize-gc.html b/tests/gc/lazy-binding/functional/13-same-call-materialize-gc.html
+index 8dbbd6b7b7b..2d1e0936bb1 100644
+--- a/tests/gc/lazy-binding/functional/13-same-call-materialize-gc.html
++++ b/tests/gc/lazy-binding/functional/13-same-call-materialize-gc.html
+@@ -3,13 +3,12 @@
+ <body>
+ <script src="lb.js"></script>
+ <script>
+-  // Probe objects that are materialized during the native call that creates them.
+-  // createElement returns a JSDomStub that is converted to a JSObject before the native call
+-  // returns, while the stub's creation-time counts are still in the autorelease pool.
++  // Stress collection of JSObjects allocated directly by createElement.
+   var runtime = window.runtime;
+   var refs = [];
+   var total = 20000;
+   var sampleEvery = 100;
++  runtime.reset_materialize_stats();
+ 
+   for (let i = 0; i < total; i++) {
+     let div = document.createElement("div");
+@@ -18,6 +17,9 @@
+     }
+   }
+ 
++  LB.expect("createElement does not materialize during repeated allocation", 0,
++    runtime.materialize_count());
++
+   // Multiple later jobs let the pool drain and finalizers enqueue more work. WeakRef also keeps
+   // a target alive for the job that read it, so the final count must happen after another GC.
+   function collect(rounds) {
+@@ -35,7 +37,7 @@
+         }
+       }
+ 
+-      LB.expect("same-call materialized createElement results are collectable", 0, alive);
++      LB.expect("directly allocated createElement results are collectable", 0, alive);
+       LB.expectTrue("all WeakRef probes were collected", alive === 0);
+       LB.finish("13-same-call-materialize-gc");
+     }, 0);

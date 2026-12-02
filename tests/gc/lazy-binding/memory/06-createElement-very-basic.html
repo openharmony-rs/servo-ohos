@@ -1,0 +1,36 @@
+<html>
+    <body>
+        <div id="host"></div>
+    </body>
+    <script src="mb.js"></script>
+    <script>
+        var host = document.getElementById("host");
+        const N = 100;
+
+        // Allocate snapshot records before the baseline.
+        var nodes = [];
+        nodes.push(1) // array prototype creation will add one JSObject
+        var base = MB.record();
+        var recs = [];
+        for (var i = 0; i < N; i++) {
+            recs.push(MB.record());
+        }
+        MB.counts(base);
+
+        // Delay assertions until after sampling so console allocations do not skew object counts.
+        for (var i = 0; i < N; i++) {
+            var node = document.createElement("div");
+            MB.counts(recs[i]);
+            nodes.push(node);
+            var tmp = host.appendChild(node);
+            tmp = null;
+        }
+        node = null;
+
+        for (var i = 0; i < N; i++) {
+            MB.expect("create N elements", i + 1, MB.delta(recs[i], base, "objects"));
+            MB.expect("createElement leaves no extra JSDomStub", 0, MB.delta(recs[i], base, "stubs"));
+        }
+        MB.finish("06-createElement-very-basic");
+    </script>
+</html>

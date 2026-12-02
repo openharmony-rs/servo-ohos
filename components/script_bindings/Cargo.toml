@@ -73,12 +73,23 @@ name = "dom_partial_eq"
 path = "benches/dom_partial_eq.rs"
 harness = false
 
+[[bench]]
+name = "get_dom_class"
+harness = false
+required-features = ["js-quickjs"]
+
+[[bench]]
+name = "to_jsval"
+harness = false
+required-features = ["js-quickjs"]
+
 [features]
 bluetooth = []
 devtools = []
 gamepad = []
 # Build against the QuickJS implementation of the mozjs API (servo-quickjs).
 js-quickjs = []
+materialize_stats = []
 subtlecrypto = []
 testbinding = []
 tracing = ["dep:tracing"]

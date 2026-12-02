@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html>
+<body>
+<div id="host"></div>
+<script src="mb.js"></script>
+<script>
+  // Access only the root wrapper and check that all of its children remain stubs.
+  var runtime = window.runtime;
+  var host = document.getElementById("host");
+
+  // Warm up the parser before measuring to account for one-time allocations.
+  host.insertAdjacentHTML("beforeend", "<div></div>");
+  host.innerHTML = "";
+  void host.offsetWidth;
+  runtime.drain_pool_gc();
+
+  var children = 64;
+  // Allocate snapshot records before the baseline.
+  var base = MB.record();
+  var parsed = MB.record();
+  var queried = MB.record();
+  var deleted = MB.record();
+
+  var html = '<div id="root">';
+  for (var i = 0; i < children; i++) {
+    html += "<div></div>";
+  }
+  html += "</div>";
+
+  var weak;
+
+  function collect() {
+    // Collect in the next task so GC can reclaim parser fragment bookkeeping objects.
+    runtime.drain_pool_gc();
+    MB.counts(deleted);
+
+    MB.expectRange("parsing creates stubs for the root and its children", children + 1, children + 6, MB.delta(parsed, base, "stubs"));
+    MB.expectRange("root and child stubs occupy 32 bytes each", (children + 1) * 32, (children + 6) * 32, MB.delta(parsed, base, "stubBytes"));
+    MB.expectRange("parsing leaves object count near baseline", -2, 2, MB.delta(parsed, base, "objects"));
+    MB.expectRange("parsing leaves object bytes near baseline", -128, 128, MB.delta(parsed, base, "objectBytes"));
+    MB.expectRange("accessing the root materializes its wrapper", 0, 2, MB.delta(queried, parsed, "objects"));
+    MB.expectRange("accessing the root adds bytes for its wrapper", 0, 128, MB.delta(queried, parsed, "objectBytes"));
+    MB.expectRange("accessing the root releases its stub", -2, 0, MB.delta(queried, parsed, "stubs"));
+    MB.expectRange("accessing the root removes bytes for its stub", -64, 0, MB.delta(queried, parsed, "stubBytes"));
+    MB.expectRange("children remain stubs when only the root is accessed", children, children + 5, MB.delta(queried, base, "stubs"));
+    MB.expectRange("object count returns to baseline after removal", -2, 2, MB.delta(deleted, base, "objects"));
+    MB.expectRange("object bytes return to baseline after removal", -128, 128, MB.delta(deleted, base, "objectBytes"));
+    MB.expectRange("stub count returns to baseline after removal", -1, 1, MB.delta(deleted, base, "stubs"));
+    MB.expectRange("stub bytes return to baseline after removal", -32, 32, MB.delta(deleted, base, "stubBytes"));
+    // Use a WeakRef to verify that the specific root wrapper was collected.
+    MB.expectTrue("the root wrapper is collected", weak.deref() === undefined);
+
+    MB.finish("05-root-object-children-stubs");
+  }
+
+  // Take the baseline in a later task so GC can reclaim the warm-up parser fragment.
+  window.setTimeout(function () {
+    runtime.drain_pool_gc();
+    MB.counts(base);
+
+    host.insertAdjacentHTML("beforeend", html);
+    MB.counts(parsed);
+
+    var root = document.getElementById("root");
+    MB.counts(queried);
+
+    // The post-deletion tolerance includes the WeakRef itself.
+    weak = new WeakRef(root);
+    root = null;
+    host.innerHTML = "";
+    void host.offsetWidth;
+    window.setTimeout(collect, 100);
+  }, 100);
+</script>
+</body>
+</html>

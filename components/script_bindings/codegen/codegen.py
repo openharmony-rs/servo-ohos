@@ -2686,6 +2686,9 @@ def DOMClass(descriptor: Descriptor) -> str:
         globals_ = camel_to_upper_snake(descriptor.name)
     else:
         globals_ = 'EMPTY'
+    # Per-interface data that materializing a `JSDomStub` needs, shared by every object of the
+    # interface instead of being copied onto each reflector.
+    hasLegacyUnforgeableMembers = 'true' if descriptor.hasLegacyUnforgeableMembers else 'false'
     return f"""
 DOMClass {{
     interface_chain: [ {prototypeChainString} ],
@@ -2693,6 +2696,8 @@ DOMClass {{
     type_id: {DOMClassTypeId(descriptor)},
     malloc_size_of: {mallocSizeOf} as unsafe fn(&mut _, _) -> _,
     global: Globals::{globals_},
+    proto_object_fn: GetProtoObject::<D>,
+    has_legacy_unforgeable_members: {hasLegacyUnforgeableMembers},
 }}"""
 
 
@@ -4325,7 +4330,8 @@ class CGCallGenerator(CGThing):
                  is_implicit_cx_attribute: bool,
                  static: bool,
                  object: str = "this",
-                 hasCEReactions: bool = False
+                 hasCEReactions: bool = False,
+                 eager_dom_objects: bool = False,
                  ) -> None:
         CGThing.__init__(self)
 
@@ -4398,6 +4404,18 @@ class CGCallGenerator(CGThing):
         else:
             call = CGWrapper(call, pre=f"{object}.")
         call = CGList([call, CGWrapper(args, pre="(", post=")")])
+
+        if eager_dom_objects:
+            call = CGWrapper(
+                call,
+                pre=(
+                    "{\n"
+                    '    #[cfg(feature = "js-quickjs")]\n'
+                    "    let _allocation = crate::wrap::EagerDomAllocation::enter(cx);\n"
+                    "    "
+                ),
+                post="\n}",
+            )
 
         if hasCEReactions:
             self.cgRoot.append(CGGeneric("<D as DomHelpers<D>>::push_new_element_queue();\n"))
@@ -4504,11 +4522,21 @@ class CGPerSignatureCall(CGThing):
             hasCEReactions = idlNode.getExtendedAttribute("CEReactions") or False
             is_event_listener = isinstance(idlNode, IDLAttribute) and isEventHandlerCallback(idlNode)
             is_implicit_cx_attribute = is_event_listener or descriptor.implicitCxSetters and idlNode.isAttr() and nativeMethodName.startswith('Set')
+            eager_dom_objects = (
+                isinstance(idlNode, IDLMethod)
+                and not isinstance(idlNode, IDLConstructor)
+                and idlNode.getExtendedAttribute("NewObject") is not None
+                and returnType is not None
+                and not returnType.isPromise()
+                and returnType.isInterface()
+                and isDomInterface(returnType)
+            )
             cgThings.append(CGCallGenerator(
                 errorResult,
                 self.getArguments(), self.argsPre, returnType,
                 self.extendedAttributes, descriptor, nativeMethodName,
-                is_implicit_cx_attribute, static, hasCEReactions=hasCEReactions))
+                is_implicit_cx_attribute, static, hasCEReactions=hasCEReactions,
+                eager_dom_objects=eager_dom_objects))
 
         self.cgRoot = CGList(cgThings, "\n")
 
@@ -7297,6 +7325,17 @@ def finalizeHook(descriptor: Descriptor, hookName: str, context: str) -> str:
                 slotIndex=memberReservedSlot(m, descriptor),
             ))
 
+    # QuickJS: a never-materialized `JSDomStub` has no reserved slots, so the observable-array
+    # cleanup must not touch it (it cannot own observable proxies either). The release below must
+    # still run: it is what finalizes the DOM node for a stub.
+    if cleanup:
+        cleanup = ["\n".join([
+            "// QuickJS: `JSDomStub`s have no reserved slots and no observable proxies.",
+            "if !crate::conversions::is_dom_stub(obj) {",
+            *cleanup,
+            "}",
+        ])]
+
     if descriptor.isGlobal():
         release = "finalize_global(obj, this);"
     elif descriptor.weakReferenceable:
@@ -9780,7 +9819,7 @@ class GlobalGenRoots():
         #[allow(dead_code)]
         pub(crate) fn type_id(&self) -> &'static {base}TypeId {{
             unsafe {{
-                &get_dom_class(self.reflector().get_jsobject().get())
+                &get_dom_class(self.reflector().rootable().get())
                     .unwrap()
                     .type_id
                     .{base.lower()}
