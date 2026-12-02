@@ -1859,10 +1859,30 @@ impl Element {
         registry: Option<&CustomElementRegistry>,
         no_gc: &NoGC,
     ) {
+        let node = self.upcast::<Node>();
+        let is_document_global = registry.is_some_and(|registry| {
+            node.owner_doc()
+                .effective_global_custom_element_registry()
+                .is_some_and(|global| *global == *registry)
+        });
+        node.set_flag(
+            NodeFlags::HAS_DOCUMENT_GLOBAL_CUSTOM_ELEMENT_REGISTRY,
+            is_document_global,
+        );
+        if is_document_global || registry.is_none() {
+            if let Some(rare_data) = self.rare_data_mut().as_mut() {
+                rare_data.custom_element_registry = None;
+            }
+            return;
+        }
         self.ensure_rare_data(no_gc).custom_element_registry = registry.map(Dom::from_ref);
     }
 
     pub(crate) fn custom_element_registry(&self) -> Option<DomRoot<CustomElementRegistry>> {
+        let node = self.upcast::<Node>();
+        if node.get_flag(NodeFlags::HAS_DOCUMENT_GLOBAL_CUSTOM_ELEMENT_REGISTRY) {
+            return node.owner_doc().effective_global_custom_element_registry();
+        }
         self.rare_data()
             .as_ref()?
             .custom_element_registry

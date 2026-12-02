@@ -202,7 +202,11 @@ bitflags! {
         /// animating image. This flag is never cleared once it is set.
         const HAS_EVER_ANIMATED = 1 << 3;
 
-        // There are two free bits here.
+        /// Whether this element's custom element registry is its node document's effective
+        /// global custom element registry, which is then not stored in its rare data.
+        const HAS_DOCUMENT_GLOBAL_CUSTOM_ELEMENT_REGISTRY = 1 << 4;
+
+        // There is one free bit here.
 
         /// Specifies whether the parser has set an associated form owner for
         /// this element. Only applicable for form-associatable elements.
