@@ -92,7 +92,7 @@ for page in "${pages[@]}"; do
   csv=${tmpdir}/${base}.csv
   status=0
   timeout --kill-after=5 "${TIMEOUT_SECS}s" \
-    env SERVO_LAZY_BINDING_STATS=1 SERVO_MEMORY_STATS_PATH="${csv}" \
+    env SERVO_MEMORY_STATS_PATH="${csv}" \
     "${BINARY}" -z \
     --prefs-file "${PREF_FILE}" "file://${page}" \
     >"${log}" 2>&1 || status=$?

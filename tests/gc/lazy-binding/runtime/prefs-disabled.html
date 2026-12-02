@@ -11,8 +11,6 @@
   }
 
   // run.sh passes prefs.json, which explicitly disables dom_testutils_enabled.
-  // SERVO_LAZY_BINDING_STATS is still set, so this checks that the environment
-  // variable alone cannot expose window.runtime.
   expectTrue(
     "window.runtime is undefined when dom_testutils_enabled is false",
     typeof window.runtime === "undefined"

@@ -5,6 +5,7 @@
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 # Assertions for JSDomStub -> JSObject materialization behavior.
+# Build servoshell with --js-engine quickjs --features materialize_stats.
 #
 # Usage:
 #   run.sh [--binary PATH] [--filter STR] [--timeout SECS] [--verbose]
@@ -23,7 +24,7 @@ TIMEOUT_SECS=30
 VERBOSE=0
 
 usage() {
-  sed -n '7,10p' "$0" | sed -e 's/^# \{0,1\}//' | sed '/./!d'
+  sed -n '7,11p' "$0" | sed -e 's/^# \{0,1\}//' | sed '/./!d'
 }
 
 while [[ $# -gt 0 ]]; do
@@ -69,7 +70,7 @@ for page in "${pages[@]}"; do
   log=${tmpdir}/${name%.html}.log
   status=0
   timeout --kill-after=5 "${TIMEOUT_SECS}s" \
-    env SERVO_LAZY_BINDING_STATS=1 "${BINARY}" -z \
+    "${BINARY}" -z \
     --prefs-file "${PREF_FILE}" "file://${page}" \
     >"${log}" 2>&1 || status=$?
 

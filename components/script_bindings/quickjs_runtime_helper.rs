@@ -21,8 +21,8 @@
 //! runtime.memory_stats();      // append JSObject/property/DOM-stub sizes + pool count/size to a CSV
 //! ```
 //!
-//! The `materialize_*` functions only exist when the process environment variable
-//! `SERVO_LAZY_BINDING_STATS` is set; see `tests/gc/lazy-binding/`.
+//! The materialization functions require the `materialize_stats` Cargo feature.
+//! Calling them without it logs an error and returns `undefined`.
 //!
 //! `memory_stats()` appends one row to `$SERVO_MEMORY_STATS_PATH` through the
 //! engine's `js::quickjs::append_memory_stats`, which owns the CSV format and the
@@ -241,8 +241,11 @@ fn count_value(count: u64) -> JSVal {
 unsafe extern "C" fn materialize_count(_cx: *mut RawJSContext, argc: u32, vp: *mut JSVal) -> bool {
     // SAFETY: We are in a JS hook, and `vp`/`argc` describe its arguments.
     let args = unsafe { CallArgs::from_vp(vp, argc) };
-    let stats = crate::lazy_binding_stats::stats();
-    args.rval().set(count_value(stats.materialized));
+    #[cfg(feature = "materialize_stats")]
+    args.rval()
+        .set(count_value(crate::lazy_binding_stats::stats().materialized));
+    #[cfg(not(feature = "materialize_stats"))]
+    args.rval().set(materialize_stats_disabled());
     true
 }
 
@@ -251,8 +254,11 @@ unsafe extern "C" fn materialize_count(_cx: *mut RawJSContext, argc: u32, vp: *m
 unsafe extern "C" fn materialize_calls(_cx: *mut RawJSContext, argc: u32, vp: *mut JSVal) -> bool {
     // SAFETY: We are in a JS hook, and `vp`/`argc` describe its arguments.
     let args = unsafe { CallArgs::from_vp(vp, argc) };
-    let stats = crate::lazy_binding_stats::stats();
-    args.rval().set(count_value(stats.calls));
+    #[cfg(feature = "materialize_stats")]
+    args.rval()
+        .set(count_value(crate::lazy_binding_stats::stats().calls));
+    #[cfg(not(feature = "materialize_stats"))]
+    args.rval().set(materialize_stats_disabled());
     true
 }
 
@@ -263,11 +269,21 @@ unsafe extern "C" fn reset_materialize_stats(
     argc: u32,
     vp: *mut JSVal,
 ) -> bool {
+    #[cfg(feature = "materialize_stats")]
     crate::lazy_binding_stats::reset();
     // SAFETY: We are in a JS hook, and `vp`/`argc` describe its arguments.
     let args = unsafe { CallArgs::from_vp(vp, argc) };
+    #[cfg(feature = "materialize_stats")]
     args.rval().set(UndefinedValue());
+    #[cfg(not(feature = "materialize_stats"))]
+    args.rval().set(materialize_stats_disabled());
     true
+}
+
+#[cfg(not(feature = "materialize_stats"))]
+fn materialize_stats_disabled() -> JSVal {
+    log::error!("Materialization statistics require the materialize_stats Cargo feature");
+    UndefinedValue()
 }
 
 /// Defines `name` on `obj` as a native function calling `call`.
@@ -314,18 +330,14 @@ pub fn init_runtime_helper(cx: &mut JSContext, global: HandleObject) {
         define_method(cx, runtime, c"obj_size", obj_size);
         define_method(cx, runtime, c"memory_usage", memory_usage);
         define_method(cx, runtime, c"memory_stats", memory_stats);
-        // Off by default: the accessors are a test hook, not a web API, and exposing them
-        // changes the properties visible on `window.runtime`.
-        if crate::lazy_binding_stats::enabled() {
-            define_method(cx, runtime, c"materialize_count", materialize_count);
-            define_method(cx, runtime, c"materialize_calls", materialize_calls);
-            define_method(
-                cx,
-                runtime,
-                c"reset_materialize_stats",
-                reset_materialize_stats,
-            );
-        }
+        define_method(cx, runtime, c"materialize_count", materialize_count);
+        define_method(cx, runtime, c"materialize_calls", materialize_calls);
+        define_method(
+            cx,
+            runtime,
+            c"reset_materialize_stats",
+            reset_materialize_stats,
+        );
         let defined = JS_DefineProperty3(
             cx,
             global,

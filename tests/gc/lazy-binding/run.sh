@@ -5,6 +5,7 @@
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 # Compatibility entry point for all assertion-based lazy-binding suites.
+# Build servoshell with --js-engine quickjs --features materialize_stats.
 #
 # Prefer functional/run.sh for normal materialization regressions,
 # runtime/run.sh when testing the window.runtime helper itself, and
@@ -20,7 +21,7 @@ set -o pipefail
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 usage() {
-  sed -n '7,13p' "$0" | sed -e 's/^# \{0,1\}//' | sed '/./!d'
+  sed -n '7,15p' "$0" | sed -e 's/^# \{0,1\}//' | sed '/./!d'
 }
 
 if [[ ${1:-} == -h || ${1:-} == --help ]]; then

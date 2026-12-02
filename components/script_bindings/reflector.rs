@@ -134,11 +134,10 @@ impl<T> Reflector<T> {
         // A `JSDomStub` is not a `JSObject`: handing it out as one makes QuickJS read the stub's
         // fields as `JSObject` fields. Materialize before calling this.
         #[cfg(feature = "js-quickjs")]
-        unsafe {
-            if JS_IsDomStub(self.object.get()) {
-                panic!("get_jsobject() called on a reflector whose object is a JSDomStub");
-            }
-        }
+        debug_assert!(
+            !unsafe { JS_IsDomStub(self.object.get()) },
+            "get_jsobject() called on a reflector whose object is a JSDomStub"
+        );
         // We're rooted, so it's safe to hand out a handle to object in Heap
         unsafe { HandleObject::from_raw(self.object.handle()) }
     }
@@ -272,15 +271,28 @@ impl<T> Reflector<T> {
     /// object in some conversions (e.g. `ResolvePromise` reads its `then` property), which a
     /// `JSDomStub` cannot support.
     #[cfg(feature = "js-quickjs")]
+    #[inline]
     pub fn materialize_if_needed(&self) {
+        #[cfg(feature = "materialize_stats")]
         crate::lazy_binding_stats::record_call();
         let stub = self.object.get();
         if !unsafe { JS_IsDomStub(stub) } {
             // Already materialized, or a proxy: neither is a `JSDomStub`.
             return;
         }
+        #[cfg(feature = "materialize_stats")]
         crate::lazy_binding_stats::record_materialized();
 
+        // SAFETY: The reflector still points to the live stub checked above.
+        unsafe { self.materialize_dom_stub(stub) };
+    }
+
+    /// Materialize the checked stub in its original realm.
+    ///
+    /// # Safety
+    /// `stub` must be the live `JSDomStub` currently stored in this reflector.
+    #[cfg(feature = "js-quickjs")]
+    unsafe fn materialize_dom_stub(&self, stub: *mut JSObject) {
         unsafe {
             let dom_ptr = JS_GetDomStubDomPtr(stub);
             assert!(!dom_ptr.is_null(), "JSDomStub without a DOM object");

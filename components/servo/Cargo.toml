@@ -20,6 +20,7 @@ crate-type = ["rlib"]
 # need to add feature-groups that should be default to ports/servoshell/Cargo.toml
 default = ["bundled", "clipboard", "default_tooling", "js_jit", "multiprocess", "sqlite-backend"]
 js-quickjs = ["script/js-quickjs"]
+materialize_stats = ["script/materialize_stats"]
 
 ## Convenience feature groups, to select multiple related features for a sensible
 #  configuration with `--no-default-features` build

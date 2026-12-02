@@ -8,23 +8,17 @@
 //! never observes materializations performed for another pipeline's realm.
 #![cfg(feature = "js-quickjs")]
 
+#[cfg(feature = "materialize_stats")]
 use std::cell::Cell;
-use std::sync::OnceLock;
 
-/// Whether the counters are enabled for this process.
-///
-/// Reading a process environment variable on every conversion would be far more expensive than
-/// the counters themselves, so it is read once. A disabled process pays only a `OnceLock` load
-/// and a predictable branch per call.
+/// Whether this build collects materialization counters.
 #[inline]
-pub fn enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var_os("SERVO_LAZY_BINDING_STATS").is_some_and(|value| !value.is_empty())
-    })
+pub const fn enabled() -> bool {
+    cfg!(feature = "materialize_stats")
 }
 
 /// Accumulated materialization counters for the current script thread.
+#[cfg(feature = "materialize_stats")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
     /// Every call to `Reflector::materialize_if_needed`, including no-ops on objects that were
@@ -34,15 +28,14 @@ pub struct Stats {
     pub materialized: u64,
 }
 
+#[cfg(feature = "materialize_stats")]
 thread_local! {
     static STATS: Cell<Stats> = const { Cell::new(Stats { calls: 0, materialized: 0 }) };
 }
 
+#[cfg(feature = "materialize_stats")]
 #[inline]
 pub(crate) fn record_call() {
-    if !enabled() {
-        return;
-    }
     STATS.with(|stats| {
         let mut value = stats.get();
         value.calls = value.calls.wrapping_add(1);
@@ -50,11 +43,9 @@ pub(crate) fn record_call() {
     });
 }
 
+#[cfg(feature = "materialize_stats")]
 #[inline]
 pub(crate) fn record_materialized() {
-    if !enabled() {
-        return;
-    }
     STATS.with(|stats| {
         let mut value = stats.get();
         value.materialized = value.materialized.wrapping_add(1);
@@ -62,10 +53,12 @@ pub(crate) fn record_materialized() {
     });
 }
 
+#[cfg(feature = "materialize_stats")]
 pub fn stats() -> Stats {
     STATS.with(Cell::get)
 }
 
+#[cfg(feature = "materialize_stats")]
 pub fn reset() {
     STATS.with(|stats| stats.set(Stats::default()));
 }

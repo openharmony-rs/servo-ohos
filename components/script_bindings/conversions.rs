@@ -255,7 +255,7 @@ pub const DOM_OBJECT_SLOT: u32 = 0;
 ///
 /// Always false when not building with QuickJS.
 #[inline]
-pub fn is_dom_stub(obj: *mut JSObject) -> bool {
+pub unsafe fn is_dom_stub(obj: *mut JSObject) -> bool {
     #[cfg(feature = "js-quickjs")]
     {
         unsafe { js::quickjs::JS_IsDomStub(obj) }
@@ -273,7 +273,7 @@ pub fn is_dom_stub(obj: *mut JSObject) -> bool {
 /// obj must point to a valid non-null JS object.
 pub unsafe fn private_from_object(obj: *mut JSObject) -> *const libc::c_void {
     #[cfg(feature = "js-quickjs")]
-    if is_dom_stub(obj) {
+    if unsafe { is_dom_stub(obj) } {
         // A `JSDomStub` is not a `JSObject`: it stores the DOM node directly.
         return unsafe { js::quickjs::JS_GetDomStubDomPtr(obj) };
     }
