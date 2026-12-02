@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jonathan Schwender <schwenderjonathan@gmail.com>
+Date: Wed, 2 Dec 2026 18:16:02 +0000
+Subject: [PATCH] docs: record patches 136 to 140 in the stack manifest
+
+Patch 136 bumps the servo-quickjs pin for the realm of await
+continuations, tier B and covered by CI like the earlier bumps. 137-139
+are three backports that make the cargo-deny step of `./mach test-tidy`
+pass again after new advisories against url 2.5.8, cookie 0.16.2 and
+0.18.2, and curve25519-dalek 5.0.0, as upstream did after the release;
+each is dropped at the first sync onto a release that contains it. All
+four are tier B like the earlier backports; this bookkeeping entry is B,
+like the earlier ones.
+
+Validation: `uv run docs/ohos-sync/check_stack.py base/2026-11-09` passes. At this commit, on the host: `./mach test-tidy` reports no errors (before 137-139 its cargo-deny step reported url 2.5.8, cookie 0.16.2 and 0.18.2, and curve25519-dalek 5.0.0); `./mach test-scripts`, `./mach clippy --locked -- -- --deny warnings`, `RUSTFLAGS="-D warnings" ./mach build --use-crown --locked --profile checked-release`, `RUSTFLAGS="-D warnings" ./mach build --locked --ohos --profile checked-release` with the default and the harmonyos flavor (each leaves a servoshell-default-signed.hap) and `./mach test-unit --profile checked-release` (1,258 tests) and `--doc` (46) pass. WPT: see 136-139.
+AI-assisted: Yes (agent session; written by the agent)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ docs/ohos-sync/STACK.md | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/docs/ohos-sync/STACK.md b/docs/ohos-sync/STACK.md
+index 753cf7695a5..5012a3fee2f 100644
+--- a/docs/ohos-sync/STACK.md
++++ b/docs/ohos-sync/STACK.md
+@@ -159,6 +159,11 @@ those scripts (they need network access). `check_stack.py` runs each with
+ 133. `backport: deny: Allow chrono in cargo deny (#50002)` — B · CI · watch: -
+ 134. `wpt: Let fetch-cannot-overwhelm-system wait for its requests to a small file` — B · CI · watch: -
+ 135. `docs: record patches 131 to 135 in the stack manifest` — B · none · watch: -
++136. `quickjs: Bump servo-quickjs for await continuations in their function's realm` — B · CI · watch: -
++137. `backport: deps: Update url to 2.5.9 to fix vulnerability (#50138)` — B · CI · watch: -
++138. `backport: deps: Upgrade cookie to 0.18.3 (#50151)` — B · CI · watch: -
++139. `backport: deps: Bump curve25519-dalek from 5.0.0 to 5.1.0 (#50337)` — B · CI · watch: -
++140. `docs: record patches 136 to 140 in the stack manifest` — B · none · watch: -
+ 
+ ## Sync log
+ 

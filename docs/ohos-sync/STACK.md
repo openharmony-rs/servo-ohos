@@ -159,6 +159,11 @@ those scripts (they need network access). `check_stack.py` runs each with
 133. `backport: deny: Allow chrono in cargo deny (#50002)` — B · CI · watch: -
 134. `wpt: Let fetch-cannot-overwhelm-system wait for its requests to a small file` — B · CI · watch: -
 135. `docs: record patches 131 to 135 in the stack manifest` — B · none · watch: -
+136. `quickjs: Bump servo-quickjs for await continuations in their function's realm` — B · CI · watch: -
+137. `backport: deps: Update url to 2.5.9 to fix vulnerability (#50138)` — B · CI · watch: -
+138. `backport: deps: Upgrade cookie to 0.18.3 (#50151)` — B · CI · watch: -
+139. `backport: deps: Bump curve25519-dalek from 5.0.0 to 5.1.0 (#50337)` — B · CI · watch: -
+140. `docs: record patches 136 to 140 in the stack manifest` — B · none · watch: -
 
 ## Sync log
 

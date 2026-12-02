@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jonathan Schwender <schwenderjonathan@gmail.com>
+Date: Wed, 2 Dec 2026 15:44:19 +0000
+Subject: [PATCH] quickjs: Bump servo-quickjs for await continuations in their
+ function's realm
+
+servo-quickjs 373a897 runs an await continuation in the realm of its
+function (Q53). JS_GetFunctionRealm fell back to the calling context for
+the resolve and reject functions of an async function's await and for
+JS_NewCFunctionData functions (the awaits of async generators, Promise.all
+elements and other promise reactions). So when another realm settled the
+awaited promise, Servo ran the continuation with that realm as the entry
+global. In window-open-multi-global.html, a popup awaits
+test_driver.bless(), which the top-level page settles, and then calls
+window.open("current.html"): the URL resolved against the top-level page,
+the popup loaded a 404 and the test timed out. It now reaches its
+assertion and fails it, as with SpiderMonkey and as its expectation says.
+JS_NewCFunctionData functions also run in their own realm now, so the
+errors and objects they create come from it.
+
+The other changes since 6ac4a17 don't affect Servo: GetWeakMapEntry gives
+undefined for a key that a holder map doesn't hold (Servo passes only
+realm key objects), the bindings no longer contain libc's FILE, and the
+engine-contract suite and the coverage recipes are not part of the build.
+
+Validation: QuickJS release builds of 757f4b9671a with servo-quickjs 6ac4a17 and with 373a897. Full WPT with --js-engine quickjs on the new build (61,175 tests, 16 processes); the 65 tests with unexpected results or subtests, 3 more times on each build: no result differs consistently between the builds (233 are the same on both, 36 flaky on both). The 7 tests that leaned one way, 5 more times on each build with 1 process: window-open-multi-global.html is OK with its subtest FAIL 4 of 5 times, against TIMEOUT 5 of 5 before (the other run stalls in test_driver.bless in a popup, as it does on this host with both builds and with SpiderMonkey); click_window.html, form-submit-cross-frame.html, cross-origin-top-navigation-with-user-activation-in-parent.window.html, propagation-sameorigin.html and dynamic-import/microtasks/basic.any.sharedworker.html are the same or flaky on both builds; navigation-state-reset-sameorigin.html, 10 more times each: OK 10 of 10, against 9 of 9. `./mach check --ohos --js-engine quickjs -- -p mozjs` compiles the shim for aarch64. The servo-quickjs tests of both changes fail without them (openharmony-rs/servo-quickjs#23).
+AI-assisted: Yes (agent session; the agent reviewed and completed openharmony-rs/servo-quickjs#23, bumped the pin and ran the checks above)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ support/quickjs/cargo-config.toml | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/support/quickjs/cargo-config.toml b/support/quickjs/cargo-config.toml
+index a339f1e8dbf..6627e5c26da 100644
+--- a/support/quickjs/cargo-config.toml
++++ b/support/quickjs/cargo-config.toml
+@@ -10,4 +10,4 @@
+ SERVO_QUICKJS_DEBUGGER = "1"
+ 
+ [patch.crates-io]
+-mozjs = { git = "https://github.com/openharmony-rs/servo-quickjs", rev = "6ac4a17b197264851600edb124c7ef2b508c8f90" }
++mozjs = { git = "https://github.com/openharmony-rs/servo-quickjs", rev = "373a8975d164da068337ac5ac2681fc35033bf8b" }
