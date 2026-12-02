@@ -3,11 +3,11 @@
 <body>
 <script src="lb.js"></script>
 <script>
-  // Warm-up: Document and body are lazy objects of their own.
+  // Warm up the parser-created body before measuring conversions.
   //
   // `window` is a Rust accessor returning a WindowProxy (Window.webidl:9), so
   // every evaluation re-enters the generic to_jsval conversion and counts one
-  // `materialize_calls` entry; the proxy never populates the materialize cache,
+  // `materialize_calls` entry; the proxy already has a JSObject,
   // so `materialize_count` does not change. Cache `runtime` so that measuring
   // the counters does not itself evaluate `window`.
   var doc = document;
@@ -17,14 +17,14 @@
 
   var el = doc.createElement("div");
   LB.expect(
-    "createElement materializes its result",
-    1,
+    "createElement allocates its result without materialization",
+    0,
     runtime.materialize_count()
   );
 
   // Returning a DOM object from a native API converts it to a JS value again.
   // The conversion calls materialize_if_needed (so `calls` grows), but the
-  // element is already materialized (so `materialized` does not).
+  // element already has a JSObject (so `materialized` does not grow).
   var materialized = runtime.materialize_count();
   var calls = runtime.materialize_calls();
   var returned = body.appendChild(el);

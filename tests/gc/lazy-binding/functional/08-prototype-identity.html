@@ -4,26 +4,23 @@
 <span id="s"></span>
 <script src="lb.js"></script>
 <script>
-  // Warm-up: Document itself is lazy too.
   var doc = document;
   window.runtime.reset_materialize_stats();
 
-  // The materialized object must be created with the class and realm recorded
-  // on the stub (the object's actual interface), and with that interface's
-  // canonical prototype -- not with a prototype of the static type it was
-  // handled as.
+  // Direct allocation uses the concrete interface's canonical prototype.
+  // The declared return type of createElement is Element.
   var div = doc.createElement("div");
   LB.expect(
-    "createElement materializes its result",
-    1,
+    "createElement allocates its result without materialization",
+    0,
     window.runtime.materialize_count()
   );
   LB.expectTrue(
-    "materialized div uses HTMLDivElement.prototype",
+    "created div uses HTMLDivElement.prototype",
     Object.getPrototypeOf(div) === HTMLDivElement.prototype
   );
-  LB.expectTrue("materialized div is an HTMLDivElement", div instanceof HTMLDivElement);
-  LB.expectTrue("materialized div is an Element", div instanceof Element);
+  LB.expectTrue("created div is an HTMLDivElement", div instanceof HTMLDivElement);
+  LB.expectTrue("created div is an Element", div instanceof Element);
 
   // getElementById is declared to return Element, but the stub records
   // HTMLSpanElement; materialization must pick the latter.
@@ -31,7 +28,7 @@
   LB.expect(
     "getElementById materializes the parser-created span",
     1,
-    window.runtime.materialize_count() - 1
+    window.runtime.materialize_count()
   );
   LB.expectTrue(
     "getElementById result uses its actual interface prototype",

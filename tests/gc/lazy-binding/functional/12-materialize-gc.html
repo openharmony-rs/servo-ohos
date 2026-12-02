@@ -6,7 +6,13 @@
   // Materialization transfers the stub's Rust/JS references to the new JSObject and releases the
   // stub's own counts. If the new object is over-retained, a detached element stays alive forever.
   var runtime = window.runtime;
-  var element = document.createElement("div");
+  var body = document.body;
+  body.insertAdjacentHTML("beforeend", '<div id="lazy-target"></div>');
+  runtime.reset_materialize_stats();
+  var element = document.getElementById("lazy-target");
+  LB.expect("the parser-created element materializes on lookup", 1,
+    runtime.materialize_count());
+  element.remove();
   var weak = new WeakRef(element);
 
   runtime.drain_pool();

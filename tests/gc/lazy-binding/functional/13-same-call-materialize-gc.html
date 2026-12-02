@@ -3,13 +3,12 @@
 <body>
 <script src="lb.js"></script>
 <script>
-  // Probe objects that are materialized during the native call that creates them.
-  // createElement returns a JSDomStub that is converted to a JSObject before the native call
-  // returns, while the stub's creation-time counts are still in the autorelease pool.
+  // Stress collection of JSObjects allocated directly by createElement.
   var runtime = window.runtime;
   var refs = [];
   var total = 20000;
   var sampleEvery = 100;
+  runtime.reset_materialize_stats();
 
   for (let i = 0; i < total; i++) {
     let div = document.createElement("div");
@@ -17,6 +16,9 @@
       refs.push(new WeakRef(div));
     }
   }
+
+  LB.expect("createElement does not materialize during repeated allocation", 0,
+    runtime.materialize_count());
 
   // Multiple later jobs let the pool drain and finalizers enqueue more work. WeakRef also keeps
   // a target alive for the job that read it, so the final count must happen after another GC.
@@ -35,7 +37,7 @@
         }
       }
 
-      LB.expect("same-call materialized createElement results are collectable", 0, alive);
+      LB.expect("directly allocated createElement results are collectable", 0, alive);
       LB.expectTrue("all WeakRef probes were collected", alive === 0);
       LB.finish("13-same-call-materialize-gc");
     }, 0);

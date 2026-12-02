@@ -3,26 +3,23 @@
 <body>
 <script src="lb.js"></script>
 <script>
-  // Warm-up: Document itself is lazy too.
   var doc = document;
   window.runtime.reset_materialize_stats();
 
   // `Event.isTrusted` is [LegacyUnforgeable]: it lives on the interface's
-  // unforgeable holder, not on the prototype. Materialization copies those
-  // properties onto the new instance; if it did not, the property would be
-  // missing from the object.
-  var event = new Event("test");
+  // unforgeable holder. Direct allocation must copy it onto the new instance.
+  var event = doc.createEvent("Event");
   LB.expect(
-    "constructing an Event materializes it",
+    "createEvent allocates its result without materialization",
     0,
     window.runtime.materialize_count()
   );
   LB.expectTrue(
-    "LegacyUnforgeable isTrusted was copied onto the materialized instance",
+    "LegacyUnforgeable isTrusted was copied onto the created instance",
     event.isTrusted === false
   );
   LB.expectTrue(
-    "isTrusted is an own property after materialization",
+    "isTrusted is an own property after allocation",
     Object.prototype.hasOwnProperty.call(event, "isTrusted")
   );
 

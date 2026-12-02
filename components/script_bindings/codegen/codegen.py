@@ -4330,7 +4330,8 @@ class CGCallGenerator(CGThing):
                  is_implicit_cx_attribute: bool,
                  static: bool,
                  object: str = "this",
-                 hasCEReactions: bool = False
+                 hasCEReactions: bool = False,
+                 eager_dom_objects: bool = False,
                  ) -> None:
         CGThing.__init__(self)
 
@@ -4403,6 +4404,18 @@ class CGCallGenerator(CGThing):
         else:
             call = CGWrapper(call, pre=f"{object}.")
         call = CGList([call, CGWrapper(args, pre="(", post=")")])
+
+        if eager_dom_objects:
+            call = CGWrapper(
+                call,
+                pre=(
+                    "{\n"
+                    '    #[cfg(feature = "js-quickjs")]\n'
+                    "    let _allocation = crate::wrap::EagerDomAllocation::enter(cx);\n"
+                    "    "
+                ),
+                post="\n}",
+            )
 
         if hasCEReactions:
             self.cgRoot.append(CGGeneric("<D as DomHelpers<D>>::push_new_element_queue();\n"))
@@ -4509,11 +4522,21 @@ class CGPerSignatureCall(CGThing):
             hasCEReactions = idlNode.getExtendedAttribute("CEReactions") or False
             is_event_listener = isinstance(idlNode, IDLAttribute) and isEventHandlerCallback(idlNode)
             is_implicit_cx_attribute = is_event_listener or descriptor.implicitCxSetters and idlNode.isAttr() and nativeMethodName.startswith('Set')
+            eager_dom_objects = (
+                isinstance(idlNode, IDLMethod)
+                and not isinstance(idlNode, IDLConstructor)
+                and idlNode.getExtendedAttribute("NewObject") is not None
+                and returnType is not None
+                and not returnType.isPromise()
+                and returnType.isInterface()
+                and isDomInterface(returnType)
+            )
             cgThings.append(CGCallGenerator(
                 errorResult,
                 self.getArguments(), self.argsPre, returnType,
                 self.extendedAttributes, descriptor, nativeMethodName,
-                is_implicit_cx_attribute, static, hasCEReactions=hasCEReactions))
+                is_implicit_cx_attribute, static, hasCEReactions=hasCEReactions,
+                eager_dom_objects=eager_dom_objects))
 
         self.cgRoot = CGList(cgThings, "\n")
 

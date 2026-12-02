@@ -1,6 +1,8 @@
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+#[cfg(feature = "js-quickjs")]
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::ptr;
 
@@ -28,6 +30,39 @@ use crate::utils::DOM_PROTO_UNFORGEABLE_HOLDER_SLOT;
 #[cfg(feature = "js-quickjs")]
 use crate::utils::DOMJSClass;
 use crate::{DomObject, DomTypes, MutDomObject};
+
+#[cfg(feature = "js-quickjs")]
+thread_local! {
+    static EAGER_DOM_CONTEXT: Cell<*const JSContext> = const { Cell::new(ptr::null()) };
+}
+
+/// The native body of a WebIDL operation that synchronously returns a new DOM object.
+#[cfg(feature = "js-quickjs")]
+pub(crate) struct EagerDomAllocation {
+    previous: *const JSContext,
+}
+
+#[cfg(feature = "js-quickjs")]
+impl EagerDomAllocation {
+    pub(crate) fn enter(cx: &JSContext) -> Self {
+        // Use the Rust context wrapper's identity. Reentrant JS bindings receive a
+        // new wrapper and should make their own allocation decision.
+        Self {
+            previous: EAGER_DOM_CONTEXT.replace(ptr::from_ref(cx)),
+        }
+    }
+
+    fn active(cx: &JSContext) -> bool {
+        EAGER_DOM_CONTEXT.get() == ptr::from_ref(cx)
+    }
+}
+
+#[cfg(feature = "js-quickjs")]
+impl Drop for EagerDomAllocation {
+    fn drop(&mut self) {
+        EAGER_DOM_CONTEXT.set(self.previous);
+    }
+}
 
 pub(crate) struct WrapConfig {
     pub(crate) is_maybe_cross_origin_object: bool,
@@ -92,12 +127,13 @@ unsafe fn wrap_object(
         if !config.is_proxy {
             let class = config.class.unwrap();
 
-            // QuickJS, the common case: no caller-given prototype. Keep the object lazy. The
+            // QuickJS: keep the object lazy unless the call requests eager allocation or
+            // supplies a prototype. In the lazy case, the
             // canonical prototype, and this interface's unforgeable holder with it, is created the
             // first time the object is handed to JS (see `Reflector::materialize_if_needed`): an
             // object that is never exposed does not create its interface's prototype.
             #[cfg(feature = "js-quickjs")]
-            if given_proto.is_none() {
+            if given_proto.is_none() && !EagerDomAllocation::active(cx) {
                 rval.set(JS_NewDomStub(cx, class, raw as *mut c_void));
                 assert!(!rval.is_null());
                 return;
@@ -111,8 +147,7 @@ unsafe fn wrap_object(
 
             // A caller-given prototype (a subclassed DOM constructor, i.e.
             // `new.target.prototype`) cannot be carried by a `JSDomStub` in QuickJS: a stub is
-            // always materialized with the interface's canonical prototype. Create the real
-            // object now, exactly as `Reflector::materialize_if_needed` would.
+            // always materialized with the interface's canonical prototype.
             rooted!(&in(cx) let mut proto = canonical_proto.get());
             if let Some(given) = given_proto {
                 proto.set(*given);
