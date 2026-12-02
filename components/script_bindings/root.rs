@@ -527,18 +527,18 @@ pub fn rooted_heap_handle<'a, T: DomObject, U: GCMethods + Copy>(
 #[cfg(feature = "js-quickjs")]
 pub(crate) mod quickjs_refs {
     use std::cell::{Cell, RefCell};
-    use std::collections::HashMap;
 
     use js::jsapi::JSObject;
+    use rustc_hash::FxHashMap;
 
     use crate::reflector::Reflector;
 
     thread_local! {
-        static REFLECTORS: RefCell<HashMap<usize, *mut JSObject>> = RefCell::new(HashMap::new());
+        static REFLECTORS: RefCell<FxHashMap<usize, *mut JSObject>> = RefCell::new(FxHashMap::default());
         static FINALIZING: Cell<u32> = const { Cell::new(0) };
         /// Counts taken by `Dom<T>`s created before their target was reflected (e.g. the
         /// `WindowProxy` of a `DissimilarOriginWindow`), applied when it is.
-        static PENDING: RefCell<HashMap<usize, u32>> = RefCell::new(HashMap::new());
+        static PENDING: RefCell<FxHashMap<usize, u32>> = RefCell::new(FxHashMap::default());
     }
 
     pub(crate) fn register(reflector: *const Reflector, object: *mut JSObject) {
