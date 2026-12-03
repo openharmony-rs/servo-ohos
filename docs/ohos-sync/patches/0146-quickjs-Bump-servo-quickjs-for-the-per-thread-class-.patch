@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jonathan Schwender <schwenderjonathan@gmail.com>
+Date: Thu, 3 Dec 2026 20:33:45 +0000
+Subject: [PATCH] quickjs: Bump servo-quickjs for the per-thread class id cache
+
+servo-quickjs 16288d7 caches class ids per thread
+(openharmony-rs/servo-quickjs#39). Every object created with a JSClass
+looked up its QuickJS class id in the shim's process-wide registry,
+under the registry's lock and with a SipHash lookup. On top of FxHash
+for the reflector maps (143), this saves another 0.5-1.6% of the
+instructions of parsing 20k spans with innerHTML and walking, querying
+or cloning them, and up to 0.9% in DOM getter loops (`perf stat -e
+instructions:u`, median of 3 runs, QuickJS release build on Linux).
+Creating 20k elements varies by up to 8% between repeated measurements
+of the same build, on either pin.
+
+The other change since 373a897 doesn't affect Servo: gen-bindings also
+drops the libc's reserved `__*_t` typedefs, so bindings generated with
+newer glibc headers match the committed ones
+(openharmony-rs/servo-quickjs#40).
+
+Validation: QuickJS release builds of 89f3383a523 with servo-quickjs 373a897 and with 16288d7. Full WPT with --js-engine quickjs on the new build (61,175 tests, 16 processes); the 73 tests with unexpected results or subtests, 3 more times on each build: no result differs consistently between the builds (241 are the same on both, 34 flaky on both) except focus-event-after-switching-iframes.sub.html, OK in all 4 runs of the new build and ERROR ("No such window") in the 3 of the old one; alone with 1 process it is ERROR 5 of 5 times on the new build and 4 of 5 on the old one, so it is flaky, not changed by the pin. `./mach check --ohos --js-engine quickjs -- -p mozjs` compiles the shim for aarch64. The servo-quickjs test of the cache (qjs_class_ids) fails without its address check and aborts without its registration check.
+AI-assisted: Yes (agent session; the agent wrote openharmony-rs/servo-quickjs#39, bumped the pin and ran the checks above)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ support/quickjs/cargo-config.toml | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/support/quickjs/cargo-config.toml b/support/quickjs/cargo-config.toml
+index 6627e5c26da..ea100ea6984 100644
+--- a/support/quickjs/cargo-config.toml
++++ b/support/quickjs/cargo-config.toml
+@@ -10,4 +10,4 @@
+ SERVO_QUICKJS_DEBUGGER = "1"
+ 
+ [patch.crates-io]
+-mozjs = { git = "https://github.com/openharmony-rs/servo-quickjs", rev = "373a8975d164da068337ac5ac2681fc35033bf8b" }
++mozjs = { git = "https://github.com/openharmony-rs/servo-quickjs", rev = "16288d7a84f48cee0b18f92520e70272a2b48552" }

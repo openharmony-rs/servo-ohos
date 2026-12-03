@@ -169,6 +169,8 @@ those scripts (they need network access). `check_stack.py` runs each with
 143. `script_bindings: Hash QuickJS reflector maps with FxHash` — B · CI · watch: -
 144. `script: Don't allocate ElementRareData for the global custom element registry` — B · CI · watch: components/script/dom/document/document.rs components/script/dom/node/customelementregistry.rs
 145. `docs: record patches 143 to 145 in the stack manifest` — B · none · watch: -
+146. `quickjs: Bump servo-quickjs for the per-thread class id cache` — B · CI · watch: -
+147. `docs: record patches 146 to 147 in the stack manifest` — B · none · watch: -
 
 ## Sync log
 
