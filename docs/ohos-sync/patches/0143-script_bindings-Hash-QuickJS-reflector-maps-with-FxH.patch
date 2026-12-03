@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jonathan Schwender <schwenderjonathan@gmail.com>
+Date: Wed, 2 Dec 2026 19:02:27 +0000
+Subject: [PATCH] script_bindings: Hash QuickJS reflector maps with FxHash
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The QuickJS port's REFLECTORS and PENDING maps are updated whenever a
+DOM object is wrapped or finalized, and their SipHash showed up in
+profiles of scripts that create and walk many DOM nodes. The keys are
+addresses of Rust DOM objects, which pages don't choose, so FxHash is
+enough.
+
+Together with the per-thread class id cache of servo-quickjs
+(`mozjs: cache class ids per thread`), parsing 20k spans with innerHTML
+and walking them executes 5% fewer instructions in a QuickJS release
+build on Linux, and cloning them 7% fewer (`perf stat -e instructions:u`,
+median of 3). A reduced Speedometer 3 is unchanged (+0.0% ± 0.8%, 10
+alternating runs).
+
+Validation: `./mach check --locked` and `./mach check --js-engine quickjs` pass at this commit. WPT: see 144.
+AI-assisted: Yes (agent session; written and measured by the agent)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ components/script_bindings/root.rs | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/components/script_bindings/root.rs b/components/script_bindings/root.rs
+index 559d07a5a1b..059b189d099 100644
+--- a/components/script_bindings/root.rs
++++ b/components/script_bindings/root.rs
+@@ -527,18 +527,18 @@ pub fn rooted_heap_handle<'a, T: DomObject, U: GCMethods + Copy>(
+ #[cfg(feature = "js-quickjs")]
+ pub(crate) mod quickjs_refs {
+     use std::cell::{Cell, RefCell};
+-    use std::collections::HashMap;
+ 
+     use js::jsapi::JSObject;
++    use rustc_hash::FxHashMap;
+ 
+     use crate::reflector::Reflector;
+ 
+     thread_local! {
+-        static REFLECTORS: RefCell<HashMap<usize, *mut JSObject>> = RefCell::new(HashMap::new());
++        static REFLECTORS: RefCell<FxHashMap<usize, *mut JSObject>> = RefCell::new(FxHashMap::default());
+         static FINALIZING: Cell<u32> = const { Cell::new(0) };
+         /// Counts taken by `Dom<T>`s created before their target was reflected (e.g. the
+         /// `WindowProxy` of a `DissimilarOriginWindow`), applied when it is.
+-        static PENDING: RefCell<HashMap<usize, u32>> = RefCell::new(HashMap::new());
++        static PENDING: RefCell<FxHashMap<usize, u32>> = RefCell::new(FxHashMap::default());
+     }
+ 
+     pub(crate) fn register(reflector: *const Reflector, object: *mut JSObject) {

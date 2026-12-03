@@ -166,6 +166,9 @@ those scripts (they need network access). `check_stack.py` runs each with
 140. `docs: record patches 136 to 140 in the stack manifest` — B · none · watch: -
 141. `backport: script: handle Esc press as close request (#49640)` — B · CI · watch: components/script/dom/closewatcher components/script/dom/document components/script/dom/window tests/wpt/meta
 142. `docs: record patches 141 to 142 in the stack manifest` — B · none · watch: -
+143. `script_bindings: Hash QuickJS reflector maps with FxHash` — B · CI · watch: -
+144. `script: Don't allocate ElementRareData for the global custom element registry` — B · CI · watch: components/script/dom/document/document.rs components/script/dom/node/customelementregistry.rs
+145. `docs: record patches 143 to 145 in the stack manifest` — B · none · watch: -
 
 ## Sync log
 

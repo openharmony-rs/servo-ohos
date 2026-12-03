@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jonathan Schwender <schwenderjonathan@gmail.com>
+Date: Thu, 3 Dec 2026 10:31:20 +0000
+Subject: [PATCH] docs: record patches 143 to 145 in the stack manifest
+
+Two fixes that make DOM nodes cheaper: FxHash for the QuickJS reflector
+maps (143), and no ElementRareData for an element whose registry is its
+document's global custom element registry, which saves 224 bytes per
+element created by fragment parsing or cloning, with either JS engine
+(144). Both are tier B with CI coverage, like the QuickJS port (41)
+that 143 changes; 144 watches the registry code its flag relies on.
+This bookkeeping entry is B, like the earlier ones.
+
+Validation: `uv run docs/ohos-sync/check_stack.py base/2026-11-09` passes. At 144, on the host: `./mach test-tidy` reports no errors; `./mach clippy --locked -- -- --deny warnings`, `RUSTFLAGS="-D warnings" ./mach build --use-crown --locked --profile checked-release`, `RUSTFLAGS="-D warnings" ./mach build --locked --ohos --profile checked-release` with the default and the harmonyos flavor (each leaves a servoshell-default-signed.hap), `./mach test-unit --profile checked-release` (1,258 tests) and `--doc` pass. WPT: see 144.
+AI-assisted: Yes (agent session; written by the agent)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ docs/ohos-sync/STACK.md | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/docs/ohos-sync/STACK.md b/docs/ohos-sync/STACK.md
+index ae5c46ae7ce..f6cee94f628 100644
+--- a/docs/ohos-sync/STACK.md
++++ b/docs/ohos-sync/STACK.md
+@@ -166,6 +166,9 @@ those scripts (they need network access). `check_stack.py` runs each with
+ 140. `docs: record patches 136 to 140 in the stack manifest` — B · none · watch: -
+ 141. `backport: script: handle Esc press as close request (#49640)` — B · CI · watch: components/script/dom/closewatcher components/script/dom/document components/script/dom/window tests/wpt/meta
+ 142. `docs: record patches 141 to 142 in the stack manifest` — B · none · watch: -
++143. `script_bindings: Hash QuickJS reflector maps with FxHash` — B · CI · watch: -
++144. `script: Don't allocate ElementRareData for the global custom element registry` — B · CI · watch: components/script/dom/document/document.rs components/script/dom/node/customelementregistry.rs
++145. `docs: record patches 143 to 145 in the stack manifest` — B · none · watch: -
+ 
+ ## Sync log
+ 
