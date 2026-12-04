@@ -115,6 +115,14 @@ pub fn site_key(origin: &ImmutableOrigin) -> Option<String> {
     }
 }
 
+/// The side of the cache that the constellation uses.
+pub trait CodeCacheProvider: Send {
+    /// The client for the script event loop `writer`, whose documents all belong to `site`.
+    fn client(&self, site: String, writer: u64) -> Option<CodeCacheClient>;
+    /// The event loop `writer` crashed: forget what it stored in this session.
+    fn drop_written_by(&self, writer: u64);
+}
+
 /// A description of a stored entry, for embedders and tests.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct CodeCacheEntryInfo {

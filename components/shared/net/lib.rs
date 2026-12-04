@@ -607,6 +607,14 @@ impl ResourceThreads {
         receiver.recv().unwrap()
     }
 
+    pub fn code_cache_entries(&self) -> Vec<code_cache::CodeCacheEntryInfo> {
+        let (sender, receiver) = generic_channel::channel().unwrap();
+        let _ = self
+            .core_thread
+            .send(CoreResourceMsg::GetCodeCacheEntries(sender));
+        receiver.recv().unwrap_or_default()
+    }
+
     /// Tell the networking layer the embedding application moved to the background.
     ///
     /// Blocks until the networking layer has persisted what it needs to, so that
@@ -877,7 +885,9 @@ pub enum CoreResourceMsg {
     RemoveHistoryStates(Vec<HistoryStateId>),
     /// Gets a list of origin descriptors derived from entries in the cache
     GetCacheEntries(GenericSender<Vec<CacheEntryDescriptor>>),
-    /// Clear the network cache.
+    /// Lists the entries of the JavaScript bytecode cache.
+    GetCodeCacheEntries(GenericSender<Vec<code_cache::CodeCacheEntryInfo>>),
+    /// Clear the network cache and the JavaScript bytecode cache.
     ClearCache(Option<GenericSender<()>>),
     /// The embedding application moved to the background. Persist any network
     /// state that is otherwise only written on a timer, because a backgrounded

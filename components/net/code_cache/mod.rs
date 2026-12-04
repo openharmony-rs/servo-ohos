@@ -29,7 +29,7 @@ use crossbeam_channel::{Receiver, Sender};
 use log::debug;
 use net_traits::code_cache::{
     CodeCacheClient, CodeCacheEntry, CodeCacheEntryInfo, CodeCacheKey, CodeCacheLookup,
-    CodeCacheLookupReply, CodeCacheRequest, CodeCacheValidation,
+    CodeCacheLookupReply, CodeCacheProvider, CodeCacheRequest, CodeCacheValidation,
 };
 use parking_lot::Mutex;
 use servo_base::generic_channel::{GenericCallback, GenericSender, GenericSharedMemory};
@@ -229,6 +229,16 @@ impl CodeCacheStore {
     pub fn drop_written_by(&self, writer: u64) {
         self.wait_for_writes();
         self.shared.drop_written_by(writer);
+    }
+}
+
+impl CodeCacheProvider for CodeCacheStore {
+    fn client(&self, site: String, writer: u64) -> Option<CodeCacheClient> {
+        CodeCacheStore::client(self, site, writer)
+    }
+
+    fn drop_written_by(&self, writer: u64) {
+        CodeCacheStore::drop_written_by(self, writer)
     }
 }
 

@@ -40,6 +40,7 @@ use net::resource_thread::new_resource_threads;
 #[cfg(feature = "multiprocess")]
 use net_traits::FetchThread;
 use net_traits::ResourceThreads;
+use net_traits::code_cache::CodeCacheProvider;
 use paint::{InitialPaintState, Paint};
 pub use paint_api::rendering_context::RenderingContext;
 use paint_api::{CrossProcessPaintApi, PaintMessage, PaintProxy};
@@ -1071,6 +1072,7 @@ impl Servo {
         });
 
         let protocols = Arc::new(protocols);
+        let code_cache = net::code_cache::CodeCacheStore::open_default();
         let (public_resource_threads, private_resource_threads, async_runtime) =
             new_resource_threads(
                 devtools_sender.clone(),
@@ -1081,6 +1083,7 @@ impl Servo {
                 opts.certificate_path.clone(),
                 opts.ignore_certificate_errors,
                 protocols.clone(),
+                code_cache.clone(),
             );
 
         let (private_storage_threads, public_storage_threads) = new_storage_threads(
@@ -1102,6 +1105,7 @@ impl Servo {
             protocols,
             public_resource_threads.clone(),
             private_resource_threads.clone(),
+            code_cache,
             async_runtime,
             public_storage_threads.clone(),
             private_storage_threads.clone(),
@@ -1327,6 +1331,7 @@ fn create_constellation(
     protocols: Arc<ProtocolRegistry>,
     public_resource_threads: ResourceThreads,
     private_resource_threads: ResourceThreads,
+    code_cache: Option<net::code_cache::CodeCacheStore>,
     async_runtime: Box<dyn net_traits::AsyncRuntime>,
     public_storage_threads: StorageThreads,
     private_storage_threads: StorageThreads,
@@ -1359,6 +1364,7 @@ fn create_constellation(
         system_font_service,
         public_resource_threads,
         private_resource_threads,
+        code_cache: code_cache.map(|code_cache| Box::new(code_cache) as Box<dyn CodeCacheProvider>),
         public_storage_threads,
         private_storage_threads,
         time_profiler_chan,

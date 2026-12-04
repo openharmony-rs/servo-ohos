@@ -124,6 +124,7 @@ use layout_api::{LayoutFactory, ScriptThreadFactory};
 use log::{debug, error, info, trace, warn};
 use media::WindowGLContext;
 use net::image_cache::ImageCacheFactoryImpl;
+use net_traits::code_cache::{CodeCacheProvider, site_key};
 use net_traits::pub_domains::registered_domain_name;
 use net_traits::{self, AsyncRuntime, FetchThread, ResourceThreads};
 use paint_api::{
@@ -374,6 +375,9 @@ pub struct Constellation<STF, SWF> {
     /// for public browsing, and one for private browsing.
     pub(crate) public_resource_threads: ResourceThreads,
 
+    /// The JavaScript bytecode cache, if there is one. See [`InitialConstellationState`].
+    pub(crate) code_cache: Option<Box<dyn CodeCacheProvider>>,
+
     /// Channels for the constellation to send messages to the private
     /// resource-related threads.  There are two groups of resource
     /// threads: one for public browsing, and one for private
@@ -565,6 +569,10 @@ pub struct InitialConstellationState {
     /// A channel to the resource thread.
     pub private_resource_threads: ResourceThreads,
 
+    /// The JavaScript bytecode cache, which hands each script event loop a client bound to its
+    /// site.
+    pub code_cache: Option<Box<dyn CodeCacheProvider>>,
+
     /// A channel to the storage thread.
     pub public_storage_threads: StorageThreads,
 
@@ -713,6 +721,7 @@ where
                     bluetooth_ipc_sender: state.bluetooth_thread,
                     public_resource_threads: state.public_resource_threads,
                     private_resource_threads: state.private_resource_threads,
+                    code_cache: state.code_cache,
                     public_storage_threads: state.public_storage_threads,
                     private_storage_threads: state.private_storage_threads,
                     system_font_service: state.system_font_service,
@@ -967,7 +976,10 @@ where
             return Ok(event_loop);
         }
 
-        let event_loop = EventLoop::spawn(self, is_private)?;
+        let code_cache_site = registered_domain_name
+            .as_ref()
+            .and_then(|_| site_key(&load_data.url.origin()));
+        let event_loop = EventLoop::spawn(self, is_private, code_cache_site)?;
         if let Some(registered_domain_name) = registered_domain_name {
             self.set_event_loop(&event_loop, registered_domain_name, &webview_id);
         }
@@ -1247,7 +1259,13 @@ where
                 self.handle_request_from_background_hang_monitor(message);
             },
             #[cfg(feature = "multiprocess")]
-            Request::RemoveProcess(index) => self.process_manager.remove(index),
+            Request::RemoveProcess(index) => {
+                if let Some(event_loop_id) = self.process_manager.remove(index) &&
+                    let Some(code_cache) = &self.code_cache
+                {
+                    code_cache.drop_written_by(event_loop_id.into());
+                }
+            },
             #[cfg(not(feature = "multiprocess"))]
             Request::RemoveProcess(_) => {},
         }
@@ -2578,7 +2596,7 @@ where
 
                     if let Ok(process) = content.spawn_multiprocess() {
                         let crossbeam_receiver = receiver.route_preserving_errors();
-                        self.process_manager.add(crossbeam_receiver, process);
+                        self.process_manager.add(crossbeam_receiver, process, None);
                     } else {
                         return warn!("Failed to spawn process for SW manager.");
                     }
@@ -3038,6 +3056,11 @@ where
             return;
         };
         debug!("Panic handler for {event_loop_id:?}: {reason:?}",);
+
+        // What a crashed event loop stored in the bytecode cache can no longer be trusted.
+        if let Some(code_cache) = &self.code_cache {
+            code_cache.drop_written_by(event_loop_id.into());
+        }
 
         let mut webview_ids = HashSet::new();
         let mut crashed_pipelines = Vec::new();

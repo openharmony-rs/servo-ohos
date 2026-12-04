@@ -5,6 +5,7 @@
 use std::collections::HashSet;
 
 use net_traits::ResourceThreads;
+use net_traits::code_cache::CodeCacheEntryInfo;
 use servo_constellation_traits::EmbedderToConstellationMessage;
 
 use crate::proxies::ConstellationProxy;
@@ -89,7 +90,14 @@ impl NetworkManager {
             .notify_application_backgrounded();
     }
 
-    /// Clears the network (HTTP) cache.
+    /// Lists the entries of the JavaScript bytecode cache, with how often each was used in
+    /// this session. For tests and diagnostics; the format may change.
+    #[doc(hidden)]
+    pub fn code_cache_entries(&self) -> Vec<CodeCacheEntryInfo> {
+        self.public_resource_threads.code_cache_entries()
+    }
+
+    /// Clears the network (HTTP) cache and the JavaScript bytecode cache.
     ///
     /// This removes all cached network responses maintained by the networking
     /// layer for both public and private browsing contexts.

@@ -8,6 +8,7 @@ use crossbeam_channel::{Receiver, Select};
 use log::{debug, warn};
 use profile_traits::mem::{ProfilerChan, ProfilerMsg};
 use servo_base::generic_channel::SendError;
+use servo_base::id::ScriptEventLoopId;
 
 pub enum Process {
     Unsandboxed(Child),
@@ -22,14 +23,14 @@ impl Process {
         }
     }
 
-    fn wait(&mut self) {
+    /// Waits for the process to exit, and returns whether it failed, if that is known.
+    fn wait(&mut self) -> Option<bool> {
         match self {
-            Self::Unsandboxed(child) => {
-                let _ = child.wait();
-            },
+            Self::Unsandboxed(child) => child.wait().ok().map(|status| !status.success()),
             Self::Sandboxed(_pid) => {
                 // TODO: use nix::waitpid() on supported platforms.
                 warn!("wait() is not yet implemented for sandboxed processes.");
+                None
             },
         }
     }
@@ -38,7 +39,9 @@ impl Process {
 type ProcessReceiver = Receiver<Result<(), SendError>>;
 
 pub(crate) struct ProcessManager {
-    processes: Vec<(Process, ProcessReceiver)>,
+    /// Each process, the receiver that disconnects when it exits, and the script event loop it
+    /// runs, if any.
+    processes: Vec<(Process, ProcessReceiver, Option<ScriptEventLoopId>)>,
     mem_profiler_chan: ProfilerChan,
 }
 
@@ -50,25 +53,32 @@ impl ProcessManager {
         }
     }
 
-    pub fn add(&mut self, receiver: ProcessReceiver, process: Process) {
+    pub fn add(
+        &mut self,
+        receiver: ProcessReceiver,
+        process: Process,
+        event_loop: Option<ScriptEventLoopId>,
+    ) {
         debug!("Adding process pid={}", process.pid());
-        self.processes.push((process, receiver));
+        self.processes.push((process, receiver, event_loop));
     }
 
     pub fn register<'a>(&'a self, select: &mut Select<'a>) {
-        for (_, receiver) in &self.processes {
+        for (_, receiver, _) in &self.processes {
             select.recv(receiver);
         }
     }
 
     pub fn receiver_at(&self, index: usize) -> &ProcessReceiver {
-        let (_, receiver) = &self.processes[index];
+        let (_, receiver, _) = &self.processes[index];
         receiver
     }
 
+    /// Forgets the process at `index` once it has exited. Returns its script event loop if the
+    /// process is known to have failed.
     #[servo_tracing::instrument(skip_all)]
-    pub fn remove(&mut self, index: usize) {
-        let (mut process, _) = self.processes.swap_remove(index);
+    pub fn remove(&mut self, index: usize) -> Option<ScriptEventLoopId> {
+        let (mut process, _, event_loop) = self.processes.swap_remove(index);
         debug!("Removing process pid={}", process.pid());
         // Unregister this process system memory profiler
         self.mem_profiler_chan
@@ -76,6 +86,7 @@ impl ProcessManager {
                 "system-content-{}",
                 process.pid()
             )));
-        process.wait();
+        let failed = process.wait();
+        event_loop.filter(|_| failed == Some(true))
     }
 }

@@ -15,6 +15,7 @@ use embedder_traits::ScriptToEmbedderChan;
 use layout_api::ScriptThreadFactory;
 use log::error;
 use media::WindowGLContext;
+use net_traits::code_cache::SiteCodeCacheClient;
 use script_traits::{InitialScriptState, ScriptThreadMessage};
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{GenericReceiver, GenericSender, SendError};
@@ -63,9 +64,12 @@ impl Drop for EventLoop {
 }
 
 impl EventLoop {
+    /// Spawns an event loop. `code_cache_site` is the site that its bytecode cache client is
+    /// bound to, if its documents have one.
     pub(crate) fn spawn<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory>(
         constellation: &mut Constellation<STF, SWF>,
         is_private: bool,
+        code_cache_site: Option<String>,
     ) -> Result<Rc<Self>, SendError> {
         let (script_chan, script_port) =
             servo_base::generic_channel::channel().expect("Pipeline script chan");
@@ -86,6 +90,14 @@ impl EventLoop {
         };
 
         let event_loop_id = ScriptEventLoopId::new();
+        // The client carries the site of this event loop's documents, so that its process can
+        // only reach the bytecode that this site stored.
+        let code_cache = match (&constellation.code_cache, code_cache_site, is_private) {
+            (Some(code_cache), Some(site), false) => code_cache
+                .client(site.clone(), event_loop_id.into())
+                .map(|client| SiteCodeCacheClient { site, client }),
+            _ => None,
+        };
         let initial_script_state = InitialScriptState {
             id: event_loop_id,
             script_to_constellation_sender: constellation.script_sender.clone(),
@@ -97,6 +109,7 @@ impl EventLoop {
             bluetooth_sender: constellation.bluetooth_ipc_sender.clone(),
             system_font_service: constellation.system_font_service.to_sender(),
             resource_threads,
+            code_cache,
             storage_threads,
             time_profiler_sender: constellation.time_profiler_chan.clone(),
             memory_profiler_sender: constellation.mem_profiler_chan.clone(),
@@ -184,7 +197,7 @@ impl EventLoop {
         let crossbeam_receiver = lifeline_receiver.route_preserving_errors();
         constellation
             .process_manager
-            .add(crossbeam_receiver, process);
+            .add(crossbeam_receiver, process, Some(id));
 
         Ok(Self {
             script_chan,

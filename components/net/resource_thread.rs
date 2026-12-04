@@ -49,6 +49,7 @@ use servo_url::{ImmutableOrigin, ServoUrl};
 use tokio::sync::Mutex as TokioMutex;
 
 use crate::async_runtime::{init_async_runtime, spawn_blocking_task, spawn_task};
+use crate::code_cache::CodeCacheStore;
 use crate::connector::{
     CACertificates, CertificateErrorOverrideManager, create_http_client, create_tls_config,
 };
@@ -94,6 +95,7 @@ pub fn new_resource_threads(
     certificate_path: Option<String>,
     ignore_certificate_errors: bool,
     protocols: Arc<ProtocolRegistry>,
+    code_cache: Option<CodeCacheStore>,
 ) -> (ResourceThreads, ResourceThreads, Box<dyn AsyncRuntime>) {
     // Initialize the async runtime, and get a handle to it for use in clean shutdown.
     let async_runtime = init_async_runtime();
@@ -115,6 +117,7 @@ pub fn new_resource_threads(
         ca_certificates,
         ignore_certificate_errors,
         protocols,
+        code_cache,
     );
     (
         ResourceThreads::new(public_core),
@@ -134,6 +137,7 @@ pub fn new_core_resource_thread(
     ca_certificates: CACertificates<'static>,
     ignore_certificate_errors: bool,
     protocols: Arc<ProtocolRegistry>,
+    code_cache: Option<CodeCacheStore>,
 ) -> (CoreResourceThread, CoreResourceThread) {
     let (public_setup_chan, public_setup_port) = generic_channel::channel().unwrap();
     let (private_setup_chan, private_setup_port) = generic_channel::channel().unwrap();
@@ -164,6 +168,7 @@ pub fn new_core_resource_thread(
                 ignore_certificate_errors,
                 cancellation_listeners: Default::default(),
                 cookie_listeners: Default::default(),
+                code_cache,
             };
 
             mem_profiler_chan.run_with_memory_reporting(
@@ -194,6 +199,8 @@ struct ResourceChannelManager {
     ignore_certificate_errors: bool,
     cancellation_listeners: FxHashMap<RequestId, Weak<CancellationListener>>,
     cookie_listeners: FxHashMap<CookieStoreId, GenericCallback<CookieAsyncResponse>>,
+    /// The JavaScript bytecode cache, which "clear cache" clears too.
+    code_cache: Option<CodeCacheStore>,
 }
 
 /// This returns a tuple HttpState and a private HttpState.
@@ -663,8 +670,19 @@ impl ResourceChannelManager {
                     sender.send_or_ignore(());
                 }
             },
+            CoreResourceMsg::GetCodeCacheEntries(sender) => {
+                let entries = self
+                    .code_cache
+                    .as_ref()
+                    .map(CodeCacheStore::entries)
+                    .unwrap_or_default();
+                sender.send_or_ignore(entries);
+            },
             CoreResourceMsg::ClearCache(sender) => {
                 spawn_blocking_task(http_state.http_cache.clear());
+                if let Some(code_cache) = &self.code_cache {
+                    code_cache.clear();
+                }
                 if let Some(sender) = sender {
                     sender.send_or_ignore(());
                 }

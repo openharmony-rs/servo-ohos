@@ -490,6 +490,9 @@ pub struct InitialScriptState {
     pub system_font_service: SystemFontServiceProxySender,
     /// A channel to the resource manager thread.
     pub resource_threads: ResourceThreads,
+    /// This event loop's access to the JavaScript bytecode cache, bound to its site. `None` for
+    /// private event loops, those without a site, or without a cache.
+    pub code_cache: Option<net_traits::code_cache::SiteCodeCacheClient>,
     /// A channel to the storage manager thread.
     pub storage_threads: StorageThreads,
     /// A channel to the bluetooth thread.

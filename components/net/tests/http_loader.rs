@@ -3368,6 +3368,7 @@ fn test_fetch_controller_reports_whether_a_fetch_was_suspended() {
         CACertificates::Default,
         false, /* ignore_certificate_errors */
         Arc::new(ProtocolRegistry::with_internal_protocols()),
+        None,
     );
     let suspend = |controller: &FetchController| {
         let (reply, receiver) = GenericCallback::new_blocking().unwrap();
@@ -3471,6 +3472,7 @@ fn test_fetch_controller_suspends_and_resumes_a_fetch() {
         CACertificates::Default,
         false, /* ignore_certificate_errors */
         Arc::new(ProtocolRegistry::with_internal_protocols()),
+        None,
     );
 
     let mut server = make_streaming_server(false, 1, STREAM_LENGTH, false);

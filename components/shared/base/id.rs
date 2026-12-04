@@ -589,6 +589,12 @@ impl ScriptEventLoopId {
     }
 }
 
+impl From<ScriptEventLoopId> for u64 {
+    fn from(id: ScriptEventLoopId) -> u64 {
+        id.0.into()
+    }
+}
+
 impl fmt::Display for ScriptEventLoopId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.0)
