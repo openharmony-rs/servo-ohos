@@ -123,6 +123,22 @@ impl ClassicScript {
                     *stencil,
                     storage.as_mut_ptr(),
                 )});
+
+                // Instantiation fails on OOM or over-recursion. Without a pending exception,
+                // neither the record nor the error is set and the script reports as aborted.
+                if script.is_null() {
+                    if JS_IsExceptionPending(cx) {
+                        let error = RethrowError::from_pending_exception(cx);
+                        classic_script.error_to_rethrow = Some(Heap::default());
+                        classic_script
+                            .error_to_rethrow
+                            .as_ref()
+                            .unwrap()
+                            .set(error.handle().get());
+                    }
+                    return classic_script;
+                }
+
                 maybe_associate_with_script(cx, script.handle(), url, fetch_options);
 
                 classic_script.record = Some(Heap::default());
