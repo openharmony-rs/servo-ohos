@@ -53,6 +53,7 @@ use servo_url::ServoUrl;
 use crate::dom::bindings::codegen::Bindings::CSSStyleSheetBinding::{
     CSSStyleSheetInit, CSSStyleSheetMethods,
 };
+use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::codegen::UnionTypes::MediaListOrString;
 use crate::dom::bindings::error::{ErrorToJsval, throw_dom_exception};
 use crate::dom::bindings::inheritance::Castable;
@@ -72,6 +73,7 @@ use crate::dom::window::Window;
 use crate::fetch::network_listener::{self, FetchResponseListener, ResourceTimingListener};
 use crate::realms::enter_auto_realm;
 use crate::runtime::script_runtime::IntroductionType;
+use crate::scripting::code_cache::{self, CodeCacheFetch};
 use crate::scripting::fetching_options::{BaseScript, ScriptFetchOptions};
 use crate::scripting::import_map::{ImportMap, ReferringScript};
 use crate::scripting::module_loading::{
@@ -203,6 +205,7 @@ impl ModuleTree {
         external: bool,
         line_number: u32,
         introduction_type: Option<&'static CStr>,
+        code_cache: Option<CodeCacheFetch>,
     ) -> Rc<ModuleTree> {
         // Step 2. Let script be a new module script that this algorithm will subsequently initialize.
         // Step 6. Set script's parse error and error to rethrow to null.
@@ -228,7 +231,24 @@ impl ModuleTree {
 
         unsafe {
             // Step 7. Let result be ParseModule(source, settings's realm, script).
-            rooted!(&in(cx) let module_script = CompileModule1(cx, compile_options.ptr, &mut source));
+            let cached = match (code_cache, global.downcast::<Window>()) {
+                (Some(fetch), Some(window)) => code_cache::compile_module(
+                    cx,
+                    global,
+                    &window.Document(),
+                    fetch,
+                    &module_source.source,
+                    url,
+                    &compile_options,
+                    introduction_type,
+                    line_number,
+                ),
+                _ => None,
+            };
+            rooted!(&in(cx) let module_script = match cached {
+                Some(module_script) => module_script,
+                None => CompileModule1(cx, compile_options.ptr, &mut source),
+            });
 
             // Step 8. If result is a list of errors, then:
             if module_script.is_null() {
@@ -416,6 +436,8 @@ struct ModuleContext {
     introduction_type: Option<&'static CStr>,
     /// <https://html.spec.whatwg.org/multipage/#policy-container>
     policy_container: Option<Arc<PolicyContainer>>,
+    /// The bytecode cache lookup for this module, and the hash of its body so far.
+    code_cache: Option<CodeCacheFetch>,
 }
 
 impl FetchResponseListener for ModuleContext {
@@ -425,7 +447,7 @@ impl FetchResponseListener for ModuleContext {
     fn process_response(
         &mut self,
         _: &mut JSContext,
-        _: &GlobalScope,
+        global: &GlobalScope,
         _: RequestId,
         metadata: Result<FetchMetadata, NetworkError>,
     ) {
@@ -451,6 +473,14 @@ impl FetchResponseListener for ModuleContext {
                 )))
             }
         };
+
+        if self.status.is_ok() &&
+            matches!(self.module_request.1, ModuleType::JavaScript) &&
+            let Some(metadata) = &self.metadata &&
+            let Some(window) = global.downcast::<Window>()
+        {
+            self.code_cache = CodeCacheFetch::start(window, metadata);
+        }
     }
 
     fn process_response_chunk(
@@ -462,6 +492,9 @@ impl FetchResponseListener for ModuleContext {
     ) {
         if self.status.is_ok() {
             self.data.extend_from_slice(&chunk);
+            if let Some(code_cache) = &mut self.code_cache {
+                code_cache.process_chunk(&chunk);
+            }
         }
     }
 
@@ -566,6 +599,7 @@ impl FetchResponseListener for ModuleContext {
                     true,
                     1,
                     self.introduction_type,
+                    self.code_cache.take(),
                 ));
             },
             // Step 7.4. If the MIME type essence of mimeType is "text/css" and moduleType is "css",
@@ -1048,6 +1082,7 @@ pub(crate) fn fetch_inline_module_script(
         false,
         line_number,
         introduction_type,
+        None,
     ));
     let fetch_client = global.request_client(Some(cx.no_gc()));
 
@@ -1213,6 +1248,7 @@ pub(crate) fn fetch_a_single_module_script(
         status: Ok(()),
         introduction_type,
         policy_container,
+        code_cache: None,
     };
 
     let task_source = global.task_manager().networking_task_source().to_sendable();

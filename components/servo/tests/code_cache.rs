@@ -102,7 +102,7 @@ impl TestServer {
                         );
                         ("text/html", String::new())
                     },
-                    "/lib.js" => {
+                    "/lib.js" | "/module/lib.js" => {
                         state.script_requests += 1;
                         if let Some(cache_control) = state.cache_control {
                             response.headers_mut().insert(
@@ -117,6 +117,15 @@ impl TestServer {
                         format!(
                             "<!doctype html><script src='http://localhost:{port}/lib.js'></script>"
                         ),
+                    ),
+                    "/module" => (
+                        "text/html",
+                        "<!doctype html><script type=module src='/module/lib.js'></script>"
+                            .to_owned(),
+                    ),
+                    "/module-as-classic" => (
+                        "text/html",
+                        "<!doctype html><script src='/module/lib.js'></script>".to_owned(),
                     ),
                     _ => (
                         "text/html",
@@ -258,6 +267,34 @@ fn test_warm_start_uses_the_cache() {
 
     let warm = run_phase(profile.path(), url, &[]);
     assert_used(&warm, "\"v1:41\"");
+    server.server.close();
+}
+
+/// A module script is cached like a classic script.
+fn test_warm_start_uses_the_cache_for_modules() {
+    let server = TestServer::start();
+    let profile = tempfile::tempdir().unwrap();
+    let url = server.url_on_host("localhost", "/module");
+
+    let cold = run_phase(profile.path(), &url, &[]);
+    assert_stored(&cold, "\"v1:41\"");
+
+    let warm = run_phase(profile.path(), &url, &[]);
+    assert_used(&warm, "\"v1:41\"");
+
+    // The same script as a classic script is compiled differently, so it is not used for it.
+    let classic_url = server.url_on_host("localhost", "/module-as-classic");
+    let classic = run_phase(profile.path(), &classic_url, &[]);
+    assert_eq!(
+        classic.events,
+        [
+            "load:fallback reason=mismatch",
+            "load:source",
+            "diskcache:register",
+            "diskcache:encoded"
+        ],
+        "{classic:?}"
+    );
     server.server.close();
 }
 
@@ -633,6 +670,10 @@ const TESTS: &[(&str, fn())] = &[
     (
         "test_warm_start_uses_the_cache",
         test_warm_start_uses_the_cache,
+    ),
+    (
+        "test_warm_start_uses_the_cache_for_modules",
+        test_warm_start_uses_the_cache_for_modules,
     ),
     (
         "test_warm_start_uses_the_cache_multiprocess",

@@ -11,7 +11,8 @@ use std::time::Duration;
 
 use encoding_rs::Encoding;
 use js::context::JSContext;
-use js::jsapi::JSTracer;
+use js::jsapi::{JSObject, JSTracer};
+use js::rust::CompileOptionsWrapper;
 use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
 use net_traits::Metadata;
 use script_bindings::trace::RootedTraceableBox;
@@ -66,6 +67,21 @@ pub(crate) fn create_a_classic_script(
     _: ScriptFetchOptions,
     _: Option<&'static CStr>,
 ) -> RootedTraceableBox<ClassicScript> {
+    match fetch {}
+}
+
+#[expect(clippy::too_many_arguments)]
+pub(crate) fn compile_module(
+    _: &mut JSContext,
+    _: &GlobalScope,
+    _: &Document,
+    fetch: CodeCacheFetch,
+    _: &str,
+    _: &ServoUrl,
+    _: &CompileOptionsWrapper,
+    _: Option<&'static CStr>,
+    _: u32,
+) -> Option<*mut JSObject> {
     match fetch {}
 }
 

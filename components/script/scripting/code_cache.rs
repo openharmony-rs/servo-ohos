@@ -4,9 +4,9 @@
 
 //! Script's side of the persistent JavaScript bytecode cache (`net::code_cache`).
 //!
-//! For an external classic script of a window, a lookup starts as soon as the response arrives,
-//! and the body is hashed as it streams in. If the cache has a stencil for the script and it
-//! matches the body, the encoding and the compile options, it is decoded and instantiated
+//! For an external classic or module script of a window, a lookup starts as soon as the response
+//! arrives, and the body is hashed as it streams in. If the cache has a stencil for the script
+//! and it matches the body, the encoding and the compile options, it is decoded and instantiated
 //! instead of compiling the source. Otherwise the script is compiled to a stencil, and the
 //! functions it compiles while the page loads are collected into it. Some time after the load
 //! event, or when the document goes away, those stencils are encoded and stored.
@@ -20,18 +20,19 @@ use std::ptr;
 use std::time::{Duration, Instant};
 
 use aws_lc_rs::digest::{Context, SHA256, digest};
-use encoding_rs::Encoding;
+use encoding_rs::{Encoding, UTF_8};
 use js::context::JSContext;
 use js::gc::Handle;
 use js::glue::{DecodeStencil_C, EncodeStencil_C, FreeTranscodeBuffer};
 use js::jsapi::JS::{CollectDelazificationsResult, TranscodeResult};
 use js::jsapi::{
-    AbortCollectingDelazifications, Heap, InstantiateOptions, IsStencilCacheable, JSScript,
-    JSTracer, already_AddRefed,
+    AbortCollectingDelazifications, AbortCollectingDelazifications1, Heap, InstantiateOptions,
+    IsStencilCacheable, JSObject, JSScript, JSTracer, already_AddRefed,
 };
 use js::rust::wrappers2::{
-    CompileGlobalScriptToStencil, InstantiateGlobalStencil, JS_ClearPendingException,
-    StartCollectingDelazifications,
+    CompileGlobalScriptToStencil, CompileModuleScriptToStencil, InstantiateGlobalStencil,
+    InstantiateModuleStencil, JS_ClearPendingException, StartCollectingDelazifications,
+    StartCollectingDelazifications1,
 };
 use js::rust::{CompileOptionsWrapper, Stencil, transform_str_to_source_text};
 use log::debug;
@@ -75,7 +76,7 @@ const MAX_PENDING_SCRIPTS: usize = 256;
 /// latest, for loads that never complete.
 pub(crate) const CODE_CACHE_DEADLINE: Duration = Duration::from_secs(30);
 
-/// The cache side of fetching one external classic script.
+/// The cache side of fetching one external classic or module script.
 pub(crate) struct CodeCacheFetch {
     client: CodeCacheClient,
     key: CodeCacheKey,
@@ -175,20 +176,37 @@ struct StoreTarget {
     produce: Result<Produce, GenericReceiver<CodeCacheLookupReply>>,
 }
 
+/// The record whose functions a pending encode collects.
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+enum CollectedRecord {
+    Script(Box<Heap<*mut JSScript>>),
+    Module(Box<Heap<*mut JSObject>>),
+}
+
+/// A record handed to [`register_for_encoding`].
+#[derive(Clone, Copy)]
+enum RecordHandle<'a> {
+    Script(Handle<'a, *mut JSScript>),
+    Module(Handle<'a, *mut JSObject>),
+}
+
 /// A script that was compiled to a stencil, waiting for its document to finish loading so that
 /// the stencil includes the functions the page ran.
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 pub(crate) struct PendingEncode {
-    script: Box<Heap<*mut JSScript>>,
+    record: CollectedRecord,
     stencil: Stencil,
     target: StoreTarget,
 }
 
-// SAFETY: the script is the only GC thing a pending encode holds.
+// SAFETY: the record is the only GC thing a pending encode holds.
 #[expect(unsafe_code)]
 unsafe impl JSTraceable for PendingEncode {
     unsafe fn trace(&self, tracer: *mut JSTracer) {
-        unsafe { self.script.trace(tracer) };
+        match &self.record {
+            CollectedRecord::Script(script) => unsafe { script.trace(tracer) },
+            CollectedRecord::Module(module) => unsafe { module.trace(tracer) },
+        }
     }
 }
 
@@ -199,11 +217,27 @@ impl MallocSizeOf for PendingEncode {
     }
 }
 
+/// What a script is compiled as.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Classic,
+    Module,
+}
+
+/// The outcome of [`obtain_record`].
+enum Obtained {
+    /// The cache takes no part: the caller compiles the source as it would without a cache.
+    NotCached,
+    Script(*mut JSScript),
+    Module(*mut JSObject),
+    /// The source failed to compile, and the exception is pending.
+    Failed,
+}
+
 /// <https://html.spec.whatwg.org/multipage/#creating-a-classic-script>, for an external classic
 /// script fetched with a [`CodeCacheFetch`]: decodes the cached stencil if it matches, and
 /// otherwise compiles the source and registers the script with `document` for encoding.
 #[expect(clippy::too_many_arguments)]
-#[expect(unsafe_code)]
 pub(crate) fn create_a_classic_script(
     cx: &mut JSContext,
     global: &GlobalScope,
@@ -216,16 +250,30 @@ pub(crate) fn create_a_classic_script(
     fetch_options: ScriptFetchOptions,
     introduction_type: Option<&'static CStr>,
 ) -> RootedTraceableBox<ClassicScript> {
-    let CodeCacheFetch {
-        client,
-        key,
-        lookup,
-        body_hash,
-        body_length,
-    } = fetch;
     let line_number = 1;
-    if source.len() < MIN_SOURCE_LENGTH {
-        return global.create_a_classic_script(
+    let compile_options =
+        fill_compile_options(cx, url.as_str(), options, introduction_type, line_number);
+    let fingerprint = options_fingerprint(Kind::Classic, options, introduction_type, line_number);
+    let obtained = obtain_record(
+        cx,
+        global,
+        document,
+        fetch,
+        encoding,
+        &source,
+        &url,
+        &compile_options,
+        fingerprint,
+        Kind::Classic,
+    );
+    match obtained {
+        Obtained::Script(record) => {
+            rooted!(&in(cx) let record = record);
+            maybe_associate_with_script(cx, record.handle(), url, fetch_options);
+            ClassicScript::with_record(record.get(), options)
+        },
+        Obtained::Failed => ClassicScript::with_pending_exception(cx, options),
+        Obtained::NotCached | Obtained::Module(_) => global.create_a_classic_script(
             cx,
             source,
             url,
@@ -233,16 +281,82 @@ pub(crate) fn create_a_classic_script(
             fetch_options,
             introduction_type,
             line_number,
-        );
+        ),
+    }
+}
+
+/// The ParseModule step of <https://html.spec.whatwg.org/multipage/#creating-a-javascript-module-script>
+/// for an external module script fetched with a [`CodeCacheFetch`]: the module record from the
+/// cache, or compiled and registered with `document` for encoding. Null, with the exception
+/// pending, if the source fails to compile, and `None` if the cache takes no part.
+#[expect(clippy::too_many_arguments)]
+pub(crate) fn compile_module(
+    cx: &mut JSContext,
+    global: &GlobalScope,
+    document: &Document,
+    fetch: CodeCacheFetch,
+    source: &str,
+    url: &ServoUrl,
+    compile_options: &CompileOptionsWrapper,
+    introduction_type: Option<&'static CStr>,
+    line_number: u32,
+) -> Option<*mut JSObject> {
+    let fingerprint = options_fingerprint(
+        Kind::Module,
+        ScriptOptions::empty(),
+        introduction_type,
+        line_number,
+    );
+    match obtain_record(
+        cx,
+        global,
+        document,
+        fetch,
+        UTF_8,
+        source,
+        url,
+        compile_options,
+        fingerprint,
+        Kind::Module,
+    ) {
+        Obtained::Module(module) => Some(module),
+        Obtained::Failed => Some(ptr::null_mut()),
+        Obtained::NotCached | Obtained::Script(_) => None,
+    }
+}
+
+/// Decodes the cached stencil of a script if it matches `source`, or else compiles `source` to a
+/// stencil and registers the record for encoding.
+#[expect(clippy::too_many_arguments)]
+#[expect(unsafe_code)]
+fn obtain_record(
+    cx: &mut JSContext,
+    global: &GlobalScope,
+    document: &Document,
+    fetch: CodeCacheFetch,
+    encoding: &'static Encoding,
+    source: &str,
+    url: &ServoUrl,
+    compile_options: &CompileOptionsWrapper,
+    options_fingerprint: u64,
+    kind: Kind,
+) -> Obtained {
+    let CodeCacheFetch {
+        client,
+        key,
+        lookup,
+        body_hash,
+        body_length,
+    } = fetch;
+    if source.len() < MIN_SOURCE_LENGTH {
+        return Obtained::NotCached;
     }
     let validation = CodeCacheValidation {
         body_hash: body_hash.finish().as_ref().try_into().unwrap(),
         body_length,
         encoding: encoding.name().to_owned(),
-        options_fingerprint: options_fingerprint(options, introduction_type, line_number),
+        options_fingerprint,
     };
-    let compile_options =
-        fill_compile_options(cx, url.as_str(), options, introduction_type, line_number);
 
     // The lookup started when the response arrived, but a body served by the HTTP cache ends
     // before the answer does.
@@ -257,49 +371,43 @@ pub(crate) fn create_a_classic_script(
             lookup: CodeCacheLookup::Hit(entry),
         }) => {
             let entry_id = entry.entry_id;
-            let used = match decode_entry(cx, &compile_options, &entry, &validation) {
+            let decoded = decode_entry(cx, compile_options, &entry, &validation);
+            let reason = match decoded {
                 Ok(stencil) => {
-                    rooted!(&in(cx) let record = unsafe {
-                        InstantiateGlobalStencil(
-                            cx,
-                            &instantiate_options(&compile_options),
-                            *stencil,
-                            ptr::null_mut(),
-                        )
-                    });
-                    if record.is_null() {
-                        clear_cache_exception(cx);
-                        Err("instantiate")
-                    } else {
-                        maybe_associate_with_script(
-                            cx,
-                            record.handle(),
-                            url.clone(),
-                            fetch_options.clone(),
-                        );
-                        Ok(record.get())
+                    let options = instantiate_options(compile_options);
+                    let obtained = match kind {
+                        Kind::Classic => {
+                            rooted!(&in(cx) let script = unsafe {
+                                InstantiateGlobalStencil(cx, &options, *stencil, ptr::null_mut())
+                            });
+                            (!script.is_null()).then(|| Obtained::Script(script.get()))
+                        },
+                        Kind::Module => {
+                            rooted!(&in(cx) let module = unsafe {
+                                InstantiateModuleStencil(cx, &options, *stencil, ptr::null_mut())
+                            });
+                            (!module.is_null()).then(|| Obtained::Module(module.get()))
+                        },
+                    };
+                    if let Some(obtained) = obtained {
+                        let _ = client.send(CodeCacheRequest::Used { key, entry_id });
+                        trace(global, "load:diskcache", url);
+                        return obtained;
                     }
+                    clear_cache_exception(cx);
+                    "instantiate"
                 },
-                Err(reason) => Err(reason),
+                Err(reason) => reason,
             };
-            match used {
-                Ok(record) => {
-                    let _ = client.send(CodeCacheRequest::Used { key, entry_id });
-                    trace(global, "load:diskcache", &url);
-                    return ClassicScript::with_record(record, options);
-                },
-                Err(reason) => {
-                    let _ = client.send(CodeCacheRequest::Evict {
-                        key: key.clone(),
-                        entry_id,
-                    });
-                    trace(global, &format!("load:fallback reason={reason}"), &url);
-                    Ok(Produce {
-                        generation,
-                        max_size,
-                    })
-                },
-            }
+            let _ = client.send(CodeCacheRequest::Evict {
+                key: key.clone(),
+                entry_id,
+            });
+            trace(global, &format!("load:fallback reason={reason}"), url);
+            Ok(Produce {
+                generation,
+                max_size,
+            })
         },
         Ok(CodeCacheLookupReply {
             generation,
@@ -307,16 +415,8 @@ pub(crate) fn create_a_classic_script(
             lookup: CodeCacheLookup::Miss { produce },
         }) => {
             if !produce {
-                trace(global, "load:source", &url);
-                return global.create_a_classic_script(
-                    cx,
-                    source,
-                    url,
-                    options,
-                    fetch_options,
-                    introduction_type,
-                    line_number,
-                );
+                trace(global, "load:source", url);
+                return Obtained::NotCached;
             }
             Ok(Produce {
                 generation,
@@ -328,16 +428,8 @@ pub(crate) fn create_a_classic_script(
             Err(lookup)
         },
         Err(TryReceiveError::ReceiveError(_)) => {
-            trace(global, "load:source", &url);
-            return global.create_a_classic_script(
-                cx,
-                source,
-                url,
-                options,
-                fetch_options,
-                introduction_type,
-                line_number,
-            );
+            trace(global, "load:source", url);
+            return Obtained::NotCached;
         },
     };
     // The stencil contains the source.
@@ -345,16 +437,8 @@ pub(crate) fn create_a_classic_script(
         .as_ref()
         .is_ok_and(|produce| source.len() as u64 > produce.max_size)
     {
-        trace(global, "diskcache:disabled reason=toolarge", &url);
-        return global.create_a_classic_script(
-            cx,
-            source,
-            url,
-            options,
-            fetch_options,
-            introduction_type,
-            line_number,
-        );
+        trace(global, "diskcache:disabled reason=toolarge", url);
+        return Obtained::NotCached;
     }
     trace(
         global,
@@ -363,40 +447,68 @@ pub(crate) fn create_a_classic_script(
         } else {
             "load:source"
         },
-        &url,
+        url,
     );
 
-    let mut source_text = transform_str_to_source_text(&source);
+    let mut source_text = transform_str_to_source_text(source);
     let stencil = unsafe {
-        Stencil::from_raw(CompileGlobalScriptToStencil(
-            cx,
-            compile_options.ptr,
-            &mut source_text,
-        ))
+        Stencil::from_raw(match kind {
+            Kind::Classic => {
+                CompileGlobalScriptToStencil(cx, compile_options.ptr, &mut source_text)
+            },
+            Kind::Module => CompileModuleScriptToStencil(cx, compile_options.ptr, &mut source_text),
+        })
     };
     if stencil.is_null() {
-        return ClassicScript::with_pending_exception(cx, options);
+        return Obtained::Failed;
     }
-    rooted!(&in(cx) let record = unsafe {
-        InstantiateGlobalStencil(cx, &instantiate_options(&compile_options), *stencil, ptr::null_mut())
-    });
-    if record.is_null() {
-        return ClassicScript::with_pending_exception(cx, options);
-    }
-    maybe_associate_with_script(cx, record.handle(), url.clone(), fetch_options);
-
     let target = StoreTarget {
         client,
         key,
         validation,
         produce,
     };
-    if register_for_encoding(cx, document, record.handle(), stencil, target) {
-        trace(global, "diskcache:register", &url);
+    let options = instantiate_options(compile_options);
+    let (obtained, registered) = match kind {
+        Kind::Classic => {
+            rooted!(&in(cx) let script = unsafe {
+                InstantiateGlobalStencil(cx, &options, *stencil, ptr::null_mut())
+            });
+            if script.is_null() {
+                return Obtained::Failed;
+            }
+            let registered = register_for_encoding(
+                cx,
+                document,
+                RecordHandle::Script(script.handle()),
+                stencil,
+                target,
+            );
+            (Obtained::Script(script.get()), registered)
+        },
+        Kind::Module => {
+            rooted!(&in(cx) let module = unsafe {
+                InstantiateModuleStencil(cx, &options, *stencil, ptr::null_mut())
+            });
+            if module.is_null() {
+                return Obtained::Failed;
+            }
+            let registered = register_for_encoding(
+                cx,
+                document,
+                RecordHandle::Module(module.handle()),
+                stencil,
+                target,
+            );
+            (Obtained::Module(module.get()), registered)
+        },
+    };
+    if registered {
+        trace(global, "diskcache:register", url);
     } else {
-        trace(global, "diskcache:disabled reason=uncacheable", &url);
+        trace(global, "diskcache:disabled reason=uncacheable", url);
     }
-    ClassicScript::with_record(record.get(), options)
+    obtained
 }
 
 /// Decodes `entry` if it was stored for exactly this script.
@@ -462,13 +574,13 @@ fn clear_cache_exception(cx: &mut JSContext) {
     }
 }
 
-/// Starts collecting the functions `record` compiles into `stencil` and registers the script
-/// with `document` for encoding. Returns false if the script can't be cached.
+/// Starts collecting the functions `record` compiles into `stencil` and registers it with
+/// `document` for encoding. Returns false if the script can't be cached.
 #[expect(unsafe_code)]
 fn register_for_encoding(
     cx: &mut JSContext,
     document: &Document,
-    record: Handle<'_, *mut JSScript>,
+    record: RecordHandle<'_>,
     stencil: Stencil,
     target: StoreTarget,
 ) -> bool {
@@ -478,14 +590,23 @@ fn register_for_encoding(
         return false;
     }
     let mut collecting = CollectDelazificationsResult::NotSupported;
-    if !unsafe { StartCollectingDelazifications(cx, record, *stencil, &mut collecting) } ||
-        collecting != CollectDelazificationsResult::NewlyStarted
-    {
+    let started = match record {
+        RecordHandle::Script(script) => unsafe {
+            StartCollectingDelazifications(cx, script, *stencil, &mut collecting)
+        },
+        RecordHandle::Module(module) => unsafe {
+            StartCollectingDelazifications1(cx, module, *stencil, &mut collecting)
+        },
+    };
+    if !started || collecting != CollectDelazificationsResult::NewlyStarted {
         return false;
     }
     document.add_code_cache_pending(|pending| {
         pending.push(PendingEncode {
-            script: Heap::boxed(record.get()),
+            record: match record {
+                RecordHandle::Script(script) => CollectedRecord::Script(Heap::boxed(script.get())),
+                RecordHandle::Module(module) => CollectedRecord::Module(Heap::boxed(module.get())),
+            },
             stencil,
             target,
         })
@@ -497,7 +618,14 @@ fn register_for_encoding(
 #[expect(unsafe_code)]
 pub(crate) fn encode(cx: &mut JSContext, global: &GlobalScope, pending: &[PendingEncode]) {
     for pending in pending {
-        unsafe { AbortCollectingDelazifications(pending.script.get()) };
+        match &pending.record {
+            CollectedRecord::Script(script) => unsafe {
+                AbortCollectingDelazifications(script.get())
+            },
+            CollectedRecord::Module(module) => unsafe {
+                AbortCollectingDelazifications1(module.get())
+            },
+        }
         let target = &pending.target;
         let produce = match &target.produce {
             Ok(produce) => *produce,
@@ -561,11 +689,12 @@ fn instantiate_options(options: &CompileOptionsWrapper) -> InstantiateOptions {
 /// `fill_compile_options` derives the options from, and the prefs that change parsing. A
 /// change to how Servo builds the options changes the build id, which empties the cache.
 fn options_fingerprint(
+    kind: Kind,
     options: ScriptOptions,
     introduction_type: Option<&'static CStr>,
     line_number: u32,
 ) -> u64 {
-    let mut input = vec![options.bits()];
+    let mut input = vec![kind as u8, options.bits()];
     input.extend_from_slice(&line_number.to_le_bytes());
     input.extend_from_slice(introduction_type.map_or(&b""[..], CStr::to_bytes));
     input.push(pref!(js_asmjs_enabled) as u8);
