@@ -15,6 +15,7 @@ use std::ops::{Deref, DerefMut};
 use std::os::raw::c_void;
 use std::ptr::NonNull;
 use std::rc::Weak;
+use std::sync::LazyLock;
 use std::time::Instant;
 use std::{os, ptr};
 
@@ -742,12 +743,9 @@ impl Runtime {
         };
         let wasm_enabled = pref!(js_wasm_enabled);
         cx_opts.set_wasm_(wasm_enabled);
-        if wasm_enabled {
-            // If WASM is enabled without setting the buildIdOp,
-            // initializing a module will report an out of memory error.
-            // https://dxr.mozilla.org/mozilla-central/source/js/src/wasm/WasmTypes.cpp#458
-            unsafe { SetProcessBuildIdOp(Some(servo_build_id)) };
-        }
+        // Wasm modules and encoded stencils both ask for the build id, and SpiderMonkey calls
+        // the op without checking that it is set.
+        unsafe { SetProcessBuildIdOp(Some(servo_build_id)) };
         cx_opts.set_wasmBaseline_(pref!(js_wasm_baseline_enabled));
         cx_opts.set_wasmIon_(pref!(js_wasm_ion_enabled));
 
@@ -1027,10 +1025,22 @@ unsafe extern "C" fn trace_rust_roots(tr: *mut JSTracer, data: *mut os::raw::c_v
     trace!("done custom root handler");
 }
 
+/// The build id SpiderMonkey writes into encoded stencils and checks when decoding them: "Servo-"
+/// and the binary's GNU build id in hex, so that bytecode one build encoded is never decoded by
+/// another. Without a build id, encoded stencils must not outlive the process.
+static SPIDERMONKEY_BUILD_ID: LazyLock<String> =
+    LazyLock::new(|| match servo_base::build_id::build_id() {
+        Some(id) => id.iter().fold(String::from("Servo-"), |mut hex, byte| {
+            hex.push_str(&format!("{byte:02x}"));
+            hex
+        }),
+        None => String::from("Servo"),
+    });
+
 #[expect(unsafe_code)]
 unsafe extern "C" fn servo_build_id(build_id: *mut BuildIdCharVector) -> bool {
-    let servo_id = c"Servo";
-    unsafe { SetBuildId(build_id, servo_id.as_ptr(), servo_id.count_bytes()) }
+    let servo_id = SPIDERMONKEY_BUILD_ID.as_bytes();
+    unsafe { SetBuildId(build_id, servo_id.as_ptr().cast(), servo_id.len()) }
 }
 
 #[expect(unsafe_code)]
