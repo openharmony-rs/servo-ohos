@@ -171,6 +171,9 @@ those scripts (they need network access). `check_stack.py` runs each with
 145. `docs: record patches 143 to 145 in the stack manifest` — B · none · watch: -
 146. `quickjs: Bump servo-quickjs for the per-thread class id cache` — B · CI · watch: -
 147. `docs: record patches 146 to 147 in the stack manifest` — B · none · watch: -
+148. `quickjs: Bump servo-quickjs for the faster object class lookup` — B · CI · watch: -
+149. `backport: deps: Upgrade serde_json to 1.0.157 (#50578)` — B · CI · watch: -
+150. `docs: record patches 148 to 150 in the stack manifest` — B · none · watch: -
 
 ## Sync log
 

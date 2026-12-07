@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Martin Robinson <mrobinson@igalia.com>
+Date: Mon, 7 Dec 2026 10:33:21 +0000
+Subject: [PATCH] backport: deps: Upgrade serde_json to 1.0.157 (#50578)
+
+This addresses RUSTSEC-2026-0649.
+
+Testing: This is just a dependency upgrade.
+
+Signed-off-by: Martin Robinson <mrobinson@igalia.com>
+
+Fork note: upstream 3ebc4575fef, which came after Servo 0.8.0, backported
+unchanged; the subject drops the backticks around serde_json, which the
+stack manifest's entries can't hold. It also fixes RUSTSEC-2026-0650. On
+ohos-main the cargo-deny step of `./mach test-tidy` fails on both
+advisories of serde_json 1.0.154. Drop this patch at the first sync onto a
+release that contains #50578, where it applies empty.
+
+Validation: `./mach test-tidy` on ohos-main 2a2426f4baf with 148 and this commit: the cargo-deny step no longer reports serde_json 1.0.154 (RUSTSEC-2026-0649, RUSTSEC-2026-0650), and tidy reports no errors. `cargo metadata --locked` passes. Release builds of this commit with SpiderMonkey and with QuickJS; WPT of Servo's serde_json users (import-maps, content-security-policy/reporting and reporting-api, reporting) on both: 131 tests, all as expected.
+AI-assisted: Yes (agent session; backported unchanged by the agent)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ Cargo.lock | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 87ba82da494..eb85a81102a 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -8201,9 +8201,9 @@ dependencies = [
+ 
+ [[package]]
+ name = "serde_json"
+-version = "1.0.154"
++version = "1.0.157"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
++checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
+ dependencies = [
+  "foldhash 0.2.0",
+  "indexmap 2.14.2",

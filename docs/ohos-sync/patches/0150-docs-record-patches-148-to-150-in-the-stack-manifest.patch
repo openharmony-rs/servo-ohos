@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jonathan Schwender <schwenderjonathan@gmail.com>
+Date: Mon, 7 Dec 2026 12:12:31 +0000
+Subject: [PATCH] docs: record patches 148 to 150 in the stack manifest
+
+The servo-quickjs bump for the faster object class lookup (148), tier B
+with CI coverage like the earlier bumps, and the backport of upstream's
+serde_json upgrade (149), B with CI coverage like the earlier dependency
+backports. This bookkeeping entry is B, like the earlier ones.
+
+Validation: `uv run docs/ohos-sync/check_stack.py base/2026-11-09` passes and `./mach test-tidy` reports no errors. Builds and WPT: see 148 and 149.
+AI-assisted: Yes (agent session; written by the agent)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ docs/ohos-sync/STACK.md | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/docs/ohos-sync/STACK.md b/docs/ohos-sync/STACK.md
+index 2ddf8546e1f..6a0f8b13e2e 100644
+--- a/docs/ohos-sync/STACK.md
++++ b/docs/ohos-sync/STACK.md
+@@ -171,6 +171,9 @@ those scripts (they need network access). `check_stack.py` runs each with
+ 145. `docs: record patches 143 to 145 in the stack manifest` — B · none · watch: -
+ 146. `quickjs: Bump servo-quickjs for the per-thread class id cache` — B · CI · watch: -
+ 147. `docs: record patches 146 to 147 in the stack manifest` — B · none · watch: -
++148. `quickjs: Bump servo-quickjs for the faster object class lookup` — B · CI · watch: -
++149. `backport: deps: Upgrade serde_json to 1.0.157 (#50578)` — B · CI · watch: -
++150. `docs: record patches 148 to 150 in the stack manifest` — B · none · watch: -
+ 
+ ## Sync log
+ 

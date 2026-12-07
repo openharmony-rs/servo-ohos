@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jonathan Schwender <schwenderjonathan@gmail.com>
+Date: Mon, 7 Dec 2026 12:01:36 +0000
+Subject: [PATCH] quickjs: Bump servo-quickjs for the faster object class
+ lookup
+
+servo-quickjs eb4f08d reads an object's JSClass with a single
+JS_GetClassID call (openharmony-rs/servo-quickjs#42): a class registered
+with the shim comes from the class registry instead of the object's
+opaque data, and the proxy check reuses the class id instead of fetching
+it again. Servo asks for the class whenever it unwraps a DOM object
+(get_dom_class, is_platform_object), so every DOM getter and method call
+pays for it. This saves 1.7-3.8% of the instructions of loops over
+`document.body.nodeType`, `parentNode.nodeType` and `getElementById`,
+0.6-1.8% for `element.id`, and 1.0-3.5% of parsing 20k spans with
+innerHTML and walking, querying or cloning them (`perf stat -e
+instructions:u`, two rounds with the median of 3 and of 5 runs, QuickJS
+release build on Linux). Creating 20k elements varies by 2% between the
+rounds.
+
+Validation: QuickJS release builds of 2a2426f4baf with servo-quickjs 16288d7 and with eb4f08d. Full WPT with --js-engine quickjs on the new build (61,175 tests, 16 processes, 61,109 as expected); the 66 tests with unexpected results or subtests, 3 more times on each build: no test or subtest result differs consistently between the builds (246 have the same unexpected result on both, 29 are flaky on both) except the "Video of other host autoupgraded" subtest of mixed-content/tentative/autoupgrades/video-upgrade.https.sub.html, PASS in the 3 reruns of the new build (FAIL in its full run) and FAIL in the 3 of the old one; alone, it passes 1 of 5 times on the new build and 3 of 5 on the old one, so it is flaky, not changed by the pin. `./mach check --ohos --js-engine quickjs -- -p mozjs` compiles the shim for aarch64. servo-quickjs#42 adds tests of the exact class returned for registered objects, DOM proxies, plain objects and functions; its CI passed on eb4f08d.
+AI-assisted: Yes (agent session; the agent reviewed and measured openharmony-rs/servo-quickjs#42, bumped the pin and ran the checks above)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ support/quickjs/cargo-config.toml | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/support/quickjs/cargo-config.toml b/support/quickjs/cargo-config.toml
+index ea100ea6984..c2632a01aa5 100644
+--- a/support/quickjs/cargo-config.toml
++++ b/support/quickjs/cargo-config.toml
+@@ -10,4 +10,4 @@
+ SERVO_QUICKJS_DEBUGGER = "1"
+ 
+ [patch.crates-io]
+-mozjs = { git = "https://github.com/openharmony-rs/servo-quickjs", rev = "16288d7a84f48cee0b18f92520e70272a2b48552" }
++mozjs = { git = "https://github.com/openharmony-rs/servo-quickjs", rev = "eb4f08d4e8dde310aa5e93ae397953551c69a73e" }
