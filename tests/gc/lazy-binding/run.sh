@@ -5,7 +5,8 @@
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 # Compatibility entry point for all assertion-based lazy-binding suites.
-# Build servoshell with --js-engine quickjs --features materialize_stats.
+# Build servoshell with --js-engine quickjs and
+# --features alloc_stub,materialize_stats,js/lazy-binding.
 #
 # Prefer functional/run.sh for normal materialization regressions,
 # runtime/run.sh when testing the window.runtime helper itself, and

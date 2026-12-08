@@ -5,7 +5,8 @@
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 # Assertions for JSDomStub -> JSObject materialization behavior.
-# Build servoshell with --js-engine quickjs --features materialize_stats.
+# Build servoshell with --js-engine quickjs and
+# --features alloc_stub,materialize_stats,js/lazy-binding.
 #
 # Usage:
 #   run.sh [--binary PATH] [--filter STR] [--timeout SECS] [--verbose]

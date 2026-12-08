@@ -22,7 +22,7 @@ use euclid::{Point2D, Rect};
 use html5ever::serialize::HtmlSerializer;
 use html5ever::{Namespace, Prefix, QualName, ns, serialize as html_serialize};
 use js::context::{JSContext, NoGC};
-#[cfg(not(feature = "js-quickjs"))]
+#[cfg(not(all(feature = "js-quickjs", feature = "lazy-binding")))]
 use js::jsapi::JSObject;
 use js::rust::HandleObject;
 use keyboard_types::Modifiers;
@@ -73,7 +73,7 @@ use crate::dom::bindings::codegen::Bindings::ShadowRootBinding::{
 };
 use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::codegen::UnionTypes::NodeOrString;
-#[cfg(not(feature = "js-quickjs"))]
+#[cfg(not(all(feature = "js-quickjs", feature = "lazy-binding")))]
 use crate::dom::bindings::conversions;
 use crate::dom::bindings::conversions::DerivedFrom;
 use crate::dom::bindings::domname::namespace_from_domstring;
@@ -603,7 +603,7 @@ impl Node {
         Self::complete_move_subtree(cx, child)
     }
 
-    #[cfg(not(feature = "js-quickjs"))]
+    #[cfg(not(all(feature = "js-quickjs", feature = "lazy-binding")))]
     pub(crate) fn to_opaque(&self) -> OpaqueNode {
         OpaqueNode(self.reflector().get_jsobject().get() as usize)
     }
@@ -611,7 +611,7 @@ impl Node {
     /// The identity of the node is the address of its DOM object, not of its JS object: the
     /// latter changes when the `JSDomStub` is materialized into a real `JSObject`, while layout
     /// and style cache this identity for as long as the node lives.
-    #[cfg(feature = "js-quickjs")]
+    #[cfg(all(feature = "js-quickjs", feature = "lazy-binding"))]
     pub(crate) fn to_opaque(&self) -> OpaqueNode {
         OpaqueNode(self.reflector().get_dom_obj_ptr() as usize)
     }
@@ -3494,7 +3494,7 @@ impl Node {
     ///
     /// Callers should ensure they pass an UntrustedNodeAddress that points to a valid [`JSObject`]
     /// in memory that represents a [`Node`].
-    #[cfg(not(feature = "js-quickjs"))]
+    #[cfg(not(all(feature = "js-quickjs", feature = "lazy-binding")))]
     #[expect(unsafe_code)]
     pub(crate) unsafe fn from_untrusted_node_address(
         candidate: UntrustedNodeAddress,
@@ -3516,7 +3516,7 @@ impl Node {
     ///
     /// Callers should ensure they pass an UntrustedNodeAddress that is [`Self::to_opaque`] of a
     /// live [`Node`].
-    #[cfg(feature = "js-quickjs")]
+    #[cfg(all(feature = "js-quickjs", feature = "lazy-binding"))]
     #[expect(unsafe_code)]
     pub(crate) unsafe fn from_untrusted_node_address(
         candidate: UntrustedNodeAddress,

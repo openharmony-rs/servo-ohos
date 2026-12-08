@@ -6,7 +6,7 @@
 //!
 //! They are thread-local: each script thread (each pipeline) has its own counts, so a page
 //! never observes materializations performed for another pipeline's realm.
-#![cfg(feature = "js-quickjs")]
+#![cfg(all(feature = "js-quickjs", feature = "lazy-binding"))]
 
 #[cfg(feature = "materialize_stats")]
 use std::cell::Cell;

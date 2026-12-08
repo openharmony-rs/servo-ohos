@@ -228,7 +228,7 @@ fn html_constructor(
         },
     };
 
-    #[cfg(feature = "js-quickjs")]
+    #[cfg(all(feature = "js-quickjs", feature = "lazy-binding"))]
     result.reflector().materialize_if_needed();
     rooted!(&in(cx) let mut element = result.reflector().get_jsobject().get());
     unsafe {

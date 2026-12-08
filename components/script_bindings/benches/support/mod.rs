@@ -6,6 +6,7 @@ use std::ptr;
 
 use js::JSCLASS_IS_DOMJSCLASS;
 use js::jsapi::{JSCLASS_RESERVED_SLOTS_SHIFT, JSClass};
+#[cfg(all(feature = "js-quickjs", feature = "lazy-binding"))]
 use js::rust::wrappers2::GetRealmObjectPrototype;
 use script_bindings::codegen::Globals::Globals;
 use script_bindings::codegen::InheritTypes::{EventTargetTypeId, TopTypeId};
@@ -31,7 +32,9 @@ pub(crate) static EVENT_TARGET_CLASS: DOMJSClass = DOMJSClass {
         malloc_size_of: |_, _| 0,
         global: Globals::empty(),
         // Reuse the realm's initialized prototype, as for an interface with a warm prototype.
+        #[cfg(all(feature = "js-quickjs", feature = "lazy-binding"))]
         proto_object_fn: |cx, _, mut proto| proto.set(unsafe { GetRealmObjectPrototype(cx) }),
+        #[cfg(all(feature = "js-quickjs", feature = "lazy-binding"))]
         has_legacy_unforgeable_members: false,
     },
 };

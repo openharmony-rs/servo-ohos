@@ -53,8 +53,8 @@ impl StubBatch {
         };
         for _ in 0..count {
             let dom_ptr = Box::into_raw(Box::new(Reflector::new()));
-            // SAFETY: The QuickJS repr(C) Reflector starts with this Cell (the shim
-            // relies on the same layout). The class and heap allocation outlive the stub.
+            // SAFETY: With lazy binding, the repr(C) Reflector starts with this Cell.
+            // The class and heap allocation outlive the stub.
             let stub = unsafe {
                 (*dom_ptr.cast::<Cell<*const DOMJSClass>>()).set(&EVENT_TARGET_CLASS);
                 JS_NewDomStub(cx, &EVENT_TARGET_CLASS.base, dom_ptr.cast())

@@ -64,7 +64,7 @@ where
         if !enabled {
             self.enable(ext);
         }
-        #[cfg(feature = "js-quickjs")]
+        #[cfg(all(feature = "js-quickjs", feature = "lazy-binding"))]
         extension.reflector().materialize_if_needed();
         rval.set(extension.reflector().get_jsobject().get());
     }

@@ -752,7 +752,7 @@ impl EventTarget {
             if let Some(form_owner) = form_owner {
                 scopechain.append(form_owner.reflector().get_jsobject().get());
             }
-            #[cfg(feature = "js-quickjs")]
+            #[cfg(all(feature = "js-quickjs", feature = "lazy-binding"))]
             element.reflector().materialize_if_needed();
             scopechain.append(element.reflector().get_jsobject().get());
         }

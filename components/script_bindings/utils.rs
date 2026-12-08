@@ -73,10 +73,12 @@ pub struct DOMClass {
 
     /// Creates this interface's canonical prototype lazily, when a `JSDomStub` of this
     /// interface is first materialized into a real `JSObject`.
+    #[cfg(all(feature = "js-quickjs", feature = "lazy-binding"))]
     pub proto_object_fn: crate::reflector::ProtoObjectFn,
 
     /// Whether this interface has `[LegacyUnforgeable]` members to copy into materialized
     /// objects.
+    #[cfg(all(feature = "js-quickjs", feature = "lazy-binding"))]
     pub has_legacy_unforgeable_members: bool,
 }
 unsafe impl Sync for DOMClass {}

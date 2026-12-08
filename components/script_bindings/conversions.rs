@@ -178,7 +178,7 @@ impl<T> ToJSValConvertible for Reflector<T> {
         // QuickJS: the DOM object is still a `JSDomStub` until it is first handed to JS.
         // Materialize it before the value leaves the embedder, as QuickJS treats it as a regular
         // object (e.g. `ResolvePromise` reads its `then` property).
-        #[cfg(feature = "js-quickjs")]
+        #[cfg(all(feature = "js-quickjs", feature = "lazy-binding"))]
         self.materialize_if_needed();
         let obj = self.get_jsobject().get();
         assert!(!obj.is_null());
@@ -253,14 +253,14 @@ pub const DOM_OBJECT_SLOT: u32 = 0;
 
 /// Whether `obj` is a `JSDomStub`, i.e. not yet materialized into a real `JSObject`.
 ///
-/// Always false when not building with QuickJS.
+/// Always false when lazy binding is disabled.
 #[inline]
 pub unsafe fn is_dom_stub(obj: *mut JSObject) -> bool {
-    #[cfg(feature = "js-quickjs")]
+    #[cfg(all(feature = "js-quickjs", feature = "lazy-binding"))]
     {
         unsafe { js::quickjs::JS_IsDomStub(obj) }
     }
-    #[cfg(not(feature = "js-quickjs"))]
+    #[cfg(not(all(feature = "js-quickjs", feature = "lazy-binding")))]
     {
         let _ = obj;
         false
@@ -272,7 +272,7 @@ pub unsafe fn is_dom_stub(obj: *mut JSObject) -> bool {
 /// # Safety
 /// obj must point to a valid non-null JS object.
 pub unsafe fn private_from_object(obj: *mut JSObject) -> *const libc::c_void {
-    #[cfg(feature = "js-quickjs")]
+    #[cfg(all(feature = "js-quickjs", feature = "lazy-binding"))]
     if unsafe { is_dom_stub(obj) } {
         // A `JSDomStub` is not a `JSObject`: it stores the DOM node directly.
         return unsafe { js::quickjs::JS_GetDomStubDomPtr(obj) };

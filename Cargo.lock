@@ -10075,6 +10075,7 @@ dependencies = [
  "log",
  "mach2",
  "mime_guess",
+ "mozjs",
  "napi-derive-ohos",
  "napi-ohos",
  "nix",

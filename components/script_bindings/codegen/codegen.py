@@ -2696,7 +2696,9 @@ DOMClass {{
     type_id: {DOMClassTypeId(descriptor)},
     malloc_size_of: {mallocSizeOf} as unsafe fn(&mut _, _) -> _,
     global: Globals::{globals_},
+    #[cfg(all(feature = "js-quickjs", feature = "lazy-binding"))]
     proto_object_fn: GetProtoObject::<D>,
+    #[cfg(all(feature = "js-quickjs", feature = "lazy-binding"))]
     has_legacy_unforgeable_members: {hasLegacyUnforgeableMembers},
 }}"""
 
@@ -4410,7 +4412,7 @@ class CGCallGenerator(CGThing):
                 call,
                 pre=(
                     "{\n"
-                    '    #[cfg(feature = "js-quickjs")]\n'
+                    '    #[cfg(all(feature = "js-quickjs", feature = "alloc_stub", feature = "lazy-binding"))]\n'
                     "    let _allocation = crate::wrap::EagerDomAllocation::enter(cx);\n"
                     "    "
                 ),

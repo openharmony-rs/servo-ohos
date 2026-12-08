@@ -1,7 +1,11 @@
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
-#[cfg(feature = "js-quickjs")]
+#[cfg(all(
+    feature = "js-quickjs",
+    feature = "alloc_stub",
+    feature = "lazy-binding"
+))]
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::ptr;
@@ -12,7 +16,11 @@ use js::gc::{HandleObject, MutableHandleObject};
 use js::glue::SetProxyReservedSlot;
 use js::jsapi::{JSAutoRealm, JSClass, JSObject};
 use js::jsval::{PrivateValue, UndefinedValue};
-#[cfg(all(feature = "js-quickjs", feature = "alloc_stub"))]
+#[cfg(all(
+    feature = "js-quickjs",
+    feature = "alloc_stub",
+    feature = "lazy-binding"
+))]
 use js::quickjs::JS_NewDomStub;
 use js::rust::wrappers2::{
     JS_InitializePropertiesFromCompatibleNativeObject, JS_NewObjectWithGivenProto, JS_WrapObject,
@@ -27,22 +35,34 @@ use crate::proxyhandler::ensure_expando_object;
 use crate::reflector::ProtoObjectFn;
 use crate::root::{DomRoot, MaybeUnreflectedDom, Root};
 use crate::utils::DOM_PROTO_UNFORGEABLE_HOLDER_SLOT;
-#[cfg(feature = "js-quickjs")]
+#[cfg(all(feature = "js-quickjs", feature = "lazy-binding"))]
 use crate::utils::DOMJSClass;
 use crate::{DomObject, DomTypes, MutDomObject};
 
-#[cfg(feature = "js-quickjs")]
+#[cfg(all(
+    feature = "js-quickjs",
+    feature = "alloc_stub",
+    feature = "lazy-binding"
+))]
 thread_local! {
     static EAGER_DOM_CONTEXT: Cell<*const JSContext> = const { Cell::new(ptr::null()) };
 }
 
 /// The native body of a WebIDL operation that synchronously returns a new DOM object.
-#[cfg(feature = "js-quickjs")]
+#[cfg(all(
+    feature = "js-quickjs",
+    feature = "alloc_stub",
+    feature = "lazy-binding"
+))]
 pub(crate) struct EagerDomAllocation {
     previous: *const JSContext,
 }
 
-#[cfg(feature = "js-quickjs")]
+#[cfg(all(
+    feature = "js-quickjs",
+    feature = "alloc_stub",
+    feature = "lazy-binding"
+))]
 impl EagerDomAllocation {
     pub(crate) fn enter(cx: &JSContext) -> Self {
         // Use the Rust context wrapper's identity. Reentrant JS bindings receive a
@@ -57,7 +77,11 @@ impl EagerDomAllocation {
     }
 }
 
-#[cfg(feature = "js-quickjs")]
+#[cfg(all(
+    feature = "js-quickjs",
+    feature = "alloc_stub",
+    feature = "lazy-binding"
+))]
 impl Drop for EagerDomAllocation {
     fn drop(&mut self) {
         EAGER_DOM_CONTEXT.set(self.previous);
@@ -86,10 +110,9 @@ pub(crate) unsafe fn wrap<T: MutDomObject, D: DomTypes>(
     unsafe {
         rooted!(&in(cx) let mut obj = ptr::null_mut::<JSObject>());
         let dom_ptr = raw.as_ptr();
-        #[cfg(feature = "js-quickjs")]
+        #[cfg(all(feature = "js-quickjs", feature = "lazy-binding"))]
         if !config.is_proxy {
-            // Record the interface class on the reflector; the shim reads it back from the node
-            // pointer to find the interface's finalizer and trace hook.
+            // Materialization reads the interface class from the reflector.
             (*dom_ptr)
                 .reflector()
                 .set_dom_js_class(config.class.unwrap() as *const JSClass as *const DOMJSClass);
@@ -131,7 +154,11 @@ unsafe fn wrap_object(
             // canonical prototype, and this interface's unforgeable holder with it, is created the
             // first time the object is handed to JS (see `Reflector::materialize_if_needed`): an
             // object that is never exposed does not create its interface's prototype.
-            #[cfg(all(feature = "js-quickjs", feature = "alloc_stub"))]
+            #[cfg(all(
+                feature = "js-quickjs",
+                feature = "alloc_stub",
+                feature = "lazy-binding"
+            ))]
             if given_proto.is_none() && !EagerDomAllocation::active(cx) {
                 rval.set(JS_NewDomStub(cx, class, raw as *mut c_void));
                 assert!(!rval.is_null());

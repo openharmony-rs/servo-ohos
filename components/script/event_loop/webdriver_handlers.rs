@@ -1776,7 +1776,7 @@ pub(crate) fn handle_get_property(
                 let mut realm = enter_auto_realm(cx, &*document);
                 let cx = &mut realm.current_realm();
 
-                #[cfg(feature = "js-quickjs")]
+                #[cfg(all(feature = "js-quickjs", feature = "lazy-binding"))]
                 element.reflector().materialize_if_needed();
                 rooted!(&in(cx) let mut property = UndefinedValue());
                 match get_property_jsval(

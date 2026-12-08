@@ -76,12 +76,12 @@ harness = false
 [[bench]]
 name = "get_dom_class"
 harness = false
-required-features = ["js-quickjs"]
+required-features = ["js-quickjs", "lazy-binding"]
 
 [[bench]]
 name = "to_jsval"
 harness = false
-required-features = ["js-quickjs"]
+required-features = ["js-quickjs", "lazy-binding"]
 
 [features]
 bluetooth = []
@@ -89,8 +89,10 @@ devtools = []
 gamepad = []
 # Build against the QuickJS implementation of the mozjs API (servo-quickjs).
 js-quickjs = []
-alloc_stub = []
-materialize_stats = []
+# Compile the lazy DOM binding paths when using QuickJS.
+lazy-binding = []
+alloc_stub = ["lazy-binding"]
+materialize_stats = ["lazy-binding"]
 subtlecrypto = []
 testbinding = []
 tracing = ["dep:tracing"]

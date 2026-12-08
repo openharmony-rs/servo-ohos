@@ -5,40 +5,40 @@
 #![cfg_attr(crown, allow(crown::jscontext_first_arg))]
 
 use std::cell::Cell;
-#[cfg(feature = "js-quickjs")]
+#[cfg(all(feature = "js-quickjs", feature = "lazy-binding"))]
 use std::ffi::c_void;
 use std::rc::Rc;
 
 use js::context::JSContext;
-#[cfg(feature = "js-quickjs")]
+#[cfg(all(feature = "js-quickjs", feature = "lazy-binding"))]
 use js::jsapi::JS_SetReservedSlot;
 use js::jsapi::{AddAssociatedMemory, Heap, JSObject, MemoryUse, RemoveAssociatedMemory};
-#[cfg(feature = "js-quickjs")]
+#[cfg(all(feature = "js-quickjs", feature = "lazy-binding"))]
 use js::jsapi::{JSAutoRealm, JSClass};
-#[cfg(feature = "js-quickjs")]
+#[cfg(all(feature = "js-quickjs", feature = "lazy-binding"))]
 use js::jsval::{PrivateValue, UndefinedValue};
-#[cfg(feature = "js-quickjs")]
+#[cfg(all(feature = "js-quickjs", feature = "lazy-binding"))]
 use js::quickjs::{
     JS_GetDomStubDomPtr, JS_GetDomStubInfo, JS_GetDomStubPoolRefCount, JS_GetDomStubRefCount,
     JS_IsDomStub, JS_UnbindDomStub,
 };
-#[cfg(feature = "js-quickjs")]
+#[cfg(all(feature = "js-quickjs", feature = "lazy-binding"))]
 use js::rust::wrappers2::{
     JS_InitializePropertiesFromCompatibleNativeObject, JS_NewObjectWithGivenProto,
 };
 use js::rust::{HandleObject, MutableHandleObject};
 use malloc_size_of_derive::MallocSizeOf;
 
-#[cfg(feature = "js-quickjs")]
+#[cfg(all(feature = "js-quickjs", feature = "lazy-binding"))]
 use crate::conversions::DOM_OBJECT_SLOT;
 use crate::conversions::DerivedFrom;
-#[cfg(feature = "js-quickjs")]
+#[cfg(all(feature = "js-quickjs", feature = "lazy-binding"))]
 use crate::import::module::JS_GetReservedSlot;
 use crate::interfaces::GlobalScopeHelpers;
 use crate::iterable::{Iterable, IterableIterator};
 use crate::realms::enter_auto_realm;
 use crate::root::{Dom, DomRoot, Root};
-#[cfg(feature = "js-quickjs")]
+#[cfg(all(feature = "js-quickjs", feature = "lazy-binding"))]
 use crate::utils::{DOM_PROTO_UNFORGEABLE_HOLDER_SLOT, DOMJSClass};
 use crate::{DomTypes, JSTraceable};
 
@@ -75,7 +75,7 @@ pub struct Reflector<T = ()> {
     /// QuickJS: the interface's class (`WrapConfig::class`), recorded by `wrap`.
     ///
     /// Used when materializing the stub into a JSObject.
-    #[cfg(feature = "js-quickjs")]
+    #[cfg(all(feature = "js-quickjs", feature = "lazy-binding"))]
     #[ignore_malloc_size_of = "shared per interface, owned by codegen"]
     dom_js_class: Cell<*const DOMJSClass>,
     #[ignore_malloc_size_of = "defined and measured in rust-mozjs"]
@@ -126,7 +126,7 @@ impl<T> Reflector<T> {
     pub fn get_jsobject(&self) -> HandleObject<'_> {
         // A `JSDomStub` is not a `JSObject`: handing it out as one makes QuickJS read the stub's
         // fields as `JSObject` fields. Materialize before calling this.
-        #[cfg(feature = "js-quickjs")]
+        #[cfg(all(feature = "js-quickjs", feature = "lazy-binding"))]
         debug_assert!(
             !unsafe { JS_IsDomStub(self.object.get()) },
             "get_jsobject() called on a reflector whose object is a JSDomStub"
@@ -136,15 +136,15 @@ impl<T> Reflector<T> {
     }
 
     /// QuickJS: the interface's class, recorded by `wrap`; null for objects that were never
-    /// wrapped (and for every reflector in non-QuickJS builds).
-    #[cfg(feature = "js-quickjs")]
+    /// wrapped.
+    #[cfg(all(feature = "js-quickjs", feature = "lazy-binding"))]
     #[inline]
     pub fn dom_js_class(&self) -> *const DOMJSClass {
         self.dom_js_class.get()
     }
 
     /// QuickJS: record the interface's class, before creating the object's `JSDomStub`.
-    #[cfg(feature = "js-quickjs")]
+    #[cfg(all(feature = "js-quickjs", feature = "lazy-binding"))]
     #[inline]
     pub(crate) fn set_dom_js_class(&self, class: *const DOMJSClass) {
         self.dom_js_class.set(class);
@@ -158,7 +158,7 @@ impl<T> Reflector<T> {
     ///
     /// Unlike [`Self::get_jsobject`], this does not change when a `JSDomStub` is materialized into
     /// a real `JSObject`, so it can be used as a stable node identity (e.g. for `OpaqueNode`).
-    #[cfg(feature = "js-quickjs")]
+    #[cfg(all(feature = "js-quickjs", feature = "lazy-binding"))]
     #[inline]
     pub fn get_dom_obj_ptr(&self) -> *mut c_void {
         self as *const Reflector<T> as *mut c_void
@@ -220,7 +220,7 @@ impl<T> Reflector<T> {
     /// # Safety
     ///
     /// The provided [`JSObject`] pointer must point to a valid [`JSObject`].
-    #[cfg(feature = "js-quickjs")]
+    #[cfg(all(feature = "js-quickjs", feature = "lazy-binding"))]
     pub(crate) unsafe fn rebind_jsobject(&self, object: *mut JSObject) {
         assert!(!self.object.get().is_null(), "Reflector not initialized");
         assert!(!object.is_null());
@@ -263,7 +263,7 @@ impl<T> Reflector<T> {
     /// This must run before the object is handed to JS: QuickJS inspects the value as a regular
     /// object in some conversions (e.g. `ResolvePromise` reads its `then` property), which a
     /// `JSDomStub` cannot support.
-    #[cfg(feature = "js-quickjs")]
+    #[cfg(all(feature = "js-quickjs", feature = "lazy-binding"))]
     #[inline]
     pub fn materialize_if_needed(&self) {
         #[cfg(feature = "materialize_stats")]
@@ -284,7 +284,7 @@ impl<T> Reflector<T> {
     ///
     /// # Safety
     /// `stub` must be the live `JSDomStub` currently stored in this reflector.
-    #[cfg(feature = "js-quickjs")]
+    #[cfg(all(feature = "js-quickjs", feature = "lazy-binding"))]
     unsafe fn materialize_dom_stub(&self, stub: *mut JSObject) {
         unsafe {
             let dom_ptr = JS_GetDomStubDomPtr(stub);
@@ -392,7 +392,7 @@ impl<T: AssociatedMemorySize> Reflector<T> {
     #[expect(clippy::new_without_default)]
     pub fn new() -> Reflector<T> {
         Reflector {
-            #[cfg(feature = "js-quickjs")]
+            #[cfg(all(feature = "js-quickjs", feature = "lazy-binding"))]
             dom_js_class: Cell::new(std::ptr::null()),
             object: Heap::default(),
             proto_id: Cell::new(u16::MAX),
