@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>lazy binding bench</title>
+<body>
+<div id="bench-host"><span id="bench-target">benchmark</span></div>
+<div id="work"></div>
+<script>
+(function () {
+  if (window.runtime !== undefined) {
+    console.error("[FAIL] window.runtime must be undefined during benchmarking");
+    return;
+  }
+  var doc = document, host = doc.getElementById("bench-host"), work = doc.getElementById("work");
+  var element = doc.createElement("div");
+  element.id = "bench-element";
+  host.appendChild(element);
+  var params = new URLSearchParams(location.search);
+  var selectedCase = params.get("case");
+  var exactCase = params.has("exact");
+  var matched = false;
+  var sink = 0;
+  function measure(name, iterations, operation) {
+    if (selectedCase !== null && selectedCase !== name &&
+        (exactCase || selectedCase + " (with first access)" !== name)) return;
+    matched = true;
+    var start = performance.now();
+    for (var i = 0; i < iterations; i++) sink ^= operation() | 0;
+    console.log("[BENCH] " + name + " " + (performance.now() - start).toFixed(3));
+  }
+  function once(name, setup, operation) {
+    if (selectedCase !== null && selectedCase !== name) return;
+    matched = true;
+    var total = 0;
+    for (var r = 0; r < 5; r++) {
+      setup();
+      var start = performance.now();
+      sink ^= operation() | 0;
+      total += performance.now() - start;
+    }
+    console.log("[BENCH] " + name + " " + total.toFixed(3));
+  }
+
+  // property access. Expection: first access is slow for lazy-binding. Then subsequent access is as fast as baseline.
+  measure("el.id (with first access)", 1000000, function () { return element.id.length; }); // with first JS access.
+  measure("el.id", 1000000, function () { return element.id.length; });
+  measure("document.body (with first access)", 1000000, function () { return doc.body ? doc.body.nodeType : 0; }); // with first JS access.
+  measure("document.body", 1000000, function () { return doc.body ? doc.body.nodeType : 0; }); // no JS first access
+  measure("el.parentNode (with first access)", 1000000, function () { return element.parentNode ? element.parentNode.nodeType : 0; });
+  measure("el.parentNode", 1000000, function () { return element.parentNode ? element.parentNode.nodeType : 0; });
+  if (selectedCase === null || selectedCase === "el.parentNode only" || selectedCase === "parent.nodeType only") {
+    var parent = element.parentNode;
+    measure("el.parentNode only", 1000000, function () { return element.parentNode ? 1 : 0; });
+    measure("parent.nodeType only", 1000000, function () { return parent.nodeType; });
+  }
+  measure("document.getElementById (with first access)", 1000000, function () { return doc.getElementById("bench-target") ? 1 : 0; });
+  measure("document.getElementById", 1000000, function () { return doc.getElementById("bench-target") ? 1 : 0; });
+
+  // set attribute. Expectation: as fast as baseline
+  measure("el.setAttribute", 500000, function () { element.setAttribute("a", "b"); return 0; });
+
+  // TODO: 静态/动态懒绑定开关
+
+  // createElement then append. Expectation: as fast as baseline
+  once("createElement+append 20k", function () { work.textContent = ""; }, function () {
+    for (var i = 0; i < 20000; i++) work.appendChild(doc.createElement("span")); // TODO: 特化优化createXXX路径，防止DOMStub对象创建
+    return 0;
+  });
+
+  var html = "<span></span>".repeat(20000);
+
+  // parse 20k spans. Expectation: because lazy-binding don't create JSObject and only create JSDomStub, it should be faster than baseline.
+  once("parse 20k spans (innerHTML)", function () { work.textContent = ""; }, function () {
+    work.innerHTML = html;
+    return work.childNodes.length;
+  });
+  // parse 20k spans then walk children. Expectation: lazy-binding don't create JSObject first. But then walk children will trigger lazy-binding and create JSObject. So it should be slower than baseline.
+  once("parse 20k + walk children", function () { work.textContent = ""; }, function () {
+    work.innerHTML = html;
+    var n = 0;
+    for (var c = work.firstChild; c; c = c.nextSibling) n++;
+    return n;
+  });
+  function queryAndReadNodes() {
+    var l = work.querySelectorAll("span"), n = 0;
+    for (var i = 0; i < l.length; i++) n += l[i].nodeType;
+    return n;
+  }
+  // querySelectorAll 20k then read all. Expectation: lazy-binding don't create JSObject first. But then read all will trigger lazy-binding and create JSObject. So it should be slower than baseline.
+  once("querySelectorAll 20k read all", function () { work.textContent = ""; work.innerHTML = html; }, queryAndReadNodes);
+  // build 20k then read all. Expectation: there is time saving in build. The gap between lazy-binding and baseline should be smaller than the previous case.
+  once("querySelectorAll 20k build + read all", function () { work.textContent = ""; }, function () {
+    work.innerHTML = html;
+    return queryAndReadNodes();
+  });
+  // build 20k then read 20%. Expectation: the gap between lazy-binding and baseline should be smaller than the previous case.
+  once("querySelectorAll 20k build + read 20%", function () { work.textContent = ""; }, function () {
+    work.innerHTML = html;
+    var list = work.querySelectorAll("span"), sum = 0;
+    var count = Math.floor(list.length / 5);
+    for (var i = 0; i < count; i++) sum += list[i].nodeType;
+    return sum;
+  });
+  // cloneNode 20k then walk children. Expectation: lazy-binding don't create JSObject first. But then walk children will trigger lazy-binding and create JSObject. So it should be slower than baseline.
+  once("cloneNode(true) 20k + walk", function () { work.textContent = ""; work.innerHTML = html; }, function () {
+    var c = work.cloneNode(true), n = 0;
+    for (var e = c.firstChild; e; e = e.nextSibling) n++;
+    return n;
+  });
+  if (!matched) throw new Error("Unknown benchmark case: " + selectedCase);
+  console.log("[BENCH-END] sink=" + sink);
+})();
+</script>
