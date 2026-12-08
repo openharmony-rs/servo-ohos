@@ -36,6 +36,7 @@ ProductName = "ServoShell"
 # Don't add new features to `default` directly. Add to `default_base` instead.
 default = ["default_base", "media-gstreamer"]
 js-quickjs = ["servo/js-quickjs"]
+alloc_stub = ["servo/alloc_stub"]
 materialize_stats = ["servo/materialize_stats"]
 # Feature groups:
 # Base default features, without GStreamer media support.

@@ -74,9 +74,7 @@ pub type ProtoObjectFn = fn(&mut js::context::JSContext, HandleObject<'_>, Mutab
 pub struct Reflector<T = ()> {
     /// QuickJS: the interface's class (`WrapConfig::class`), recorded by `wrap`.
     ///
-    /// A `JSDomStub` stores only its DOM node and realm; the shim reads this back from the node
-    /// pointer at offset 0 to find the interface's finalizer and trace hook. **It must stay the
-    /// first field**: mozjs's `engine::class::ReflectorHeader` mirrors that.
+    /// Used when materializing the stub into a JSObject.
     #[cfg(feature = "js-quickjs")]
     #[ignore_malloc_size_of = "shared per interface, owned by codegen"]
     dom_js_class: Cell<*const DOMJSClass>,
@@ -90,11 +88,6 @@ pub struct Reflector<T = ()> {
     #[cfg(feature = "js-quickjs")]
     counted: Cell<bool>,
 }
-
-/// The QuickJS shim reads the interface class of a `JSDomStub` from the DOM node pointer at
-/// offset 0 (mozjs `engine::class::ReflectorHeader`), so `dom_js_class` must stay first.
-#[cfg(feature = "js-quickjs")]
-const _: () = assert!(std::mem::offset_of!(Reflector<()>, dom_js_class) == 0);
 
 unsafe impl<T> js::gc::Traceable for Reflector<T> {
     unsafe fn trace(&self, tracer: *mut js::jsapi::JSTracer) {
