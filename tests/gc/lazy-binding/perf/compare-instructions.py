@@ -25,15 +25,24 @@ from materialize_stats_probe import require_stats_disabled
 
 INSTRUCTIONS = "instructions:u"
 CPU_EVENTS = ("task-clock", "cycles:u", "context-switches")
+CACHE_REFERENCES = "cache-references:u"
+CACHE_MISSES = "cache-misses:u"
+CACHE_EVENTS = (CACHE_REFERENCES, CACHE_MISSES)
+CACHE_MISS_RATE = "cache_miss_rate (%)"
 
 
 def read_counters(path, events):
     counts = {}
     with path.open(encoding="utf-8") as output:
         for row in csv.reader(output):
-            if len(row) < 3 or row[2] not in events:
+            if len(row) < 3:
                 continue
             value, _, event = row[:3]
+            # perf can add :u to software events when kernel counters are restricted.
+            if event in ("task-clock:u", "context-switches:u"):
+                event = event.removesuffix(":u")
+            if event not in events:
+                continue
             try:
                 count = float(value) if event == "task-clock" else int(value)
             except ValueError as error:
@@ -60,6 +69,10 @@ def measure_case(case, url, logs, binaries, environments, perf, events, index, r
     logs.mkdir()
     labels = list(binaries)
     samples = {label: [] for label in labels}
+    event_groups = [event for event in events if event not in CACHE_EVENTS]
+    if CACHE_REFERENCES in events:
+        # Measure both sides of the ratio over the same scheduling intervals.
+        event_groups.append("{" + ",".join(CACHE_EVENTS) + "}")
     with (logs / "runs.jsonl").open("w", encoding="utf-8") as trace:
         for run in range(1, runs + 1):
             order = labels if (index + run) % 2 == 0 else reversed(labels)
@@ -69,7 +82,7 @@ def measure_case(case, url, logs, binaries, environments, perf, events, index, r
                 if events:
                     stat = log.with_suffix(".stat")
                     command = [
-                        perf, "stat", "-x", ",", "--no-big-num", "-e", ",".join(events),
+                        perf, "stat", "-x", ",", "--no-big-num", "-e", ",".join(event_groups),
                         "-o", str(stat), "--", *command,
                     ]
                 command = [*affinity, *command]
@@ -92,6 +105,8 @@ def measure_case(case, url, logs, binaries, environments, perf, events, index, r
                 values = {"page_ms": read_samples(log, [case])[case]}
                 if events:
                     values.update(read_counters(stat, events))
+                    if values.get(CACHE_REFERENCES, 0) > 0:
+                        values[CACHE_MISS_RATE] = 100 * values[CACHE_MISSES] / values[CACHE_REFERENCES]
                 samples[label].append(values)
     return tuple(samples.values())
 
@@ -106,13 +121,25 @@ def summarize_samples(before, after, key, scale=1):
     )
 
 
+def summarize_cache_samples(baseline, candidate):
+    pairs = [
+        (before, after)
+        for before, after in zip(baseline, candidate, strict=True)
+        if CACHE_MISS_RATE in before and CACHE_MISS_RATE in after
+    ]
+    if not pairs:
+        return (0, "n/a", "n/a", "n/a", "n/a", "n/a", "n/a", "n/a")
+    before, after = zip(*pairs)
+    return (len(pairs), *summarize_samples(before, after, CACHE_MISS_RATE))
+
+
 def write_summary(path, rows, labels, unit):
     with path.open("w", encoding="utf-8", newline="") as output:
         writer = csv.writer(output)
         writer.writerow([
             "case", f"{labels[0]}_median_{unit}", f"{labels[1]}_median_{unit}",
-            f"median_paired_extra_{unit}", "median_paired_delta_pct",
-            "paired_mean_ci95_lower_pct", "paired_mean_ci95_upper_pct", "paired_t_test_p",
+            f"median_paired_extra_{unit}", "median_paired_delta (%)",
+            "paired_mean_ci95_lower (%)", "paired_mean_ci95_upper (%)", "paired_t_test_p",
         ])
         writer.writerows(rows)
 
@@ -140,6 +167,10 @@ def parse_args(root, default_page):
         "--cpu-stats", action="store_true",
         help="also collect task-clock, user cycles, and context switches with perf",
     )
+    parser.add_argument(
+        "--cache-stats", action="store_true",
+        help="also compare the user-space cache miss rate from perf cache events",
+    )
     parser.add_argument("--runs", type=int, default=15, help="paired runs per case (default: 15)")
     parser.add_argument("--page", type=Path, default=default_page, help="benchmark HTML page")
     parser.add_argument(
@@ -156,7 +187,13 @@ def parse_args(root, default_page):
     metrics = ("time", "instructions") if args.metric == "both" else (args.metric,)
     if args.cpu_stats and "instructions" not in metrics:
         parser.error("--cpu-stats requires --metric instructions or both")
-    events = (INSTRUCTIONS, *CPU_EVENTS) if args.cpu_stats else (INSTRUCTIONS,)
+    if args.cache_stats and "instructions" not in metrics:
+        parser.error("--cache-stats requires --metric instructions or both")
+    events = (INSTRUCTIONS,)
+    if args.cpu_stats:
+        events += CPU_EVENTS
+    if args.cache_stats:
+        events += CACHE_EVENTS
     perf = shutil.which("perf") if "instructions" in metrics else None
     if "instructions" in metrics and perf is None:
         parser.error("perf is required")
@@ -234,6 +271,7 @@ def run_benchmarks(page, logs, config, environments):
     labels = list(config.binaries)
     rows = {metric: [] for metric in metrics}
     cpu_rows = []
+    cache_rows = []
     for index, case in enumerate(config.cases, 1):
         print(f"{index}/{len(config.cases)} {case}", flush=True)
         case_logs = logs / case
@@ -260,9 +298,12 @@ def run_benchmarks(page, logs, config, environments):
                     (case, event, *summarize_samples(
                         baseline, candidate, event, 1000 if event == "page_ms" else 1,
                     ))
-                    for event in ("page_ms", *perf_events)
+                    for event in ("page_ms", INSTRUCTIONS, *CPU_EVENTS)
                 )
                 write_cpu_summary(logs / "summary-cpu.csv", cpu_rows, labels)
+            if CACHE_REFERENCES in perf_events:
+                cache_rows.append((case, *summarize_cache_samples(baseline, candidate)))
+                write_cache_summary(logs / "summary-cache.csv", cache_rows, labels)
             print(f"  {result[2]:+,.3f} {unit}, {result[3]}% (paired median)", flush=True)
     print(f"Summaries: {logs}", flush=True)
 
@@ -272,8 +313,20 @@ def write_cpu_summary(path, rows, labels):
         writer = csv.writer(output)
         writer.writerow([
             "case", "metric", f"{labels[0]}_median", f"{labels[1]}_median",
-            "median_paired_extra", "median_paired_delta_pct",
-            "paired_mean_ci95_lower_pct", "paired_mean_ci95_upper_pct", "paired_t_test_p",
+            "median_paired_extra", "median_paired_delta (%)",
+            "paired_mean_ci95_lower (%)", "paired_mean_ci95_upper (%)", "paired_t_test_p",
+        ])
+        writer.writerows(rows)
+
+
+def write_cache_summary(path, rows, labels):
+    with path.open("w", encoding="utf-8", newline="") as output:
+        writer = csv.writer(output)
+        writer.writerow([
+            "case", "valid_pairs",
+            f"{labels[0]}_median_{CACHE_MISS_RATE}", f"{labels[1]}_median_{CACHE_MISS_RATE}",
+            "median_paired_extra_pp", "median_paired_delta (%)",
+            "paired_mean_ci95_lower (%)", "paired_mean_ci95_upper (%)", "paired_t_test_p",
         ])
         writer.writerows(rows)
 

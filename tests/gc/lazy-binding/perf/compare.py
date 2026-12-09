@@ -16,6 +16,7 @@ from datetime import datetime
 from pathlib import Path
 from statistics import mean, median
 from tempfile import mkdtemp
+from typing import NamedTuple
 from urllib.parse import urlencode
 
 from materialize_stats_probe import require_stats_disabled
@@ -66,16 +67,127 @@ def affinity_command(parser, cpus, *, required):
     return command
 
 
-def read_check_count(path):
+# Instruction counts from the real build's disassembly, keyed by CSV source location.
+# Keep the original locations for saved runs and add aliases for verified source moves.
+STUB_CHECK_INSTRUCTIONS = {
+    "components/script_bindings/conversions.rs": {(261, 18): 4},
+    "components/script_bindings/reflector.rs": {
+        (265, 22): 4,  # materialize_if_needed
+        (272, 22): 4,  # previous release
+    },
+    "mozjs/src/engine/class.rs": {
+        (202, 8): 4,  # known_object_realm
+    },
+    "mozjs/src/engine/mod.rs": {
+        (314, 8): 4,   # retain_object
+        (345, 12): 4,  # release_object
+        (138, 18): 6,  # pool push
+        (150, 18): 6,  # pool pop
+    },
+}
+
+
+class StubCheckCounts(NamedTuple):
+    total: int
+    true_count: int | None
+    false_count: int | None
+
+
+def read_check_count(path, *, allow_legacy=False):
+    def check_counts(row):
+        count = int(row["count"])
+        if count < 0:
+            raise ValueError("negative call count")
+        if not has_outcomes:
+            return StubCheckCounts(count, None, None)
+        true_count, false_count = int(row["true_count"]), int(row["false_count"])
+        if min(true_count, false_count) < 0 or count != true_count + false_count:
+            raise ValueError("count does not match true and false counts")
+        return StubCheckCounts(count, true_count, false_count)
+
     try:
-        with path.open(newline="") as output:
-            *sites, total = csv.DictReader(output)
-        count = int(total["count"])
-        if total["file"] != "total" or count != sum(int(site["count"]) for site in sites):
-            raise ValueError("total does not match call-site counts")
+        with path.open(encoding="utf-8", newline="") as output:
+            reader = csv.DictReader(output)
+            outcome_fields = {"true_count", "false_count"}
+            columns = set(reader.fieldnames or ())
+            has_outcomes = outcome_fields <= columns
+            if not has_outcomes and (not allow_legacy or outcome_fields & columns):
+                raise ValueError("expected true_count and false_count columns")
+            *sites, total = reader
+        counts = {}
+        for row in sites:
+            site = row["file"], int(row["line"]), int(row["column"])
+            if site in counts:
+                raise ValueError(f"duplicate call site {site}")
+            counts[site] = check_counts(row)
+        totals = check_counts(total)
+        expected = StubCheckCounts(
+            sum(row.total for row in counts.values()),
+            sum(row.true_count for row in counts.values()) if has_outcomes else None,
+            sum(row.false_count for row in counts.values()) if has_outcomes else None,
+        )
+        if total["file"] != "total" or totals != expected:
+            raise ValueError("totals do not match call-site counts")
     except (OSError, KeyError, TypeError, ValueError) as error:
         raise SystemExit(f"{path}: invalid stub check count CSV: {error}") from error
-    return count
+    return totals, counts
+
+
+def instructions_per_check(file, line, column):
+    for suffix, weights in STUB_CHECK_INSTRUCTIONS.items():
+        if file == suffix or file.endswith("/" + suffix):
+            return weights.get((line, column))
+    return None
+
+
+def write_count_reports(logs, cases):
+    count_rows = []
+    site_rows = []
+    no_calls = StubCheckCounts(0, 0, 0)
+    for case, runs in cases.items():
+        totals, sites = zip(*runs)
+        has_outcomes = all(row.true_count is not None for row in totals)
+        case_sites = sorted({site for run in sites for site in run})
+        weights = {site: instructions_per_check(*site) for site in case_sites}
+        estimates = [
+            sum(row.total * weights[site] for site, row in run.items() if weights[site] is not None)
+            for run in sites
+        ]
+        unmapped_calls = [
+            sum(row.total for site, row in run.items() if weights[site] is None)
+            for run in sites
+        ]
+        count_rows.append((
+            case, len(runs), median(row.total for row in totals),
+            median(row.true_count for row in totals) if has_outcomes else None,
+            median(row.false_count for row in totals) if has_outcomes else None,
+            median(estimates), max(unmapped_calls),
+        ))
+        for site in case_sites:
+            rows = [run.get(site, no_calls) for run in sites]
+            median_count = median(row.total for row in rows)
+            weight = weights[site]
+            site_rows.append((
+                case, *site,
+                median(row.true_count for row in rows) if has_outcomes else None,
+                median(row.false_count for row in rows) if has_outcomes else None,
+                median_count, weight, median_count * weight if weight is not None else None,
+            ))
+
+    with (logs / "stub-check-counts.csv").open("w", encoding="utf-8", newline="") as output:
+        writer = csv.writer(output)
+        writer.writerow((
+            "case", "runs", "median_total", "median_true", "median_false",
+            "median_estimated_stub_check_instructions", "max_unmapped_calls",
+        ))
+        writer.writerows(count_rows)
+    with (logs / "stub-check-counts-by-caller.csv").open("w", encoding="utf-8", newline="") as output:
+        writer = csv.writer(output)
+        writer.writerow((
+            "case", "file", "line", "column", "median_true", "median_false", "median_total",
+            "instructions_per_check", "median_estimated_stub_check_instructions",
+        ))
+        writer.writerows(site_rows)
 
 
 def paired_statistics(baseline, candidate):
@@ -175,7 +287,7 @@ def write_report(logs, run_count=None):
         candidate_samples = samples["candidate"][name]
         baseline = median(baseline_samples)
         candidate = median(candidate_samples)
-        change = f"{(candidate / baseline - 1) * 100:+.2f}%" if baseline else "n/a"
+        change = f"{(candidate / baseline - 1) * 100:+.2f}" if baseline else "n/a"
         rows.append(
             (
                 name,
@@ -282,31 +394,35 @@ def prepare_run(root, args, binaries, affinity, environment):
     return logs
 
 
-def run_case(case, index, page, case_logs, binaries, affinity, environment, runs, timeout):
-    case_logs.mkdir()
-    url = page.as_uri() + "?" + urlencode({"case": case, "exact": "1"})
-    collect_counts = "count" in binaries
-    counts = []
+def run_sample(case, url, binary, log, affinity, environment, timeout):
+    command = [*affinity, str(binary), "-z", "--exit", url]
+    with log.open("w") as output:
+        try:
+            subprocess.run(
+                command, env=environment, stdout=output, stderr=subprocess.STDOUT,
+                timeout=timeout, check=True,
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            raise SystemExit(f"{log}: {error}") from error
+    read_samples(log, [case])
+
+
+def run_timing_case(case, index, url, case_logs, binaries, affinity, environment, runs, timeout):
     for run in range(1, runs + 1):
         order = binaries if (index + run) % 2 == 0 else reversed(binaries)
         for label in order:
             log = case_logs / f"{label}-{run}.log"
-            command = [*affinity, str(binaries[label]), "-z", "--exit", url]
-            env = environment
-            if collect_counts:
-                count_csv = log.with_suffix(".csv")
-                env = dict(environment, CHECK_COUNT_CSV=str(count_csv))
-            with log.open("w") as output:
-                try:
-                    subprocess.run(
-                        command, env=env, stdout=output, stderr=subprocess.STDOUT,
-                        timeout=timeout, check=True,
-                    )
-                except (OSError, subprocess.SubprocessError) as error:
-                    raise SystemExit(f"{log}: {error}") from error
-            read_samples(log, [case])
-            if collect_counts:
-                counts.append(read_check_count(count_csv))
+            run_sample(case, url, binaries[label], log, affinity, environment, timeout)
+
+
+def run_count_case(case, url, case_logs, binary, affinity, environment, runs, timeout):
+    counts = []
+    for run in range(1, runs + 1):
+        log = case_logs / f"count-{run}.log"
+        count_csv = log.with_suffix(".csv")
+        count_environment = dict(environment, CHECK_COUNT_CSV=str(count_csv))
+        run_sample(case, url, binary, log, affinity, count_environment, timeout)
+        counts.append(read_check_count(count_csv))
     return counts
 
 
@@ -314,21 +430,25 @@ def run_benchmarks(root, page, args, binaries, affinity):
     environment = dict(os.environ)
     environment.pop("CHECK_COUNT_CSV", None)
     logs = prepare_run(root, args, binaries, affinity, environment)
-    count_rows = []
+    count_binary = binaries.get("count")
+    counts_by_case = {}
     for index, case in enumerate(args.case, 1):
         print(f"{index}/{len(args.case)} {case}", flush=True)
-        counts = run_case(
-            case, index, page, logs / case, binaries, affinity,
-            environment, args.runs, args.timeout,
-        )
-        if args.count_binary:
-            count_rows.append((case, len(counts), median(counts)))
+        url = page.as_uri() + "?" + urlencode({"case": case, "exact": "1"})
+        case_logs = logs / case
+        case_logs.mkdir()
+        if count_binary is not None:
+            counts_by_case[case] = run_count_case(
+                case, url, case_logs, count_binary, affinity, environment, args.runs, args.timeout,
+            )
+        else:
+            run_timing_case(
+                case, index, url, case_logs, binaries, affinity,
+                environment, args.runs, args.timeout,
+            )
 
-    if args.count_binary:
-        with (logs / "stub-check-counts.csv").open("w", newline="") as output:
-            writer = csv.writer(output)
-            writer.writerow(("case", "runs", "median_total"))
-            writer.writerows(count_rows)
+    if count_binary is not None:
+        write_count_reports(logs, counts_by_case)
     else:
         write_comparison(logs, args.case, args.runs)
 
@@ -354,7 +474,16 @@ def main():
             write_report(report_dir)
         else:
             metadata = json.loads((report_dir / "meta.json").read_text())
-            write_comparison(report_dir, metadata["cases"], metadata["runs"])
+            if "count" in metadata.get("binaries", {}):
+                write_count_reports(report_dir, {
+                    case: [
+                        read_check_count(report_dir / case / f"count-{run}.csv", allow_legacy=True)
+                        for run in range(1, metadata["runs"] + 1)
+                    ]
+                    for case in metadata["cases"]
+                })
+            else:
+                write_comparison(report_dir, metadata["cases"], metadata["runs"])
     else:
         run_benchmarks(root, args.page, args, binaries, affinity)
 
