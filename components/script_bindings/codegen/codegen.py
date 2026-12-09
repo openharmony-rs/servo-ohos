@@ -7327,17 +7327,6 @@ def finalizeHook(descriptor: Descriptor, hookName: str, context: str) -> str:
                 slotIndex=memberReservedSlot(m, descriptor),
             ))
 
-    # QuickJS: a never-materialized `JSDomStub` has no reserved slots, so the observable-array
-    # cleanup must not touch it (it cannot own observable proxies either). The release below must
-    # still run: it is what finalizes the DOM node for a stub.
-    if cleanup:
-        cleanup = ["\n".join([
-            "// QuickJS: `JSDomStub`s have no reserved slots and no observable proxies.",
-            "if !crate::conversions::is_dom_stub(obj) {",
-            *cleanup,
-            "}",
-        ])]
-
     if descriptor.isGlobal():
         release = "finalize_global(obj, this);"
     elif descriptor.weakReferenceable:

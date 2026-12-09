@@ -33,7 +33,15 @@ The suite covers all five planned creation scenarios. Page 01 covers the large s
 
 ## Running the tests and inspecting the CSV
 
-Run from the repository root. The runner uses `target/release/servoshell` by default. Use `--binary PATH` to specify a local QuickJS build.
+Run from the repository root with a QuickJS build that enables stub allocation. The runner
+uses `target/release/servoshell` by default. Use `--binary PATH` to specify another build.
+
+```sh
+./mach build --release --js-engine quickjs --features alloc_stub,js/lazy-binding
+```
+
+On the current 64-bit build, the engine counts 48 bytes per `JSDomStub` and
+64 bytes per `JSObject`. These sizes exclude allocation headers, Rust `ObjectData`, and reserved slot storage.
 
 ```sh
 bash tests/gc/lazy-binding/memory/run.sh -x --verbose

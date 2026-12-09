@@ -67,7 +67,7 @@
     }
 
     MB.expectRange("the parser creates one stub per element", N, N + 5, MB.delta(inserted, base, "stubs")); // N+2
-    MB.expectRange("stub bytes grow with the stub count", N * 32, (N + 5) * 32, MB.delta(inserted, base, "stubBytes"));
+    MB.expectRange("stub bytes grow with the stub count", N * MB.stubSize, (N + 5) * MB.stubSize, MB.delta(inserted, base, "stubBytes"));
     MB.expectRange("parsing adds only fragment bookkeeping objects", -1, 3, MB.delta(inserted, base, "objects"));
     MB.expectRange("parsing leaves object bytes near baseline", -128, 128, MB.delta(inserted, base, "objectBytes"));
     MB.expectRange("accessing one parsed node materializes one JSObject", 1, 1, MB.delta(queried, inserted, "objects"));

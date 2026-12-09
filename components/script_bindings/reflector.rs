@@ -11,26 +11,19 @@ use std::rc::Rc;
 
 use js::context::JSContext;
 #[cfg(all(feature = "js-quickjs", feature = "lazy-binding"))]
-use js::jsapi::JS_SetReservedSlot;
+use js::jsapi::JSAutoRealm;
 use js::jsapi::{AddAssociatedMemory, Heap, JSObject, MemoryUse, RemoveAssociatedMemory};
 #[cfg(all(feature = "js-quickjs", feature = "lazy-binding"))]
-use js::jsapi::{JSAutoRealm, JSClass};
-#[cfg(all(feature = "js-quickjs", feature = "lazy-binding"))]
-use js::jsval::{PrivateValue, UndefinedValue};
+use js::jsval::UndefinedValue;
 #[cfg(all(feature = "js-quickjs", feature = "lazy-binding"))]
 use js::quickjs::{
-    JS_GetDomStubDomPtr, JS_GetDomStubInfo, JS_GetDomStubPoolRefCount, JS_GetDomStubRefCount,
-    JS_IsDomStub, JS_UnbindDomStub,
+    JS_GetDomStubInfo, JS_IsDomStub, new_dom_object_for_stub, transfer_dom_stub_data,
 };
 #[cfg(all(feature = "js-quickjs", feature = "lazy-binding"))]
-use js::rust::wrappers2::{
-    JS_InitializePropertiesFromCompatibleNativeObject, JS_NewObjectWithGivenProto,
-};
+use js::rust::wrappers2::JS_InitializePropertiesFromCompatibleNativeObject;
 use js::rust::{HandleObject, MutableHandleObject};
 use malloc_size_of_derive::MallocSizeOf;
 
-#[cfg(all(feature = "js-quickjs", feature = "lazy-binding"))]
-use crate::conversions::DOM_OBJECT_SLOT;
 use crate::conversions::DerivedFrom;
 #[cfg(all(feature = "js-quickjs", feature = "lazy-binding"))]
 use crate::import::module::JS_GetReservedSlot;
@@ -287,11 +280,7 @@ impl<T> Reflector<T> {
     #[cfg(all(feature = "js-quickjs", feature = "lazy-binding"))]
     unsafe fn materialize_dom_stub(&self, stub: *mut JSObject) {
         unsafe {
-            let dom_ptr = JS_GetDomStubDomPtr(stub);
-            assert!(!dom_ptr.is_null(), "JSDomStub without a DOM object");
-
-            // Read the realm's global and shim context before unbinding the stub:
-            // `JS_UnbindDomStub` clears the realm and releases the stub's reference to it.
+            // Both the canonical prototype and the real object belong to the stub's realm.
             let mut scope: *mut JSObject = std::ptr::null_mut();
             let mut raw_cx: *mut js::jsapi::JSContext = std::ptr::null_mut();
             JS_GetDomStubInfo(stub, &mut scope, &mut raw_cx);
@@ -305,8 +294,6 @@ impl<T> Reflector<T> {
                 !dom_js_class.is_null(),
                 "JSDomStub without an interface class"
             );
-            // `DOMJSClass::base` is its first field, so this pointer also names the `JSClass`.
-            let class = dom_js_class as *const JSClass;
             let dom_class = &(*dom_js_class).dom_class;
 
             // Recover the shim context from the stub's realm, which the stub keeps alive, rather
@@ -332,31 +319,15 @@ impl<T> Reflector<T> {
             );
             assert!(!canonical_proto.is_null());
 
-            // Bind to a real JSObject, carrying over the stub's non-pool references. The pool
-            // entries that keep the stub alive are dropped by a later drain; only `k - m`
-            // references belong to Rust or JS. The new object's initial count is itself adopted
-            // into the pool and will be released by that drain, so retain all `k - m` transferred
-            // references without adding pool entries.
-            let ref_count = JS_GetDomStubRefCount(stub);
-            let pool_ref_count = JS_GetDomStubPoolRefCount(stub);
-            assert!(
-                pool_ref_count <= ref_count as u32,
-                "JSDomStub pool has more references than the object"
-            );
-            let transferred_ref_count = ref_count - pool_ref_count as i32;
-            assert!(
-                transferred_ref_count >= 1,
-                "materializing a JSDomStub with no non-pool reference"
-            );
-            let proto = canonical_proto.get();
-            rval.set(JS_NewObjectWithGivenProto(
+            // Leave the opaque slot empty until property initialization succeeds. Until
+            // then the stub remains responsible for tracing and finalizing the node.
+            rval.set(new_dom_object_for_stub(
                 cx,
-                class,
-                HandleObject::from_marked_location(&proto),
+                stub,
+                &(*dom_js_class).base,
+                canonical_proto.get(),
             ));
             assert!(!rval.is_null());
-            js::quickjs::retain_object_count(rval.get(), transferred_ref_count as u32);
-            JS_SetReservedSlot(rval.get(), DOM_OBJECT_SLOT, &PrivateValue(dom_ptr));
 
             // Copy the legacy unforgeable properties, which the interface defines on its holder,
             // onto the instance.
@@ -376,11 +347,9 @@ impl<T> Reflector<T> {
                 ));
             }
 
-            // The new object holds its own realm reference (`ObjectData::new`): only now is it
-            // safe to detach the stub's node and drop the stub's reference to the realm. The
-            // stub must no longer finalize the node before its non-pool references are released.
-            JS_UnbindDomStub(cx, stub);
-            js::quickjs::release_dom_stub_count(stub, transferred_ref_count as u32);
+            // Allocation and property initialization can trigger GC and release Rust
+            // references to the node. Move the count together with the opaque data now.
+            transfer_dom_stub_data(stub, rval.get());
             self.rebind_jsobject(rval.get());
         }
     }

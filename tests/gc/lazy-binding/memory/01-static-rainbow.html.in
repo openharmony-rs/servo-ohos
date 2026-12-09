@@ -26,7 +26,7 @@
       MB.expectRange("one stub per static element", 120960, 140000, snapshot.stubs);
       console.info("JSObject count:", snapshot.objects);
       MB.expectTrue("DOM stub count exceeds 50 times the JSObject count", snapshot.objects * 50 < snapshot.stubs);
-      MB.expect("32 bytes per stub", snapshot.stubs * 32, snapshot.stubBytes);
+      MB.expect("stub bytes match the stub count", snapshot.stubs * MB.stubSize, snapshot.stubBytes);
       MB.expect("64 bytes per JSObject", snapshot.objects * 64, snapshot.objectBytes);
       MB.finish("01-static-rainbow");
     </script>

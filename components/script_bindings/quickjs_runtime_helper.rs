@@ -14,7 +14,7 @@
 //! runtime.materialize_calls(); // calls to `materialize_if_needed`, including no-ops
 //! runtime.reset_materialize_stats();
 //! runtime.dom_stub_count();    // live DOM stubs on this script thread
-//! runtime.dom_stub_size();     // bytes those stubs occupy (32B each, the stub itself)
+//! runtime.dom_stub_size();     // bytes those stubs occupy (40B each on the current 64-bit build)
 //! runtime.obj_count();         // live JSObjects on this script thread
 //! runtime.obj_size();          // bytes those objects occupy (the JSObject itself, 64B each)
 //! runtime.memory_usage();      // [objCount, objSize, domStubCount, domStubSize] in one heap walk
@@ -131,7 +131,7 @@ unsafe extern "C" fn dom_stub_count(_cx: *mut RawJSContext, argc: u32, vp: *mut 
     true
 }
 
-/// Bytes occupied by the DOM stubs alive on this script thread: 32 bytes each on 64-bit, i.e.
+/// Bytes occupied by the DOM stubs alive on this script thread: 40 bytes each on the current 64-bit build, i.e.
 /// `sizeof(JSDomStub)`. Allocator block headers are not included; use `memory_stats()`'s
 /// `malloc_size` column for the allocator's view.
 #[expect(unsafe_code)]
@@ -178,8 +178,8 @@ unsafe extern "C" fn obj_size(_cx: *mut RawJSContext, argc: u32, vp: *mut JSVal)
 /// ```
 ///
 /// The values are the same ones `obj_count()`, `obj_size()`, `dom_stub_count()` and
-/// `dom_stub_size()` return, but those four each walk the engine's whole GC object list, while
-/// this function reads all of them from a single walk. `objSize` counts one `sizeof(JSObject)`
+/// `dom_stub_size()` return. With stub support enabled, each individual query scans the heap,
+/// while this function reads all four values from a single walk. `objSize` counts one `sizeof(JSObject)`
 /// per object and `stubSize` one `sizeof(JSDomStub)` per stub; property slots, shapes, strings
 /// and allocator overhead are excluded (`memory_stats()` records those).
 #[expect(unsafe_code)]

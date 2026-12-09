@@ -251,33 +251,11 @@ pub unsafe fn is_dom_proxy(obj: *mut JSObject) -> bool {
 // globals and non-globals.
 pub const DOM_OBJECT_SLOT: u32 = 0;
 
-/// Whether `obj` is a `JSDomStub`, i.e. not yet materialized into a real `JSObject`.
-///
-/// Always false when lazy binding is disabled.
-#[inline]
-pub unsafe fn is_dom_stub(obj: *mut JSObject) -> bool {
-    #[cfg(all(feature = "js-quickjs", feature = "lazy-binding"))]
-    {
-        unsafe { js::quickjs::JS_IsDomStub(obj) }
-    }
-    #[cfg(not(all(feature = "js-quickjs", feature = "lazy-binding")))]
-    {
-        let _ = obj;
-        false
-    }
-}
-
 /// Get the private pointer of a DOM object from a given reflector.
 ///
 /// # Safety
 /// obj must point to a valid non-null JS object.
 pub unsafe fn private_from_object(obj: *mut JSObject) -> *const libc::c_void {
-    #[cfg(all(feature = "js-quickjs", feature = "lazy-binding"))]
-    if unsafe { is_dom_stub(obj) } {
-        // A `JSDomStub` is not a `JSObject`: it stores the DOM node directly.
-        return unsafe { js::quickjs::JS_GetDomStubDomPtr(obj) };
-    }
-
     let mut value = UndefinedValue();
     unsafe {
         if is_dom_object(obj) {

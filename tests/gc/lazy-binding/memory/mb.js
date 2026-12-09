@@ -13,7 +13,7 @@
 // All four counters come from one `runtime.memory_usage()` call, which returns
 // `[objects, objectBytes, stubs, stubBytes]` from a single
 // `JS_ComputeMemoryUsage` heap walk: one `sizeof(JSObject)` per live object
-// (64 bytes on 64-bit) and one 32-byte `JSDomStub` per stub.
+// (64 bytes on 64-bit) and one `sizeof(JSDomStub)` per stub (48 bytes).
 //
 // Two rules keep the snapshots comparable:
 //
@@ -137,6 +137,7 @@ var MB = (function () {
   });
 
   return {
+    stubSize: 48,
     record: record,
     counts: counts,
     delta: delta,

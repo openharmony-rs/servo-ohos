@@ -35,7 +35,7 @@
     MB.counts(deleted);
 
     MB.expectRange("parsing creates stubs for the root and its children", children + 1, children + 6, MB.delta(parsed, base, "stubs"));
-    MB.expectRange("root and child stubs occupy 32 bytes each", (children + 1) * 32, (children + 6) * 32, MB.delta(parsed, base, "stubBytes"));
+    MB.expectRange("root and child stub bytes match the stub count", (children + 1) * MB.stubSize, (children + 6) * MB.stubSize, MB.delta(parsed, base, "stubBytes"));
     MB.expectRange("parsing leaves object count near baseline", -2, 2, MB.delta(parsed, base, "objects"));
     MB.expectRange("parsing leaves object bytes near baseline", -128, 128, MB.delta(parsed, base, "objectBytes"));
     MB.expectRange("accessing the root materializes its wrapper", 0, 2, MB.delta(queried, parsed, "objects"));
