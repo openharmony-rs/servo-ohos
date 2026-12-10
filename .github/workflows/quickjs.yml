@@ -1,8 +1,9 @@
 # Builds servoshell on the QuickJS mozjs shim (openharmony-rs/servo-quickjs), and runs the devtools
 # tests and WPT with it, against the expectations with their `js_engine == "quickjs"` conditions.
 # Pull requests run WPT on the directories of the Linux WPT job, and the whole suite when they change
-# the shim pin (python/servo/pr_jobs.py); the merge queue runs the build, smoketest and devtools
-# tests only, and ohos-main-wpt.yml the whole suite on every ohos-main push.
+# the shim pin (python/servo/pr_jobs.py). The merge queue runs both QuickJS builds, the eager
+# smoketest and devtools tests, and the lazy-binding regression suite. ohos-main-wpt.yml runs
+# the whole WPT suite on every ohos-main push.
 name: QuickJS
 on:
   workflow_call:
@@ -138,6 +139,12 @@ jobs:
       - name: Devtools tests
         timeout-minutes: 15
         run: ./mach test-devtools --profile "$PROFILE"
+      # Package and test the default build first. The second build writes to the same profile.
+      - name: Build with lazy DOM binding
+        run: ./mach build --profile "$PROFILE" --js-engine quickjs --features alloc_stub,materialize_stats,js/lazy-binding
+      - name: Lazy-binding regression suite
+        timeout-minutes: 10
+        run: xvfb-run -a bash tests/gc/lazy-binding/run.sh --binary "target/$PROFILE/servoshell"
 
   # Takes the token of the caller, like the Linux WPT job: its report creates a check run and
   # comments on the pull request.
