@@ -1,0 +1,24 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Qingwei Li <lqw332664203@mail.ustc.edu.cn>
+Date: Wed, 9 Dec 2026 18:44:17 +0800
+Subject: [PATCH] quickjs: Pin the rebased lazy-binding shim
+
+Use the merged QuickJS lazy-binding shim from upstream main.
+
+Validation: Test by fetching the revision from the configured URL and resolving ServoShell with QuickJS lazy-binding features.
+AI-assisted: Codex updated the Servo pin and verified dependency resolution.
+Signed-off-by: Qingwei Li <lqw332664203@mail.ustc.edu.cn>
+---
+ support/quickjs/cargo-config.toml | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/support/quickjs/cargo-config.toml b/support/quickjs/cargo-config.toml
+index 19d64b5cded..38dbe6ced0d 100644
+--- a/support/quickjs/cargo-config.toml
++++ b/support/quickjs/cargo-config.toml
+@@ -10,4 +10,4 @@
+ SERVO_QUICKJS_DEBUGGER = "1"
+ 
+ [patch.crates-io]
+-mozjs = { git = "https://github.com/openharmony-rs/servo-quickjs.git", rev = "17f44f0a943ac4f58616a593c9c59c3b3866d092" }
++mozjs = { git = "https://github.com/openharmony-rs/servo-quickjs.git", rev = "1545cba76dc105d780c54dc8839c65a744379862" }

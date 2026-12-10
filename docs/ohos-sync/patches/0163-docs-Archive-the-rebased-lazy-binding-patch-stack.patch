@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Qingwei Li <lqw332664203@mail.ustc.edu.cn>
+Date: Thu, 10 Dec 2026 11:37:20 +0800
+Subject: [PATCH] docs: Archive the rebased lazy-binding patch stack
+
+Preserve the individual lazy-binding optimization and measurement stages and record their coverage and watch paths.
+
+Validation: Test by checking manifest order and replaying the archived patches against the branch tree.
+AI-assisted: Codex updated the stack manifest and regenerated the patch archive.
+Signed-off-by: Qingwei Li <lqw332664203@mail.ustc.edu.cn>
+---
+ docs/ohos-sync/STACK.md | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/docs/ohos-sync/STACK.md b/docs/ohos-sync/STACK.md
+index 6a0f8b13e2e..281cb4402d0 100644
+--- a/docs/ohos-sync/STACK.md
++++ b/docs/ohos-sync/STACK.md
+@@ -174,6 +174,19 @@ those scripts (they need network access). `check_stack.py` runs each with
+ 148. `quickjs: Bump servo-quickjs for the faster object class lookup` — B · CI · watch: -
+ 149. `backport: deps: Upgrade serde_json to 1.0.157 (#50578)` — B · CI · watch: -
+ 150. `docs: record patches 148 to 150 in the stack manifest` — B · none · watch: -
++151. `script: Lazily bind DOM objects on QuickJS` — C · CI · watch: components/script_bindings/webidls/Node.webidl components/shared/layout/lib.rs components/layout/display_list/hit_test.rs
++152. `tests: Cover QuickJS lazy binding and DOM reclamation` — C · CI · watch: resources/wpt-prefs.json components/script_bindings/quickjs_runtime_helper.rs
++153. `tests: Measure QuickJS DOM memory and shutdown reclamation` — C · CI · watch: components/script_bindings/quickjs_runtime_helper.rs components/script_bindings/reflector.rs
++154. `script: Gate lazy binding counters and inline reflector checks` — C · CI · watch: components/script_bindings/wrap.rs components/script_bindings/codegen/codegen.py
++155. `script: Create JS objects directly for synchronous NewObject bindings` — C · CI · watch: components/script_bindings/webidls/Document.webidl components/script_bindings/webidls/Node.webidl
++156. `script_bindings: Select QuickJS DOM stub allocation at build time` — C · CI · watch: components/script_bindings/codegen/codegen.py python/servo/build_commands.py
++157. `tests: Add lazy-binding performance benchmarks and profiles` — C · manual · watch: components/script_bindings/conversions.rs components/script_bindings/reflector.rs
++158. `script_bindings: Gate lazy DOM binding behind a Cargo feature` — C · CI · watch: components/shared/layout/lib.rs components/layout/display_list/hit_test.rs python/servo/build_commands.py
++159. `script_bindings: Reuse DOM stub data during materialization` — C · CI · watch: components/script_bindings/wrap.rs components/script_bindings/realms.rs
++160. `tests: Extend lazy-binding performance comparisons` — C · manual · watch: components/script_bindings/conversions.rs components/script_bindings/reflector.rs
++161. `quickjs: Pin the rebased lazy-binding shim` — C · CI · watch: components/script_bindings/Cargo.toml python/servo/build_commands.py
++162. `ci: Run the QuickJS lazy-binding regression suite` — C · CI · watch: .github/workflows/dispatch-workflow.yml python/servo/pr_jobs.py
++163. `docs: Archive the rebased lazy-binding patch stack` — B · tooling · watch: docs/ohos-sync/check_stack.py docs/ohos-sync/gen_patches.py
+ 
+ ## Sync log
+ 

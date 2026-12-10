@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Qingwei Li <lqw332664203@mail.ustc.edu.cn>
+Date: Thu, 10 Dec 2026 11:37:19 +0800
+Subject: [PATCH] ci: Run the QuickJS lazy-binding regression suite
+
+Build QuickJS with stub allocation and materialization counters after packaging and testing the default build. Run the functional, runtime and memory suites against the resulting binary.
+
+Validation: Test by building ServoShell with alloc_stub,materialize_stats,js/lazy-binding and running tests/gc/lazy-binding/run.sh against that binary.
+AI-assisted: Codex added and verified the QuickJS workflow steps.
+Signed-off-by: Qingwei Li <lqw332664203@mail.ustc.edu.cn>
+---
+ .github/workflows/quickjs.yml | 11 +++++++++--
+ 1 file changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/.github/workflows/quickjs.yml b/.github/workflows/quickjs.yml
+index e4b3c31e3de..14b15e7f67f 100644
+--- a/.github/workflows/quickjs.yml
++++ b/.github/workflows/quickjs.yml
+@@ -1,8 +1,9 @@
+ # Builds servoshell on the QuickJS mozjs shim (openharmony-rs/servo-quickjs), and runs the devtools
+ # tests and WPT with it, against the expectations with their `js_engine == "quickjs"` conditions.
+ # Pull requests run WPT on the directories of the Linux WPT job, and the whole suite when they change
+-# the shim pin (python/servo/pr_jobs.py); the merge queue runs the build, smoketest and devtools
+-# tests only, and ohos-main-wpt.yml the whole suite on every ohos-main push.
++# the shim pin (python/servo/pr_jobs.py). The merge queue runs both QuickJS builds, the eager
++# smoketest and devtools tests, and the lazy-binding regression suite. ohos-main-wpt.yml runs
++# the whole WPT suite on every ohos-main push.
+ name: QuickJS
+ on:
+   workflow_call:
+@@ -138,6 +139,12 @@ jobs:
+       - name: Devtools tests
+         timeout-minutes: 15
+         run: ./mach test-devtools --profile "$PROFILE"
++      # Package and test the default build first. The second build writes to the same profile.
++      - name: Build with lazy DOM binding
++        run: ./mach build --profile "$PROFILE" --js-engine quickjs --features alloc_stub,materialize_stats,js/lazy-binding
++      - name: Lazy-binding regression suite
++        timeout-minutes: 10
++        run: xvfb-run -a bash tests/gc/lazy-binding/run.sh --binary "target/$PROFILE/servoshell"
+ 
+   # Takes the token of the caller, like the Linux WPT job: its report creates a check run and
+   # comments on the pull request.

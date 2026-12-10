@@ -1,0 +1,141 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Qingwei Li <lqw332664203@mail.ustc.edu.cn>
+Date: Tue, 8 Dec 2026 10:17:49 +0800
+Subject: [PATCH] script_bindings: Select QuickJS DOM stub allocation at build
+ time
+
+Use alloc_stub to select lazy DOM allocation for performance comparisons.
+Keep Reflector's interface class for materialization and use the shim's DOM
+stub class ID for tracing and finalization. Pin the shim with the direct
+stub predicate, class ID support, and benchmark switches.
+
+Validation: Test by building QuickJS servoshell with and without alloc_stub, then run the lazy-binding functional suite with alloc_stub and materialize_stats enabled.
+AI-assisted: Codex generated the original layout change, folded the allocation changes, and paired them with the published shim revision.
+Signed-off-by: Qingwei Li <lqw332664203@mail.ustc.edu.cn>
+---
+ components/script/Cargo.toml            | 1 +
+ components/script_bindings/Cargo.toml   | 1 +
+ components/script_bindings/reflector.rs | 9 +--------
+ components/script_bindings/wrap.rs      | 7 +++----
+ components/servo/Cargo.toml             | 1 +
+ ports/servoshell/Cargo.toml             | 1 +
+ support/quickjs/cargo-config.toml       | 2 +-
+ 7 files changed, 9 insertions(+), 13 deletions(-)
+
+diff --git a/components/script/Cargo.toml b/components/script/Cargo.toml
+index 395de1fd601..7b9f74469fc 100644
+--- a/components/script/Cargo.toml
++++ b/components/script/Cargo.toml
+@@ -28,6 +28,7 @@ devtools = [
+ ]
+ gamepad = ["script_bindings/gamepad", "embedder_traits/gamepad"]
+ js-quickjs = ["script_bindings/js-quickjs"]
++alloc_stub = ["script_bindings/alloc_stub"]
+ materialize_stats = ["script_bindings/materialize_stats"]
+ jitspew = ['js/jitspew']
+ js_backtrace = []
+diff --git a/components/script_bindings/Cargo.toml b/components/script_bindings/Cargo.toml
+index fa17a96272f..f632c6c88f9 100644
+--- a/components/script_bindings/Cargo.toml
++++ b/components/script_bindings/Cargo.toml
+@@ -79,6 +79,7 @@ devtools = []
+ gamepad = []
+ # Build against the QuickJS implementation of the mozjs API (servo-quickjs).
+ js-quickjs = []
++alloc_stub = []
+ materialize_stats = []
+ subtlecrypto = []
+ testbinding = []
+diff --git a/components/script_bindings/reflector.rs b/components/script_bindings/reflector.rs
+index a1ecfd1ee20..987c2d2c305 100644
+--- a/components/script_bindings/reflector.rs
++++ b/components/script_bindings/reflector.rs
+@@ -74,9 +74,7 @@ pub type ProtoObjectFn = fn(&mut js::context::JSContext, HandleObject<'_>, Mutab
+ pub struct Reflector<T = ()> {
+     /// QuickJS: the interface's class (`WrapConfig::class`), recorded by `wrap`.
+     ///
+-    /// A `JSDomStub` stores only its DOM node and realm; the shim reads this back from the node
+-    /// pointer at offset 0 to find the interface's finalizer and trace hook. **It must stay the
+-    /// first field**: mozjs's `engine::class::ReflectorHeader` mirrors that.
++    /// Used when materializing the stub into a JSObject.
+     #[cfg(feature = "js-quickjs")]
+     #[ignore_malloc_size_of = "shared per interface, owned by codegen"]
+     dom_js_class: Cell<*const DOMJSClass>,
+@@ -91,11 +89,6 @@ pub struct Reflector<T = ()> {
+     counted: Cell<bool>,
+ }
+ 
+-/// The QuickJS shim reads the interface class of a `JSDomStub` from the DOM node pointer at
+-/// offset 0 (mozjs `engine::class::ReflectorHeader`), so `dom_js_class` must stay first.
+-#[cfg(feature = "js-quickjs")]
+-const _: () = assert!(std::mem::offset_of!(Reflector<()>, dom_js_class) == 0);
+-
+ unsafe impl<T> js::gc::Traceable for Reflector<T> {
+     unsafe fn trace(&self, tracer: *mut js::jsapi::JSTracer) {
+         // QuickJS: only a counted object may be marked.
+diff --git a/components/script_bindings/wrap.rs b/components/script_bindings/wrap.rs
+index 30497d17ff4..92dff35d671 100644
+--- a/components/script_bindings/wrap.rs
++++ b/components/script_bindings/wrap.rs
+@@ -12,7 +12,7 @@ use js::gc::{HandleObject, MutableHandleObject};
+ use js::glue::SetProxyReservedSlot;
+ use js::jsapi::{JSAutoRealm, JSClass, JSObject};
+ use js::jsval::{PrivateValue, UndefinedValue};
+-#[cfg(feature = "js-quickjs")]
++#[cfg(all(feature = "js-quickjs", feature = "alloc_stub"))]
+ use js::quickjs::JS_NewDomStub;
+ use js::rust::wrappers2::{
+     JS_InitializePropertiesFromCompatibleNativeObject, JS_NewObjectWithGivenProto, JS_WrapObject,
+@@ -122,8 +122,7 @@ unsafe fn wrap_object(
+         assert!(((*get_object_class(scope.get())).flags & JSCLASS_IS_GLOBAL) != 0);
+         let _ac = JSAutoRealm::new(cx.raw_cx(), scope.get());
+ 
+-        // Not a proxy object: either a lazily created `JSDomStub` (the common case in QuickJS),
+-        // or a real object created eagerly.
++        // Not a proxy object: either a lazily created `JSDomStub` or a real object created eagerly.
+         if !config.is_proxy {
+             let class = config.class.unwrap();
+ 
+@@ -132,7 +131,7 @@ unsafe fn wrap_object(
+             // canonical prototype, and this interface's unforgeable holder with it, is created the
+             // first time the object is handed to JS (see `Reflector::materialize_if_needed`): an
+             // object that is never exposed does not create its interface's prototype.
+-            #[cfg(feature = "js-quickjs")]
++            #[cfg(all(feature = "js-quickjs", feature = "alloc_stub"))]
+             if given_proto.is_none() && !EagerDomAllocation::active(cx) {
+                 rval.set(JS_NewDomStub(cx, class, raw as *mut c_void));
+                 assert!(!rval.is_null());
+diff --git a/components/servo/Cargo.toml b/components/servo/Cargo.toml
+index e42fc3aa4b1..1f5d9a7cf75 100644
+--- a/components/servo/Cargo.toml
++++ b/components/servo/Cargo.toml
+@@ -20,6 +20,7 @@ crate-type = ["rlib"]
+ # need to add feature-groups that should be default to ports/servoshell/Cargo.toml
+ default = ["bundled", "clipboard", "default_tooling", "js_jit", "multiprocess", "sqlite-backend"]
+ js-quickjs = ["script/js-quickjs"]
++alloc_stub = ["script/alloc_stub"]
+ materialize_stats = ["script/materialize_stats"]
+ 
+ ## Convenience feature groups, to select multiple related features for a sensible
+diff --git a/ports/servoshell/Cargo.toml b/ports/servoshell/Cargo.toml
+index 5364d8a6b85..63ba30a002d 100644
+--- a/ports/servoshell/Cargo.toml
++++ b/ports/servoshell/Cargo.toml
+@@ -36,6 +36,7 @@ ProductName = "ServoShell"
+ # Don't add new features to `default` directly. Add to `default_base` instead.
+ default = ["default_base", "media-gstreamer"]
+ js-quickjs = ["servo/js-quickjs"]
++alloc_stub = ["servo/alloc_stub"]
+ materialize_stats = ["servo/materialize_stats"]
+ # Feature groups:
+ # Base default features, without GStreamer media support.
+diff --git a/support/quickjs/cargo-config.toml b/support/quickjs/cargo-config.toml
+index 540bd5ce287..edc0d82fce0 100644
+--- a/support/quickjs/cargo-config.toml
++++ b/support/quickjs/cargo-config.toml
+@@ -10,4 +10,4 @@
+ SERVO_QUICKJS_DEBUGGER = "1"
+ 
+ [patch.crates-io]
+-mozjs = { git = "https://github.com/openharmony-rs/servo-quickjs.git", rev = "f75044482f5fef24a8570fad7560b5e6efd685b2" }
++mozjs = { git = "https://github.com/openharmony-rs/servo-quickjs.git", rev = "29ba7184bfd39700a3425c917482e0da9bdaa4a1" }

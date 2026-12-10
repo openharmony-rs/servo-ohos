@@ -1,0 +1,498 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Qingwei Li <lqw332664203@mail.ustc.edu.cn>
+Date: Wed, 9 Dec 2026 17:03:05 +0800
+Subject: [PATCH] tests: Extend lazy-binding performance comparisons
+
+Record predicate outcomes and cache miss rates, and separate timing from stub counts.
+
+Validation: Test by checking the Python entry points and running the lazy-binding comparison tools with their matching binaries.
+AI-assisted: Codex synchronized the benchmark tooling and corrected the commit scope.
+Signed-off-by: Qingwei Li <lqw332664203@mail.ustc.edu.cn>
+AI-assisted: Codex handled the user-space suffix on perf software events.
+---
+ tests/gc/lazy-binding/README.md               |  36 ++-
+ .../lazy-binding/perf/compare-instructions.py |  69 +++++-
+ tests/gc/lazy-binding/perf/compare.py         | 215 ++++++++++++++----
+ 3 files changed, 261 insertions(+), 59 deletions(-)
+
+diff --git a/tests/gc/lazy-binding/README.md b/tests/gc/lazy-binding/README.md
+index 67a8c1e5f31..0d1183fe77a 100644
+--- a/tests/gc/lazy-binding/README.md
++++ b/tests/gc/lazy-binding/README.md
+@@ -1,13 +1,33 @@
+ # QuickJS lazy-binding tests
+ 
+-`./mach build --js-engine quickjs` enables Servo's `js-quickjs` feature.
+-Select `lazy-binding,js/lazy-binding` to enable the lazy binding paths in
+-Servo and in the shim while keeping eager allocation. Enable `alloc_stub`
+-to allocate stubs, and `materialize_stats` to collect thread-local counters.
+-Both also enable Servo's `lazy-binding` feature.
++`./mach build --js-engine quickjs` selects the pinned shim and enables
++Servo's `js-quickjs` feature. Add these features for the build you need.
+ 
+-Build with `alloc_stub` and `materialize_stats` to run the full suite or the
+-functional materialization counter tests.
++| Configuration | Additional features |
++| --- | --- |
++| Eager allocation | None |
++| Eager allocation with lazy-binding checks | `lazy-binding,js/lazy-binding` |
++| Eager allocation with the Rust stub check disabled | `lazy-binding,js/lazy-binding,js/is_js_dom_stub_always_false` |
++| Lazy allocation | `alloc_stub,js/lazy-binding` |
++| Lazy allocation with stub-check call counters | `alloc_stub,js/lazy-binding,js/stub_check_count` |
++| Lazy allocation with materialization counters | `alloc_stub,materialize_stats,js/lazy-binding` |
++
++`alloc_stub` and `materialize_stats` each enable Servo's `lazy-binding`
++feature. `js/lazy-binding` enables the separate shim feature.
++
++`js/is_js_dom_stub_always_false` keeps the lazy-binding framework compiled
++and makes the Rust `JS_IsDomStub` predicate return false. Use it with eager
++allocation. To record stub-check calls, run the counting build with
++`CHECK_COUNT_CSV=/path/to/stub-checks.csv`. The shim writes call counts grouped
++by source location when the process exits.
++
++In count mode, `perf/compare.py` multiplies each mapped caller's count by its
++instruction cost from the reference disassembly. The case summary reports the
++median of those per-run sums and the largest number of unmapped calls in any
++run. The caller summary includes the weight used at each location. Use
++`compare.py --report-only RUN_DIR` to regenerate both summaries from saved counts.
++
++Use the lazy allocation build with materialization counters for the full suite.
+ 
+ ```sh
+ ./mach build --release --js-engine quickjs --features alloc_stub,materialize_stats,js/lazy-binding
+@@ -18,6 +38,6 @@ The runners default to `target/release/servoshell`. Pass `--binary PATH` to use
+ 
+ - `functional/run.sh` checks materialization and GC behavior. Its assertions require `alloc_stub` and `materialize_stats`. The runner enables `dom_testutils_enabled` through `resources/wpt-prefs.json` to expose `window.runtime`.
+ - `runtime/run.sh` checks that disabling `dom_testutils_enabled` hides `window.runtime`. It can run independently with any QuickJS build.
+-- `memory/run.sh` checks heap and pool statistics. It can run independently with any QuickJS build. See the [memory test documentation](memory/README.md).
++- `memory/run.sh` checks heap and pool statistics. Run it with `alloc_stub,js/lazy-binding`. See the [memory test documentation](memory/README.md).
+ 
+ With `dom_testutils_enabled` enabled and `materialize_stats` disabled, calling `runtime.materialize_count()`, `runtime.materialize_calls()`, or `runtime.reset_materialize_stats()` logs an error and returns `undefined`. Enable the feature at build time.
+diff --git a/tests/gc/lazy-binding/perf/compare-instructions.py b/tests/gc/lazy-binding/perf/compare-instructions.py
+index 0069863e892..40f0879f1fa 100644
+--- a/tests/gc/lazy-binding/perf/compare-instructions.py
++++ b/tests/gc/lazy-binding/perf/compare-instructions.py
+@@ -25,15 +25,24 @@ from materialize_stats_probe import require_stats_disabled
+ 
+ INSTRUCTIONS = "instructions:u"
+ CPU_EVENTS = ("task-clock", "cycles:u", "context-switches")
++CACHE_REFERENCES = "cache-references:u"
++CACHE_MISSES = "cache-misses:u"
++CACHE_EVENTS = (CACHE_REFERENCES, CACHE_MISSES)
++CACHE_MISS_RATE = "cache_miss_rate (%)"
+ 
+ 
+ def read_counters(path, events):
+     counts = {}
+     with path.open(encoding="utf-8") as output:
+         for row in csv.reader(output):
+-            if len(row) < 3 or row[2] not in events:
++            if len(row) < 3:
+                 continue
+             value, _, event = row[:3]
++            # perf can add :u to software events when kernel counters are restricted.
++            if event in ("task-clock:u", "context-switches:u"):
++                event = event.removesuffix(":u")
++            if event not in events:
++                continue
+             try:
+                 count = float(value) if event == "task-clock" else int(value)
+             except ValueError as error:
+@@ -60,6 +69,10 @@ def measure_case(case, url, logs, binaries, environments, perf, events, index, r
+     logs.mkdir()
+     labels = list(binaries)
+     samples = {label: [] for label in labels}
++    event_groups = [event for event in events if event not in CACHE_EVENTS]
++    if CACHE_REFERENCES in events:
++        # Measure both sides of the ratio over the same scheduling intervals.
++        event_groups.append("{" + ",".join(CACHE_EVENTS) + "}")
+     with (logs / "runs.jsonl").open("w", encoding="utf-8") as trace:
+         for run in range(1, runs + 1):
+             order = labels if (index + run) % 2 == 0 else reversed(labels)
+@@ -69,7 +82,7 @@ def measure_case(case, url, logs, binaries, environments, perf, events, index, r
+                 if events:
+                     stat = log.with_suffix(".stat")
+                     command = [
+-                        perf, "stat", "-x", ",", "--no-big-num", "-e", ",".join(events),
++                        perf, "stat", "-x", ",", "--no-big-num", "-e", ",".join(event_groups),
+                         "-o", str(stat), "--", *command,
+                     ]
+                 command = [*affinity, *command]
+@@ -92,6 +105,8 @@ def measure_case(case, url, logs, binaries, environments, perf, events, index, r
+                 values = {"page_ms": read_samples(log, [case])[case]}
+                 if events:
+                     values.update(read_counters(stat, events))
++                    if values.get(CACHE_REFERENCES, 0) > 0:
++                        values[CACHE_MISS_RATE] = 100 * values[CACHE_MISSES] / values[CACHE_REFERENCES]
+                 samples[label].append(values)
+     return tuple(samples.values())
+ 
+@@ -106,13 +121,25 @@ def summarize_samples(before, after, key, scale=1):
+     )
+ 
+ 
++def summarize_cache_samples(baseline, candidate):
++    pairs = [
++        (before, after)
++        for before, after in zip(baseline, candidate, strict=True)
++        if CACHE_MISS_RATE in before and CACHE_MISS_RATE in after
++    ]
++    if not pairs:
++        return (0, "n/a", "n/a", "n/a", "n/a", "n/a", "n/a", "n/a")
++    before, after = zip(*pairs)
++    return (len(pairs), *summarize_samples(before, after, CACHE_MISS_RATE))
++
++
+ def write_summary(path, rows, labels, unit):
+     with path.open("w", encoding="utf-8", newline="") as output:
+         writer = csv.writer(output)
+         writer.writerow([
+             "case", f"{labels[0]}_median_{unit}", f"{labels[1]}_median_{unit}",
+-            f"median_paired_extra_{unit}", "median_paired_delta_pct",
+-            "paired_mean_ci95_lower_pct", "paired_mean_ci95_upper_pct", "paired_t_test_p",
++            f"median_paired_extra_{unit}", "median_paired_delta (%)",
++            "paired_mean_ci95_lower (%)", "paired_mean_ci95_upper (%)", "paired_t_test_p",
+         ])
+         writer.writerows(rows)
+ 
+@@ -140,6 +167,10 @@ def parse_args(root, default_page):
+         "--cpu-stats", action="store_true",
+         help="also collect task-clock, user cycles, and context switches with perf",
+     )
++    parser.add_argument(
++        "--cache-stats", action="store_true",
++        help="also compare the user-space cache miss rate from perf cache events",
++    )
+     parser.add_argument("--runs", type=int, default=15, help="paired runs per case (default: 15)")
+     parser.add_argument("--page", type=Path, default=default_page, help="benchmark HTML page")
+     parser.add_argument(
+@@ -156,7 +187,13 @@ def parse_args(root, default_page):
+     metrics = ("time", "instructions") if args.metric == "both" else (args.metric,)
+     if args.cpu_stats and "instructions" not in metrics:
+         parser.error("--cpu-stats requires --metric instructions or both")
+-    events = (INSTRUCTIONS, *CPU_EVENTS) if args.cpu_stats else (INSTRUCTIONS,)
++    if args.cache_stats and "instructions" not in metrics:
++        parser.error("--cache-stats requires --metric instructions or both")
++    events = (INSTRUCTIONS,)
++    if args.cpu_stats:
++        events += CPU_EVENTS
++    if args.cache_stats:
++        events += CACHE_EVENTS
+     perf = shutil.which("perf") if "instructions" in metrics else None
+     if "instructions" in metrics and perf is None:
+         parser.error("perf is required")
+@@ -234,6 +271,7 @@ def run_benchmarks(page, logs, config, environments):
+     labels = list(config.binaries)
+     rows = {metric: [] for metric in metrics}
+     cpu_rows = []
++    cache_rows = []
+     for index, case in enumerate(config.cases, 1):
+         print(f"{index}/{len(config.cases)} {case}", flush=True)
+         case_logs = logs / case
+@@ -260,9 +298,12 @@ def run_benchmarks(page, logs, config, environments):
+                     (case, event, *summarize_samples(
+                         baseline, candidate, event, 1000 if event == "page_ms" else 1,
+                     ))
+-                    for event in ("page_ms", *perf_events)
++                    for event in ("page_ms", INSTRUCTIONS, *CPU_EVENTS)
+                 )
+                 write_cpu_summary(logs / "summary-cpu.csv", cpu_rows, labels)
++            if CACHE_REFERENCES in perf_events:
++                cache_rows.append((case, *summarize_cache_samples(baseline, candidate)))
++                write_cache_summary(logs / "summary-cache.csv", cache_rows, labels)
+             print(f"  {result[2]:+,.3f} {unit}, {result[3]}% (paired median)", flush=True)
+     print(f"Summaries: {logs}", flush=True)
+ 
+@@ -272,8 +313,20 @@ def write_cpu_summary(path, rows, labels):
+         writer = csv.writer(output)
+         writer.writerow([
+             "case", "metric", f"{labels[0]}_median", f"{labels[1]}_median",
+-            "median_paired_extra", "median_paired_delta_pct",
+-            "paired_mean_ci95_lower_pct", "paired_mean_ci95_upper_pct", "paired_t_test_p",
++            "median_paired_extra", "median_paired_delta (%)",
++            "paired_mean_ci95_lower (%)", "paired_mean_ci95_upper (%)", "paired_t_test_p",
++        ])
++        writer.writerows(rows)
++
++
++def write_cache_summary(path, rows, labels):
++    with path.open("w", encoding="utf-8", newline="") as output:
++        writer = csv.writer(output)
++        writer.writerow([
++            "case", "valid_pairs",
++            f"{labels[0]}_median_{CACHE_MISS_RATE}", f"{labels[1]}_median_{CACHE_MISS_RATE}",
++            "median_paired_extra_pp", "median_paired_delta (%)",
++            "paired_mean_ci95_lower (%)", "paired_mean_ci95_upper (%)", "paired_t_test_p",
+         ])
+         writer.writerows(rows)
+ 
+diff --git a/tests/gc/lazy-binding/perf/compare.py b/tests/gc/lazy-binding/perf/compare.py
+index f4398397cb7..33e3a899073 100755
+--- a/tests/gc/lazy-binding/perf/compare.py
++++ b/tests/gc/lazy-binding/perf/compare.py
+@@ -16,6 +16,7 @@ from datetime import datetime
+ from pathlib import Path
+ from statistics import mean, median
+ from tempfile import mkdtemp
++from typing import NamedTuple
+ from urllib.parse import urlencode
+ 
+ from materialize_stats_probe import require_stats_disabled
+@@ -66,16 +67,127 @@ def affinity_command(parser, cpus, *, required):
+     return command
+ 
+ 
+-def read_check_count(path):
++# Instruction counts from the real build's disassembly, keyed by CSV source location.
++# Keep the original locations for saved runs and add aliases for verified source moves.
++STUB_CHECK_INSTRUCTIONS = {
++    "components/script_bindings/conversions.rs": {(261, 18): 4},
++    "components/script_bindings/reflector.rs": {
++        (265, 22): 4,  # materialize_if_needed
++        (272, 22): 4,  # previous release
++    },
++    "mozjs/src/engine/class.rs": {
++        (202, 8): 4,  # known_object_realm
++    },
++    "mozjs/src/engine/mod.rs": {
++        (314, 8): 4,   # retain_object
++        (345, 12): 4,  # release_object
++        (138, 18): 6,  # pool push
++        (150, 18): 6,  # pool pop
++    },
++}
++
++
++class StubCheckCounts(NamedTuple):
++    total: int
++    true_count: int | None
++    false_count: int | None
++
++
++def read_check_count(path, *, allow_legacy=False):
++    def check_counts(row):
++        count = int(row["count"])
++        if count < 0:
++            raise ValueError("negative call count")
++        if not has_outcomes:
++            return StubCheckCounts(count, None, None)
++        true_count, false_count = int(row["true_count"]), int(row["false_count"])
++        if min(true_count, false_count) < 0 or count != true_count + false_count:
++            raise ValueError("count does not match true and false counts")
++        return StubCheckCounts(count, true_count, false_count)
++
+     try:
+-        with path.open(newline="") as output:
+-            *sites, total = csv.DictReader(output)
+-        count = int(total["count"])
+-        if total["file"] != "total" or count != sum(int(site["count"]) for site in sites):
+-            raise ValueError("total does not match call-site counts")
++        with path.open(encoding="utf-8", newline="") as output:
++            reader = csv.DictReader(output)
++            outcome_fields = {"true_count", "false_count"}
++            columns = set(reader.fieldnames or ())
++            has_outcomes = outcome_fields <= columns
++            if not has_outcomes and (not allow_legacy or outcome_fields & columns):
++                raise ValueError("expected true_count and false_count columns")
++            *sites, total = reader
++        counts = {}
++        for row in sites:
++            site = row["file"], int(row["line"]), int(row["column"])
++            if site in counts:
++                raise ValueError(f"duplicate call site {site}")
++            counts[site] = check_counts(row)
++        totals = check_counts(total)
++        expected = StubCheckCounts(
++            sum(row.total for row in counts.values()),
++            sum(row.true_count for row in counts.values()) if has_outcomes else None,
++            sum(row.false_count for row in counts.values()) if has_outcomes else None,
++        )
++        if total["file"] != "total" or totals != expected:
++            raise ValueError("totals do not match call-site counts")
+     except (OSError, KeyError, TypeError, ValueError) as error:
+         raise SystemExit(f"{path}: invalid stub check count CSV: {error}") from error
+-    return count
++    return totals, counts
++
++
++def instructions_per_check(file, line, column):
++    for suffix, weights in STUB_CHECK_INSTRUCTIONS.items():
++        if file == suffix or file.endswith("/" + suffix):
++            return weights.get((line, column))
++    return None
++
++
++def write_count_reports(logs, cases):
++    count_rows = []
++    site_rows = []
++    no_calls = StubCheckCounts(0, 0, 0)
++    for case, runs in cases.items():
++        totals, sites = zip(*runs)
++        has_outcomes = all(row.true_count is not None for row in totals)
++        case_sites = sorted({site for run in sites for site in run})
++        weights = {site: instructions_per_check(*site) for site in case_sites}
++        estimates = [
++            sum(row.total * weights[site] for site, row in run.items() if weights[site] is not None)
++            for run in sites
++        ]
++        unmapped_calls = [
++            sum(row.total for site, row in run.items() if weights[site] is None)
++            for run in sites
++        ]
++        count_rows.append((
++            case, len(runs), median(row.total for row in totals),
++            median(row.true_count for row in totals) if has_outcomes else None,
++            median(row.false_count for row in totals) if has_outcomes else None,
++            median(estimates), max(unmapped_calls),
++        ))
++        for site in case_sites:
++            rows = [run.get(site, no_calls) for run in sites]
++            median_count = median(row.total for row in rows)
++            weight = weights[site]
++            site_rows.append((
++                case, *site,
++                median(row.true_count for row in rows) if has_outcomes else None,
++                median(row.false_count for row in rows) if has_outcomes else None,
++                median_count, weight, median_count * weight if weight is not None else None,
++            ))
++
++    with (logs / "stub-check-counts.csv").open("w", encoding="utf-8", newline="") as output:
++        writer = csv.writer(output)
++        writer.writerow((
++            "case", "runs", "median_total", "median_true", "median_false",
++            "median_estimated_stub_check_instructions", "max_unmapped_calls",
++        ))
++        writer.writerows(count_rows)
++    with (logs / "stub-check-counts-by-caller.csv").open("w", encoding="utf-8", newline="") as output:
++        writer = csv.writer(output)
++        writer.writerow((
++            "case", "file", "line", "column", "median_true", "median_false", "median_total",
++            "instructions_per_check", "median_estimated_stub_check_instructions",
++        ))
++        writer.writerows(site_rows)
+ 
+ 
+ def paired_statistics(baseline, candidate):
+@@ -175,7 +287,7 @@ def write_report(logs, run_count=None):
+         candidate_samples = samples["candidate"][name]
+         baseline = median(baseline_samples)
+         candidate = median(candidate_samples)
+-        change = f"{(candidate / baseline - 1) * 100:+.2f}%" if baseline else "n/a"
++        change = f"{(candidate / baseline - 1) * 100:+.2f}" if baseline else "n/a"
+         rows.append(
+             (
+                 name,
+@@ -282,31 +394,35 @@ def prepare_run(root, args, binaries, affinity, environment):
+     return logs
+ 
+ 
+-def run_case(case, index, page, case_logs, binaries, affinity, environment, runs, timeout):
+-    case_logs.mkdir()
+-    url = page.as_uri() + "?" + urlencode({"case": case, "exact": "1"})
+-    collect_counts = "count" in binaries
+-    counts = []
++def run_sample(case, url, binary, log, affinity, environment, timeout):
++    command = [*affinity, str(binary), "-z", "--exit", url]
++    with log.open("w") as output:
++        try:
++            subprocess.run(
++                command, env=environment, stdout=output, stderr=subprocess.STDOUT,
++                timeout=timeout, check=True,
++            )
++        except (OSError, subprocess.SubprocessError) as error:
++            raise SystemExit(f"{log}: {error}") from error
++    read_samples(log, [case])
++
++
++def run_timing_case(case, index, url, case_logs, binaries, affinity, environment, runs, timeout):
+     for run in range(1, runs + 1):
+         order = binaries if (index + run) % 2 == 0 else reversed(binaries)
+         for label in order:
+             log = case_logs / f"{label}-{run}.log"
+-            command = [*affinity, str(binaries[label]), "-z", "--exit", url]
+-            env = environment
+-            if collect_counts:
+-                count_csv = log.with_suffix(".csv")
+-                env = dict(environment, CHECK_COUNT_CSV=str(count_csv))
+-            with log.open("w") as output:
+-                try:
+-                    subprocess.run(
+-                        command, env=env, stdout=output, stderr=subprocess.STDOUT,
+-                        timeout=timeout, check=True,
+-                    )
+-                except (OSError, subprocess.SubprocessError) as error:
+-                    raise SystemExit(f"{log}: {error}") from error
+-            read_samples(log, [case])
+-            if collect_counts:
+-                counts.append(read_check_count(count_csv))
++            run_sample(case, url, binaries[label], log, affinity, environment, timeout)
++
++
++def run_count_case(case, url, case_logs, binary, affinity, environment, runs, timeout):
++    counts = []
++    for run in range(1, runs + 1):
++        log = case_logs / f"count-{run}.log"
++        count_csv = log.with_suffix(".csv")
++        count_environment = dict(environment, CHECK_COUNT_CSV=str(count_csv))
++        run_sample(case, url, binary, log, affinity, count_environment, timeout)
++        counts.append(read_check_count(count_csv))
+     return counts
+ 
+ 
+@@ -314,21 +430,25 @@ def run_benchmarks(root, page, args, binaries, affinity):
+     environment = dict(os.environ)
+     environment.pop("CHECK_COUNT_CSV", None)
+     logs = prepare_run(root, args, binaries, affinity, environment)
+-    count_rows = []
++    count_binary = binaries.get("count")
++    counts_by_case = {}
+     for index, case in enumerate(args.case, 1):
+         print(f"{index}/{len(args.case)} {case}", flush=True)
+-        counts = run_case(
+-            case, index, page, logs / case, binaries, affinity,
+-            environment, args.runs, args.timeout,
+-        )
+-        if args.count_binary:
+-            count_rows.append((case, len(counts), median(counts)))
+-
+-    if args.count_binary:
+-        with (logs / "stub-check-counts.csv").open("w", newline="") as output:
+-            writer = csv.writer(output)
+-            writer.writerow(("case", "runs", "median_total"))
+-            writer.writerows(count_rows)
++        url = page.as_uri() + "?" + urlencode({"case": case, "exact": "1"})
++        case_logs = logs / case
++        case_logs.mkdir()
++        if count_binary is not None:
++            counts_by_case[case] = run_count_case(
++                case, url, case_logs, count_binary, affinity, environment, args.runs, args.timeout,
++            )
++        else:
++            run_timing_case(
++                case, index, url, case_logs, binaries, affinity,
++                environment, args.runs, args.timeout,
++            )
++
++    if count_binary is not None:
++        write_count_reports(logs, counts_by_case)
+     else:
+         write_comparison(logs, args.case, args.runs)
+ 
+@@ -354,7 +474,16 @@ def main():
+             write_report(report_dir)
+         else:
+             metadata = json.loads((report_dir / "meta.json").read_text())
+-            write_comparison(report_dir, metadata["cases"], metadata["runs"])
++            if "count" in metadata.get("binaries", {}):
++                write_count_reports(report_dir, {
++                    case: [
++                        read_check_count(report_dir / case / f"count-{run}.csv", allow_legacy=True)
++                        for run in range(1, metadata["runs"] + 1)
++                    ]
++                    for case in metadata["cases"]
++                })
++            else:
++                write_comparison(report_dir, metadata["cases"], metadata["runs"])
+     else:
+         run_benchmarks(root, args.page, args, binaries, affinity)
+ 

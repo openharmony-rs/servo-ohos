@@ -1,0 +1,1065 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Qingwei Li <lqw332664203@mail.ustc.edu.cn>
+Date: Mon, 30 Nov 2026 13:03:03 +0800
+Subject: [PATCH] tests: Measure QuickJS DOM memory and shutdown reclamation
+
+Generate the static rainbow page locally and compare heap samples for parser-created stubs and materialized wrappers. Verify the shutdown CSV and the runtime ID when present.
+
+Validation: Test by building with SERVO_QUICKJS_DEBUGGER=1 and running bash tests/gc/lazy-binding/run.sh against the local shim.
+AI-assisted: Codex updated the fixtures, runner, and CSV checks, consolidated the memory tests, and translated their README into English.
+Signed-off-by: Qingwei Li <lqw332664203@mail.ustc.edu.cn>
+---
+ tests/gc/lazy-binding/memory/.gitignore       |   1 +
+ .../gc/lazy-binding/memory/00-MB.counts.html  |  17 ++
+ .../memory/01-static-rainbow.html.in          |  34 ++++
+ .../memory/02-create-element.html             |  67 ++++++++
+ .../memory/03-parser-insertadjacenthtml.html  |  89 +++++++++++
+ tests/gc/lazy-binding/memory/04-mixed.html    |  86 ++++++++++
+ .../memory/05-root-object-children-stubs.html |  76 +++++++++
+ .../memory/06-createElement-very-basic.html   |  36 +++++
+ .../memory/07-shutdown-reclamation.html       |  43 +++++
+ tests/gc/lazy-binding/memory/README.md        |  43 +++++
+ tests/gc/lazy-binding/memory/check_stats.py   | 133 ++++++++++++++++
+ tests/gc/lazy-binding/memory/mb.js            | 148 ++++++++++++++++++
+ tests/gc/lazy-binding/memory/run.sh           | 132 ++++++++++++++++
+ tests/gc/lazy-binding/run.sh                  |  35 +++++
+ 14 files changed, 940 insertions(+)
+ create mode 100644 tests/gc/lazy-binding/memory/.gitignore
+ create mode 100644 tests/gc/lazy-binding/memory/00-MB.counts.html
+ create mode 100644 tests/gc/lazy-binding/memory/01-static-rainbow.html.in
+ create mode 100644 tests/gc/lazy-binding/memory/02-create-element.html
+ create mode 100644 tests/gc/lazy-binding/memory/03-parser-insertadjacenthtml.html
+ create mode 100644 tests/gc/lazy-binding/memory/04-mixed.html
+ create mode 100644 tests/gc/lazy-binding/memory/05-root-object-children-stubs.html
+ create mode 100644 tests/gc/lazy-binding/memory/06-createElement-very-basic.html
+ create mode 100644 tests/gc/lazy-binding/memory/07-shutdown-reclamation.html
+ create mode 100644 tests/gc/lazy-binding/memory/README.md
+ create mode 100755 tests/gc/lazy-binding/memory/check_stats.py
+ create mode 100644 tests/gc/lazy-binding/memory/mb.js
+ create mode 100755 tests/gc/lazy-binding/memory/run.sh
+ create mode 100755 tests/gc/lazy-binding/run.sh
+
+diff --git a/tests/gc/lazy-binding/memory/.gitignore b/tests/gc/lazy-binding/memory/.gitignore
+new file mode 100644
+index 00000000000..962b10fc816
+--- /dev/null
++++ b/tests/gc/lazy-binding/memory/.gitignore
+@@ -0,0 +1 @@
++/.generated/
+diff --git a/tests/gc/lazy-binding/memory/00-MB.counts.html b/tests/gc/lazy-binding/memory/00-MB.counts.html
+new file mode 100644
+index 00000000000..13dd874ed87
+--- /dev/null
++++ b/tests/gc/lazy-binding/memory/00-MB.counts.html
+@@ -0,0 +1,17 @@
++<html>
++    <body>
++        <script src="mb.js"></script>
++        <script>
++            var base1 = MB.record();
++            var base2 = MB.record();
++            var base3 = MB.record();
++            MB.counts(base1);
++            MB.counts(base2);
++            runtime.drain_pool_gc();
++            MB.counts(base3);
++            MB.expect("JSObject count by MB.counts(base1)", 0, MB.delta(base2, base1, "objects"))
++            MB.expect("JSObject count by MB.counts(base2)+runtime.drain_pool_gc", 0, MB.delta(base3, base2, "objects"))
++            MB.finish("00-MB.counts");
++        </script>
++    </body>
++</html>
+diff --git a/tests/gc/lazy-binding/memory/01-static-rainbow.html.in b/tests/gc/lazy-binding/memory/01-static-rainbow.html.in
+new file mode 100644
+index 00000000000..27f18bc6a3b
+--- /dev/null
++++ b/tests/gc/lazy-binding/memory/01-static-rainbow.html.in
+@@ -0,0 +1,34 @@
++<!DOCTYPE html>
++<html>
++<head>
++    <title>what</title>
++    <style>
++        div {
++            padding: 12px;
++        }
++
++        div.a { background-color: red; }
++        div.b { background-color: orange; }
++        div.c { background-color: yellow; }
++        div.d { background-color: green; }
++        div.e { background-color: blue; }
++        div.f { background-color: indigo; }
++        div.g { background-color: purple; }
++    </style>
++</head>
++<body>
++    <div class="a"><div class="b"><div class="c"><div class="d"><div class="e"><div class="f"><div class="g"></div></div></div></div></div></div></div>
++    <script src="mb.js"></script>
++    <script>
++      // Sample the parser-created elements before JavaScript accesses any DOM nodes.
++      var snapshot = MB.record();
++      MB.counts(snapshot);
++      MB.expectRange("one stub per static element", 120960, 140000, snapshot.stubs);
++      console.info("JSObject count:", snapshot.objects);
++      MB.expectTrue("DOM stub count exceeds 50 times the JSObject count", snapshot.objects * 50 < snapshot.stubs);
++      MB.expect("32 bytes per stub", snapshot.stubs * 32, snapshot.stubBytes);
++      MB.expect("64 bytes per JSObject", snapshot.objects * 64, snapshot.objectBytes);
++      MB.finish("01-static-rainbow");
++    </script>
++</body>
++</html>
+diff --git a/tests/gc/lazy-binding/memory/02-create-element.html b/tests/gc/lazy-binding/memory/02-create-element.html
+new file mode 100644
+index 00000000000..ac372e2662b
+--- /dev/null
++++ b/tests/gc/lazy-binding/memory/02-create-element.html
+@@ -0,0 +1,67 @@
++<!DOCTYPE html>
++<html>
++<body>
++<div id="host"></div>
++<script src="mb.js"></script>
++<script>
++  // createElement materializes the stub before returning. Pool drain releases the retired stub.
++  var runtime = window.runtime;
++  var doc = document;
++  var host = doc.getElementById("host");
++
++  // Warm up HTMLDivElement wrappers and prototypes. Drop returned wrappers before sampling.
++  var warm = doc.createElement("div");
++  var tmp = host.appendChild(warm);
++  tmp = null;
++  tmp = host.removeChild(warm);
++  tmp = null;
++  void host.offsetWidth;
++
++  // Warm up Array.push so its one-time allocation is included in the baseline.
++  var warmNodes = [];
++  warmNodes.push(null);
++  warmNodes.pop();
++
++  runtime.drain_pool_gc();
++
++  var N = 100;
++  // Allocate arrays and snapshot records before the baseline so they count in every sample.
++  var nodes = [];
++  nodes.push(1); // warm up array push. don't include array prototype object creation into the count of JSObject
++  var base = MB.record();
++  var created = MB.record();
++  var deleted = MB.record();
++  MB.counts(base);
++
++  var node = null;
++  for (var i = 0; i < N; i++) {
++    node = doc.createElement("div");
++    nodes.push(node);
++    tmp = host.appendChild(node);
++    tmp = null;
++  }
++  node = null;
++  MB.counts(created);
++
++  for (var i = 1; i <= N; i++) {
++    tmp = host.removeChild(nodes[i]);
++    tmp = null;
++  }
++  nodes = null;
++  void host.offsetWidth;
++  runtime.drain_pool_gc();
++  MB.counts(deleted);
++
++  MB.expectRange("createElement returns one JSObject per node", N, N, MB.delta(created, base, "objects"));
++  MB.expectRange("createElement adds 64 object bytes per node", N * 64, N * 64, MB.delta(created, base, "objectBytes"));
++  MB.expectRange("createElement leaves no extra DOM stubs", -1, 1, MB.delta(created, base, "stubs"));
++  MB.expectRange("createElement leaves no extra stub bytes", -32, 32, MB.delta(created, base, "stubBytes"));
++  MB.expectRange("object count returns to baseline after removal", -2, 2, MB.delta(deleted, base, "objects"));
++  MB.expectRange("object bytes return to baseline after removal", -128, 128, MB.delta(deleted, base, "objectBytes"));
++  MB.expectRange("stub count returns to baseline after removal", 0, 0, MB.delta(deleted, base, "stubs"));
++  MB.expectRange("stub bytes return to baseline after removal", 0, 0, MB.delta(deleted, base, "stubBytes"));
++
++  MB.finish("02-create-element");
++</script>
++</body>
++</html>
+diff --git a/tests/gc/lazy-binding/memory/03-parser-insertadjacenthtml.html b/tests/gc/lazy-binding/memory/03-parser-insertadjacenthtml.html
+new file mode 100644
+index 00000000000..82f06749d0d
+--- /dev/null
++++ b/tests/gc/lazy-binding/memory/03-parser-insertadjacenthtml.html
+@@ -0,0 +1,89 @@
++<!DOCTYPE html>
++<html>
++<body>
++<div id="host"></div>
++<script src="mb.js"></script>
++<script>
++  // Parse a subtree with insertAdjacentHTML, then access just its first child from JavaScript.
++  var runtime = window.runtime;
++  var host = document.getElementById("host");
++
++  // Warm up the parser before measuring to account for one-time allocations.
++  host.insertAdjacentHTML("beforeend", "<div></div>");
++  host.innerHTML = "";
++  void host.offsetWidth;
++  runtime.drain_pool_gc();
++
++  var N = 200;
++  var ROUNDS = 5;
++  // Initialize the console before the baseline so logging setup does not skew object counts.
++  console.log("warm-up");
++  // Allocate snapshot records before the baseline.
++  var base = MB.record();
++  var inserted = MB.record();
++  var queried = MB.record();
++  var deleted = MB.record();
++
++  var html = "";
++  for (var i = 0; i < N; i++) {
++    html += "<div></div>";
++  }
++
++  var round = 0;
++
++  // Collect in the next task so GC can reclaim parser fragment bookkeeping objects.
++  function runRound() {
++    host.insertAdjacentHTML("beforeend", html);
++    if (round === 0) {
++      MB.counts(inserted);
++    }
++
++    var first = host.firstElementChild;
++    if (round === 0) {
++      MB.counts(queried);
++    }
++
++    // Clear the host and flush layout to release references to the removed nodes.
++    first = null;
++    host.innerHTML = "";
++    void host.offsetWidth;
++    window.setTimeout(collect, 100);
++  }
++
++  function collect() {
++    runtime.drain_pool_gc();
++    MB.counts(deleted);
++
++    // Use a fixed tolerance each round to catch any cumulative growth.
++    MB.expectRange("object count returns to baseline after removal", -2, 4, MB.delta(deleted, base, "objects"));
++    MB.expectRange("object bytes return to baseline after removal", -128, 320, MB.delta(deleted, base, "objectBytes"));
++    MB.expectRange("stub count returns to baseline after removal", 0, 0, MB.delta(deleted, base, "stubs"));
++    MB.expectRange("stub bytes return to baseline after removal", 0, 0, MB.delta(deleted, base, "stubBytes"));
++
++    round++;
++    if (round < ROUNDS) {
++      runRound();
++      return;
++    }
++
++    MB.expectRange("the parser creates one stub per element", N, N + 5, MB.delta(inserted, base, "stubs")); // N+2
++    MB.expectRange("stub bytes grow with the stub count", N * 32, (N + 5) * 32, MB.delta(inserted, base, "stubBytes"));
++    MB.expectRange("parsing adds only fragment bookkeeping objects", -1, 3, MB.delta(inserted, base, "objects"));
++    MB.expectRange("parsing leaves object bytes near baseline", -128, 128, MB.delta(inserted, base, "objectBytes"));
++    MB.expectRange("accessing one parsed node materializes one JSObject", 1, 1, MB.delta(queried, inserted, "objects"));
++    MB.expectRange("accessing the node adds object bytes for one JSObject", 1, 64, MB.delta(queried, inserted, "objectBytes"));
++    MB.expectRange("accessing the parsed node releases its stub", -2, -1, MB.delta(queried, inserted, "stubs"));
++    MB.expectRange("accessing the node removes bytes for one stub", -64, -32, MB.delta(queried, inserted, "stubBytes"));
++
++    MB.finish("03-parser-insertadjacenthtml");
++  }
++
++  // Take the baseline in a later task so GC can reclaim the warm-up parser fragment.
++  window.setTimeout(function () {
++    runtime.drain_pool_gc();
++    MB.counts(base);
++    runRound();
++  }, 100);
++</script>
++</body>
++</html>
+diff --git a/tests/gc/lazy-binding/memory/04-mixed.html b/tests/gc/lazy-binding/memory/04-mixed.html
+new file mode 100644
+index 00000000000..6d4a7fe0300
+--- /dev/null
++++ b/tests/gc/lazy-binding/memory/04-mixed.html
+@@ -0,0 +1,86 @@
++<!DOCTYPE html>
++<html>
++<body>
++<!-- JavaScript leaves this static subtree untouched throughout the test. -->
++<div id="static-host"><div><div></div><div></div></div></div>
++<div id="js-host"></div>
++<div id="parser-host"></div>
++<script src="mb.js"></script>
++<script>
++  // Keep static markup, createElement wrappers, and parser-created stubs on the page together.
++  var runtime = window.runtime;
++  document.getElementById("static-host");
++  var jsHost = document.getElementById("js-host");
++  var parserHost = document.getElementById("parser-host");
++
++  // Warm up both allocation paths and drop returned wrappers before sampling.
++  var warm = document.createElement("div");
++  var tmp = jsHost.appendChild(warm);
++  tmp = null;
++  tmp = jsHost.removeChild(warm);
++  tmp = null;
++  parserHost.insertAdjacentHTML("beforeend", "<div></div>");
++  parserHost.innerHTML = "";
++  warm = null;
++  void jsHost.offsetWidth;
++  runtime.drain_pool_gc();
++
++  var N_JS = 50;
++  var N_PARSER = 70;
++  // Allocate arrays and snapshot records before the baseline so they count in every sample.
++  var nodes = [];
++  var base = MB.record();
++  var afterMixed = MB.record();
++  var deleted = MB.record();
++
++  var html = '<div id="parsed-root"></div>';
++  for (var i = 1; i < N_PARSER; i++) {
++    html += "<div></div>";
++  }
++
++  function collect() {
++    // Collect in the next task so GC can reclaim parser fragment bookkeeping objects.
++    runtime.drain_pool_gc();
++    MB.counts(deleted);
++
++    MB.expectRange("mixed JSObject count", N_JS + 1, N_JS + 6, MB.delta(afterMixed, base, "objects"));
++    MB.expectRange("mixed DOM stub count", N_PARSER - 2, N_PARSER + 3, MB.delta(afterMixed, base, "stubs"));
++
++    MB.expectRange("object count returns to baseline after removal", -2, 2, MB.delta(deleted, base, "objects"));
++    MB.expectRange("stub count returns to baseline after removal", -1, 1, MB.delta(deleted, base, "stubs"));
++
++    MB.finish("04-mixed");
++  }
++
++  // Take the baseline in a later task so GC can reclaim the warm-up parser fragment.
++  window.setTimeout(function () {
++    runtime.drain_pool_gc();
++    MB.counts(base);
++
++    for (var i = 0; i < N_JS; i++) {
++      var node = document.createElement("div");
++      nodes.push(node);
++      tmp = jsHost.appendChild(node);
++      tmp = null;
++    }
++    node = null;
++
++    parserHost.insertAdjacentHTML("beforeend", html);
++
++    var parsedRoot = document.getElementById("parsed-root");
++    MB.counts(afterMixed);
++
++    for (var i = 0; i < N_JS; i++) {
++      tmp = jsHost.removeChild(nodes[i]);
++      tmp = null;
++    }
++    nodes = null;
++    parsedRoot = null;
++    parserHost.innerHTML = "";
++    void jsHost.offsetWidth;
++    void parserHost.offsetWidth;
++    window.setTimeout(collect, 100);
++  }, 100);
++</script>
++</body>
++</html>
+diff --git a/tests/gc/lazy-binding/memory/05-root-object-children-stubs.html b/tests/gc/lazy-binding/memory/05-root-object-children-stubs.html
+new file mode 100644
+index 00000000000..38fc5867a31
+--- /dev/null
++++ b/tests/gc/lazy-binding/memory/05-root-object-children-stubs.html
+@@ -0,0 +1,76 @@
++<!DOCTYPE html>
++<html>
++<body>
++<div id="host"></div>
++<script src="mb.js"></script>
++<script>
++  // Access only the root wrapper and check that all of its children remain stubs.
++  var runtime = window.runtime;
++  var host = document.getElementById("host");
++
++  // Warm up the parser before measuring to account for one-time allocations.
++  host.insertAdjacentHTML("beforeend", "<div></div>");
++  host.innerHTML = "";
++  void host.offsetWidth;
++  runtime.drain_pool_gc();
++
++  var children = 64;
++  // Allocate snapshot records before the baseline.
++  var base = MB.record();
++  var parsed = MB.record();
++  var queried = MB.record();
++  var deleted = MB.record();
++
++  var html = '<div id="root">';
++  for (var i = 0; i < children; i++) {
++    html += "<div></div>";
++  }
++  html += "</div>";
++
++  var weak;
++
++  function collect() {
++    // Collect in the next task so GC can reclaim parser fragment bookkeeping objects.
++    runtime.drain_pool_gc();
++    MB.counts(deleted);
++
++    MB.expectRange("parsing creates stubs for the root and its children", children + 1, children + 6, MB.delta(parsed, base, "stubs"));
++    MB.expectRange("root and child stubs occupy 32 bytes each", (children + 1) * 32, (children + 6) * 32, MB.delta(parsed, base, "stubBytes"));
++    MB.expectRange("parsing leaves object count near baseline", -2, 2, MB.delta(parsed, base, "objects"));
++    MB.expectRange("parsing leaves object bytes near baseline", -128, 128, MB.delta(parsed, base, "objectBytes"));
++    MB.expectRange("accessing the root materializes its wrapper", 0, 2, MB.delta(queried, parsed, "objects"));
++    MB.expectRange("accessing the root adds bytes for its wrapper", 0, 128, MB.delta(queried, parsed, "objectBytes"));
++    MB.expectRange("accessing the root releases its stub", -2, 0, MB.delta(queried, parsed, "stubs"));
++    MB.expectRange("accessing the root removes bytes for its stub", -64, 0, MB.delta(queried, parsed, "stubBytes"));
++    MB.expectRange("children remain stubs when only the root is accessed", children, children + 5, MB.delta(queried, base, "stubs"));
++    MB.expectRange("object count returns to baseline after removal", -2, 2, MB.delta(deleted, base, "objects"));
++    MB.expectRange("object bytes return to baseline after removal", -128, 128, MB.delta(deleted, base, "objectBytes"));
++    MB.expectRange("stub count returns to baseline after removal", -1, 1, MB.delta(deleted, base, "stubs"));
++    MB.expectRange("stub bytes return to baseline after removal", -32, 32, MB.delta(deleted, base, "stubBytes"));
++    // Use a WeakRef to verify that the specific root wrapper was collected.
++    MB.expectTrue("the root wrapper is collected", weak.deref() === undefined);
++
++    MB.finish("05-root-object-children-stubs");
++  }
++
++  // Take the baseline in a later task so GC can reclaim the warm-up parser fragment.
++  window.setTimeout(function () {
++    runtime.drain_pool_gc();
++    MB.counts(base);
++
++    host.insertAdjacentHTML("beforeend", html);
++    MB.counts(parsed);
++
++    var root = document.getElementById("root");
++    MB.counts(queried);
++
++    // The post-deletion tolerance includes the WeakRef itself.
++    weak = new WeakRef(root);
++    root = null;
++    host.innerHTML = "";
++    void host.offsetWidth;
++    window.setTimeout(collect, 100);
++  }, 100);
++</script>
++</body>
++</html>
+diff --git a/tests/gc/lazy-binding/memory/06-createElement-very-basic.html b/tests/gc/lazy-binding/memory/06-createElement-very-basic.html
+new file mode 100644
+index 00000000000..7f2a2ffcd5b
+--- /dev/null
++++ b/tests/gc/lazy-binding/memory/06-createElement-very-basic.html
+@@ -0,0 +1,36 @@
++<html>
++    <body>
++        <div id="host"></div>
++    </body>
++    <script src="mb.js"></script>
++    <script>
++        var host = document.getElementById("host");
++        const N = 100;
++
++        // Allocate snapshot records before the baseline.
++        var nodes = [];
++        nodes.push(1) // array prototype creation will add one JSObject
++        var base = MB.record();
++        var recs = [];
++        for (var i = 0; i < N; i++) {
++            recs.push(MB.record());
++        }
++        MB.counts(base);
++
++        // Delay assertions until after sampling so console allocations do not skew object counts.
++        for (var i = 0; i < N; i++) {
++            var node = document.createElement("div");
++            MB.counts(recs[i]);
++            nodes.push(node);
++            var tmp = host.appendChild(node);
++            tmp = null;
++        }
++        node = null;
++
++        for (var i = 0; i < N; i++) {
++            MB.expect("create N elements", i + 1, MB.delta(recs[i], base, "objects"));
++            MB.expect("createElement leaves no extra JSDomStub", 0, MB.delta(recs[i], base, "stubs"));
++        }
++        MB.finish("06-createElement-very-basic");
++    </script>
++</html>
+diff --git a/tests/gc/lazy-binding/memory/07-shutdown-reclamation.html b/tests/gc/lazy-binding/memory/07-shutdown-reclamation.html
+new file mode 100644
+index 00000000000..26c1db57404
+--- /dev/null
++++ b/tests/gc/lazy-binding/memory/07-shutdown-reclamation.html
+@@ -0,0 +1,43 @@
++<!doctype html>
++<meta charset="utf-8">
++<title>Lazy binding reclamation at shutdown</title>
++<div id="host"></div>
++<script src="mb.js"></script>
++<script>
++  const runtime = window.runtime;
++  const host = document.getElementById("host");
++  const nodeCount = 256;
++
++  function populate(count) {
++    host.insertAdjacentHTML("beforeend", "<div></div>".repeat(count));
++    for (let i = 0; i < count; i++) {
++      host.appendChild(document.createElement("span"));
++    }
++  }
++
++  function clear() {
++    host.replaceChildren();
++    // Update layout so it releases references to the removed subtree.
++    void host.offsetWidth;
++  }
++
++  window.addEventListener("load", () => {
++    populate(1);
++    clear();
++    // Initialize console logging before the baseline.
++    console.log("shutdown reclamation warm-up");
++    setTimeout(() => {
++      runtime.drain_pool_gc();
++      runtime.memory_stats(); // Baseline after exercising both allocation paths.
++      populate(nodeCount);
++      runtime.memory_stats(); // Live parser stubs and materialized JSObjects.
++      clear();
++
++      // Parser bookkeeping can stay rooted until the next task.
++      setTimeout(() => {
++        runtime.drain_pool_gc();
++        MB.finish("07-shutdown-reclamation"); // finish will call runtime.memory_stats()
++      }, 100);
++    }, 100);
++  });
++</script>
+diff --git a/tests/gc/lazy-binding/memory/README.md b/tests/gc/lazy-binding/memory/README.md
+new file mode 100644
+index 00000000000..2b84a65dff0
+--- /dev/null
++++ b/tests/gc/lazy-binding/memory/README.md
+@@ -0,0 +1,43 @@
++# Lazy binding memory tests
++
++These tests cover stub creation by the parser, materialization when JavaScript accesses nodes, reclamation after subtree removal, and reclamation when closing the window destroys the runtime.
++
++## Test pages
++
++- [00-MB.counts](00-MB.counts.html) checks that repeated calls to `MB.counts()`, including samples before and after a call to `drain_pool_gc()`, produce no net increase in the `JSObject` count.
++- [01-static-rainbow](01-static-rainbow.html.in) checks that a large static DOM allocates mostly `JSDomStub` objects. The runner expands the template into static HTML under the Git-ignored `.generated/` directory. The test checks the stub count range, the ratio of stubs to JSObjects, and the structure sizes on the current 64-bit build.
++- [02-create-element](02-create-element.html) checks that each call to `document.createElement()` returns one JSObject and leaves the stub count and size near baseline. After removing the child nodes, dropping JavaScript references, flushing layout, and running GC, the test checks that both counts and sizes return to near baseline.
++- [03-parser-insertadjacenthtml](03-parser-insertadjacenthtml.html) checks that the parser creates a stub per element and that accessing the first child adds a JSObject and reduces the stub count. Each round clears the subtree, drops the reference to the queried node, and runs GC in a later task to check that counts and sizes return to near baseline.
++- [04-mixed](04-mixed.html) starts with a static subtree, then adds nodes created by JavaScript, parser-created stubs, and one parser-created node materialized by a query. The test checks both counts, then removes the dynamically added nodes and runs GC. Both counts should return to near baseline while the static subtree stays in place.
++- [05-root-object-children-stubs](05-root-object-children-stubs.html) parses a subtree and accesses only its root. The test checks the changes in both counts and byte totals and verifies that the children remain stubs. After removing the subtree and running GC, it checks that the counts return to near baseline and uses a `WeakRef` to verify that the root JSObject was reclaimed.
++- [06-createElement-very-basic](06-createElement-very-basic.html) checks the counts after each call to `createElement()`. Each new node adds one JSObject, and the JSDomStub count stays at baseline.
++- [07-shutdown-reclamation](07-shutdown-reclamation.html) creates 256 parser-created nodes and 256 JavaScript-created nodes in one container. The CSV check verifies that both counts rise by at least 256, then return to near baseline after the container is cleared, layout is flushed, and GC runs in a later task. The page also runs the same shutdown checks as the other tests.
++
++## Shutdown checks for every page
++
++When the CSV includes `runtime_id`, [check_stats.py](check_stats.py) verifies that every sample for a page has the same ID, which combines the process ID and the runtime creation sequence number. It then checks the stages in the `phase` column. The first seven pages each record one `page` sample. Page 07 records two additional samples, one before allocation and one after.
++
++- `page → before_drain` compares counts taken before `window.close()` and after runtime destruction begins, before draining the pool. The stub count may decrease by up to 4 and the JSObject count by up to 16. Both tolerances are empirical.
++- `after_drain` requires the Rust autorelease pool's `pool_count` and `pool_size` to be zero.
++- `after_shutdown_gc` requires `dom_stub_count` and `dom_stub_size` to fall by at least 90% from their positive `after_drain` values. This phase also records the JSObject count.
++- `after_force_free` requires `dom_stub_count`, `dom_stub_size`, and `obj_count` to be zero after `gc_free_all()` returns and before the runtime is freed.
++
++## Coverage and remaining gaps
++
++The suite covers all five planned creation scenarios. Page 01 covers the large static page, and pages 02–05 check reclamation after removing dynamically created nodes. Every page closes its window and checks runtime destruction.
++
++1. **Heap and pool changes during creation.** Page 01 checks object structure sizes. The CSV records `memory_used_size`, `malloc_size`, and pool metrics. The current tests assert that the pool reaches zero after the shutdown drain. Additional checks could bound overall heap size on page 01, check pool counts and bytes at key stages on pages 02–05, and check object size changes in the mixed scenario on page 04.
++2. **Reclamation after removal.** Pages 02–05 verify that counts return to near baseline after removing nodes, dropping references, and calling `drain_pool_gc()`. A separate test for automatic GC could sample after removal and before any explicit GC.
++3. **Dynamic nodes still attached at shutdown.** Pages 02–05 and 07 check what remains in the runtime after removing dynamic nodes. A test could keep a large set of dynamic nodes attached until `window.close()`. To check whether their JSObjects are reclaimed before forced cleanup, it could track those objects or check the `after_shutdown_gc` JSObject count against a validated baseline.
++4. **Sensitivity of the pre-shutdown tolerances.** Unrelated objects can affect the `page → before_drain` differences, which are limited to 4 stubs and 16 JSObjects. If normal shutdown exceeds those limits, check when the samples are taken and what happens during shutdown before adjusting the thresholds.
++
++## Running the tests and inspecting the CSV
++
++Run from the repository root. The runner uses `target/release/servoshell` by default. Use `--binary PATH` to specify a local QuickJS build.
++
++```sh
++bash tests/gc/lazy-binding/memory/run.sh -x --verbose
++bash tests/gc/lazy-binding/memory/run.sh -x --filter 07
++```
++
++[run.sh](run.sh) prints the results directory. Pass `-x` to keep the CSV and log for each page. The runner normally removes the directory on exit.
+diff --git a/tests/gc/lazy-binding/memory/check_stats.py b/tests/gc/lazy-binding/memory/check_stats.py
+new file mode 100755
+index 00000000000..cb6c9438931
+--- /dev/null
++++ b/tests/gc/lazy-binding/memory/check_stats.py
+@@ -0,0 +1,133 @@
++#!/usr/bin/env python3
++
++# This Source Code Form is subject to the terms of the Mozilla Public
++# License, v. 2.0. If a copy of the MPL was not distributed with this
++# file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++"""Check the JS_DestroyContext samples for one lazy-binding memory page."""
++
++import csv
++import sys
++
++STUB_COUNTERS = ("dom_stub_count", "dom_stub_size")
++COUNTERS = (*STUB_COUNTERS, "obj_count", "pool_count", "pool_size")
++# The current fixtures reclaim all stubs at shutdown GC. Allow some variation
++# across builds while still requiring substantial reclamation on every page.
++MIN_STUB_GC_DROP_PERCENT = 90
++# Closing the window can release a few transient DOM stubs and JSObjects.
++# The fixture's live DOM and wrappers are still counted before JS_FreeRuntime.
++MAX_SHUTDOWN_DROP = {"dom_stub_count": 4, "obj_count": 16}
++OBJECT_COUNTERS = tuple(MAX_SHUTDOWN_DROP)
++RECLAMATION_PAGE = "07-shutdown-reclamation"
++NODE_COUNT = 256  # Keep in sync with 07-shutdown-reclamation.html.
++
++
++def read_samples(path):
++    with open(path, newline="", encoding="utf-8") as stats_file:
++        reader = csv.DictReader(stats_file, strict=True)
++        if reader.fieldnames is None or not {"phase", *COUNTERS}.issubset(reader.fieldnames):
++            raise ValueError("missing shutdown counter columns")
++        has_runtime_id = "runtime_id" in reader.fieldnames
++        samples = []
++        runtime_ids = set()
++        for row in reader:
++            if None in row or any(value is None for value in row.values()):
++                raise ValueError(f"wrong number of columns on CSV line {reader.line_num}")
++            sample = {counter: int(row[counter]) for counter in COUNTERS}
++            if any(value < 0 for value in sample.values()):
++                raise ValueError(f"negative counter on CSV line {reader.line_num}")
++            if has_runtime_id:
++                runtime_ids.add(row["runtime_id"])
++            samples.append((row["phase"], sample))
++        if has_runtime_id and (len(runtime_ids) != 1 or "" in runtime_ids):
++            raise ValueError("expected one nonempty runtime ID for all samples")
++    return samples
++
++
++def check_shutdown(page, samples):
++    page_samples = ["page"] * (3 if page == RECLAMATION_PAGE else 1)
++    expected_phases = page_samples + [
++        "before_drain",
++        "after_drain",
++        "after_shutdown_gc",
++        "after_force_free",
++    ]
++    phases = [phase for phase, _ in samples]
++    if phases != expected_phases:
++        raise ValueError(f"expected CSV phases {expected_phases}, got {phases}")
++
++    samples = [sample for _, sample in samples]
++    closing, before, after_drain, after_gc, after_force_free = samples[-5:]
++    print("shutdown memory stats (page -> before drain -> after drain -> after GC -> after force free)")
++    for counter in COUNTERS:
++        counts = (sample[counter] for sample in (closing, before, after_drain, after_gc, after_force_free))
++        print(f"  {counter}: " + " -> ".join(map(str, counts)))
++
++    # Each page has already asserted its expected live heap in-page. Use its
++    # own closing counts to check the live teardown sample without fixing the
++    # absolute number of QuickJS and Servo objects across builds.
++    for counter, max_drop in MAX_SHUTDOWN_DROP.items():
++        maximum = closing[counter]
++        minimum = max(0, maximum - max_drop)
++        actual = before[counter]
++        if not minimum <= actual <= maximum:
++            raise ValueError(f"{counter} before drain: expected [{minimum}, {maximum}], got {actual}")
++
++    for counter in ("pool_count", "pool_size"):
++        if after_drain[counter] != 0:
++            raise ValueError(f"{counter} after drain: expected 0, got {after_drain[counter]}")
++
++    for counter in STUB_COUNTERS:
++        initial = after_drain[counter]
++        remaining = after_gc[counter]
++        if initial == 0:
++            raise ValueError(f"{counter} after drain: expected a positive baseline for shutdown GC")
++        limit = initial * (100 - MIN_STUB_GC_DROP_PERCENT) // 100
++        if remaining > limit:
++            raise ValueError(
++                f"{counter} after shutdown GC: expected at least {MIN_STUB_GC_DROP_PERCENT}% "
++                f"reduction from {initial} (at most {limit} remaining), got {remaining}"
++            )
++
++    for counter in (*STUB_COUNTERS, "obj_count"):
++        if after_force_free[counter] != 0:
++            raise ValueError(
++                f"{counter} after force free: expected 0, got {after_force_free[counter]}"
++            )
++
++    if page == RECLAMATION_PAGE:
++        check_reclamation(samples[0], samples[1], before)
++
++
++def check_reclamation(baseline, loaded, before):
++    # Allow incidental bookkeeping such as parser fragments and console logging.
++    allowances = {"dom_stub_count": 2, "obj_count": 8}
++    for counter in OBJECT_COUNTERS:
++        print(
++            f"  {counter} (baseline -> loaded -> before drain): "
++            f"{baseline[counter]} -> {loaded[counter]} -> {before[counter]}"
++        )
++    for counter in OBJECT_COUNTERS:
++        if loaded[counter] - baseline[counter] < NODE_COUNT:
++            raise ValueError(f"{counter} did not grow by at least {NODE_COUNT}")
++        limit = baseline[counter] + allowances[counter]
++        if before[counter] > limit:
++            raise ValueError(f"{counter} before shutdown drain exceeds baseline limit {limit}")
++
++
++def main():
++    if len(sys.argv) != 3:
++        print("usage: check_stats.py <page-name> <csv>", file=sys.stderr)
++        return 2
++
++    try:
++        page, path = sys.argv[1:]
++        check_shutdown(page, read_samples(path))
++    except (OSError, csv.Error, ValueError) as error:
++        print(f"[FAIL] shutdown memory stats: {error}", file=sys.stderr)
++        return 1
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tests/gc/lazy-binding/memory/mb.js b/tests/gc/lazy-binding/memory/mb.js
+new file mode 100644
+index 00000000000..e5fcc6fcc2b
+--- /dev/null
++++ b/tests/gc/lazy-binding/memory/mb.js
+@@ -0,0 +1,148 @@
++// Shared helpers for the lazy-binding memory tests in this directory.
++//
++// Every page loads this file with `<script src="mb.js"></script>`. It must not
++// touch `document` or any other DOM object: the pages measure what the parser,
++// `createElement` and `insertAdjacentHTML` allocate, so loading the helpers has
++// to leave the engine untouched.
++//
++// The pages read the engine counters directly and assert on them here:
++//
++//   var before = MB.record();   // allocate every record before the baseline
++//   MB.counts(before);          // fill it: { objects, objectBytes, stubs, stubBytes }
++//
++// All four counters come from one `runtime.memory_usage()` call, which returns
++// `[objects, objectBytes, stubs, stubBytes]` from a single
++// `JS_ComputeMemoryUsage` heap walk: one `sizeof(JSObject)` per live object
++// (64 bytes on 64-bit) and one 32-byte `JSDomStub` per stub.
++//
++// Two rules keep the snapshots comparable:
++//
++//   1. Allocate the `record()` objects (and any array the page keeps nodes in)
++//      *before* the baseline snapshot. A snapshot record is a JSObject of its
++//      own, so a record allocated after the baseline shows up in later counts.
++//   2. Take every `counts()` snapshot a page needs *before* calling an
++//      assertion. `expect*` prints through `console.log`, and console logging
++//      itself allocates objects that stay alive, so a snapshot taken after a
++//      log is off by a small constant (about 20 objects in a page that logs
++//      between two snapshots).
++
++var MB = (function () {
++  var checks = 0;
++  var failures = 0;
++
++  // A snapshot record: a plain object with one slot per counter. Create one per
++  // measurement point, all of them before the baseline (see the note above).
++  function record() {
++    return { objects: 0, objectBytes: 0, stubs: 0, stubBytes: 0 };
++  }
++
++  // Fill `out` with the engine counters and return it.
++  //
++  // One `memory_usage()` call covers all four counters with a single heap walk;
++  // calling `obj_count()`/`obj_size()`/`dom_stub_count()`/`dom_stub_size()`
++  // separately would walk the whole GC object list four times. The returned
++  // array is counted *before* it is allocated, and it is released as soon as
++  // this function returns (QuickJS frees by reference count), so it does not
++  // perturb the next snapshot.
++  //
++  // It fills a record the page already allocated rather than returning a new
++  // object or array: a returned container would itself be a live JSObject, so
++  // every retained snapshot would add 1 to the `obj_count` the next snapshot
++  // sees, and the exact deltas the pages assert on would be off by one per
++  // snapshot.
++  function counts(out) {
++    var usage = window.runtime.memory_usage();
++    out.objects = usage[0];
++    out.objectBytes = usage[1];
++    out.stubs = usage[2];
++    out.stubBytes = usage[3];
++    return out;
++  }
++
++  // The difference `after[field] - before[field]`.
++  function delta(after, before, field) {
++    return after[field] - before[field];
++  }
++
++  // Assert that `actual === expected`.
++  function expect(name, expected, actual) {
++    checks++;
++    var ok = expected === actual;
++    if (!ok) {
++      failures++;
++    }
++    console.log(
++      (ok ? "[PASS] " : "[FAIL] ") +
++        name +
++        " (expected " +
++        expected +
++        ", got " +
++        actual +
++        ")"
++    );
++  }
++
++  function expectTrue(name, value) {
++    checks++;
++    var ok = value === true;
++    if (!ok) {
++      failures++;
++    }
++    console.log((ok ? "[PASS] " : "[FAIL] ") + name + " (got " + value + ")");
++  }
++
++  // Assert `min <= actual <= max`, for counts whose exact value depends on
++  // parser-internal fragment bookkeeping.
++  function expectRange(name, min, max, actual) {
++    checks++;
++    var ok = actual >= min && actual <= max;
++    if (!ok) {
++      failures++;
++    }
++    console.log(
++      (ok ? "[PASS] " : "[FAIL] ") +
++        name +
++        " (expected [" +
++        min +
++        ", " +
++        max +
++        "], got " +
++        actual +
++        ")"
++    );
++  }
++
++  // Print the per-page summary the runner greps for, then exit. A page that
++  // throws before reaching here produces no summary and is reported as failed.
++  function finish(name) {
++    console.log(
++      (failures === 0 ? "[PASS] " : "[FAIL] ") +
++        name +
++        " (" +
++        checks +
++        " checks, " +
++        failures +
++        " failures)"
++    );
++    // Record the live counts after the assertions have logged their results.
++    // The runner compares the shutdown rows against this page's own counts.
++    window.runtime.memory_stats();
++    window.close();
++  }
++
++  window.addEventListener("error", function (event) {
++    checks++;
++    failures++;
++    console.log("[FAIL] uncaught error: " + (event.message || "unknown"));
++  });
++
++  return {
++    record: record,
++    counts: counts,
++    delta: delta,
++    expect: expect,
++    expectTrue: expectTrue,
++    expectRange: expectRange,
++    finish: finish
++  };
++})();
+diff --git a/tests/gc/lazy-binding/memory/run.sh b/tests/gc/lazy-binding/memory/run.sh
+new file mode 100755
+index 00000000000..4275c17a800
+--- /dev/null
++++ b/tests/gc/lazy-binding/memory/run.sh
+@@ -0,0 +1,132 @@
++#!/usr/bin/env bash
++
++# This Source Code Form is subject to the terms of the Mozilla Public
++# License, v. 2.0. If a copy of the MPL was not distributed with this
++# file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++# Check lazy-binding memory counts using in-page assertions and
++# per-process CSV samples from JS_DestroyContext.
++#
++# Usage:
++#   run.sh [--binary PATH] [--filter STR] [--timeout SECS] [--verbose] [-x]
++#   -x  Keep the temporary directory with CSVs and logs.
++
++set -o errexit
++set -o nounset
++set -o pipefail
++
++SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
++REPO_ROOT=$(cd "${SCRIPT_DIR}/../../../.." && pwd)
++PREF_FILE="${REPO_ROOT}/resources/wpt-prefs.json"
++
++BINARY="${REPO_ROOT}/target/release/servoshell"
++FILTER=""
++TIMEOUT_SECS=60
++VERBOSE=0
++KEEP_TMPDIR=0
++
++usage() {
++  sed -n '7,12p' "$0" | sed -e 's/^# \{0,1\}//' | sed '/./!d'
++}
++
++while [[ $# -gt 0 ]]; do
++  case "$1" in
++    --binary) BINARY=${2:?--binary needs a path}; shift 2 ;;
++    --binary=*) BINARY=${1#*=}; shift ;;
++    --filter) FILTER=${2:?--filter needs a string}; shift 2 ;;
++    --filter=*) FILTER=${1#*=}; shift ;;
++    --timeout) TIMEOUT_SECS=${2:?--timeout needs seconds}; shift 2 ;;
++    --timeout=*) TIMEOUT_SECS=${1#*=}; shift ;;
++    --verbose|-v) VERBOSE=1; shift ;;
++    -x) KEEP_TMPDIR=1; shift ;;
++    -h|--help) usage; exit 0 ;;
++    *) echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
++  esac
++done
++
++[[ "${BINARY}" = /* ]] || BINARY="${REPO_ROOT}/${BINARY}"
++if [[ ! -x "${BINARY}" ]]; then
++  echo "error: ${BINARY} is not executable" >&2
++  exit 2
++fi
++if [[ ! -f "${PREF_FILE}" ]]; then
++  echo "error: ${PREF_FILE} is missing" >&2
++  exit 2
++fi
++
++pages=("${SCRIPT_DIR}"/*.html)
++generated_dir="${SCRIPT_DIR}/.generated"
++mkdir -p "${generated_dir}"
++tmpdir=$(mktemp -d "${generated_dir}/run.XXXXXXXX")
++echo "Temporary results directory: ${tmpdir}"
++if [[ ${KEEP_TMPDIR} -eq 0 ]]; then
++  trap 'rm -rf "${tmpdir}"' EXIT
++fi
++
++# Expand the seven nested divs 17,280 times before loading the static page.
++rainbow="${tmpdir}/01-static-rainbow.html"
++ln -s "${SCRIPT_DIR}/mb.js" "${tmpdir}/mb.js"
++awk '
++  /^    <div class="a">/ {
++    for (i = 0; i < 17280; i++) print
++    next
++  }
++  { print }
++' "${SCRIPT_DIR}/01-static-rainbow.html.in" >"${rainbow}"
++pages=("${pages[0]}" "${rainbow}" "${pages[@]:1}")
++
++total=0
++failed=0
++skipped=0
++
++for page in "${pages[@]}"; do
++  name=$(basename "${page}")
++  base=${name%.html}
++  if [[ -n "${FILTER}" && "${name}" != *"${FILTER}"* ]]; then
++    skipped=$((skipped + 1))
++    continue
++  fi
++  total=$((total + 1))
++
++  log=${tmpdir}/${base}.log
++  csv=${tmpdir}/${base}.csv
++  status=0
++  timeout --kill-after=5 "${TIMEOUT_SECS}s" \
++    env SERVO_LAZY_BINDING_STATS=1 SERVO_MEMORY_STATS_PATH="${csv}" \
++    "${BINARY}" -z \
++    --prefs-file "${PREF_FILE}" "file://${page}" \
++    >"${log}" 2>&1 || status=$?
++
++  failures=$(grep -c '^\[FAIL\] ' "${log}" 2>/dev/null || true)
++  summary=$(grep -c "^\[PASS\] ${base} " "${log}" 2>/dev/null || true)
++
++  page_failed=0
++  if [[ ${status} -eq 124 || ${status} -eq 137 ]]; then
++    echo "[FAIL] ${name} (timed out after ${TIMEOUT_SECS}s)"
++    page_failed=1
++  elif [[ ${status} -ne 0 || ${failures} -ne 0 || ${summary} -eq 0 ]]; then
++    echo "[FAIL] ${name} (exit ${status}, ${failures} failed checks, ${summary} summaries)"
++    page_failed=1
++  elif python3 "${SCRIPT_DIR}/check_stats.py" "${base}" "${csv}" >>"${log}" 2>&1; then
++    echo "[PASS] ${name}"
++  else
++    echo "[FAIL] ${name} (shutdown memory stats)"
++    page_failed=1
++  fi
++
++  if [[ ${page_failed} -ne 0 ]]; then
++    failed=$((failed + 1))
++  fi
++
++  if [[ ${VERBOSE} -eq 1 || ${page_failed} -ne 0 ]]; then
++    sed 's/^/    /' "${log}"
++  fi
++done
++
++passed=$((total - failed))
++if [[ ${skipped} -gt 0 ]]; then
++  echo "lazy-binding memory: ${passed}/${total} pages passed (${skipped} skipped by --filter)"
++else
++  echo "lazy-binding memory: ${passed}/${total} pages passed"
++fi
++[[ ${failed} -eq 0 ]]
+diff --git a/tests/gc/lazy-binding/run.sh b/tests/gc/lazy-binding/run.sh
+new file mode 100755
+index 00000000000..9380e303aab
+--- /dev/null
++++ b/tests/gc/lazy-binding/run.sh
+@@ -0,0 +1,35 @@
++#!/usr/bin/env bash
++
++# This Source Code Form is subject to the terms of the Mozilla Public
++# License, v. 2.0. If a copy of the MPL was not distributed with this
++# file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++# Compatibility entry point for all assertion-based lazy-binding suites.
++#
++# Prefer functional/run.sh for normal materialization regressions,
++# runtime/run.sh when testing the window.runtime helper itself, and
++# memory/run.sh for JSObject/DOM-stub/autorelease-pool memory analysis.
++#
++# Usage:
++#   run.sh [--binary PATH] [--filter STR] [--timeout SECS] [--verbose]
++
++set -o errexit
++set -o nounset
++set -o pipefail
++
++SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
++
++usage() {
++  sed -n '7,13p' "$0" | sed -e 's/^# \{0,1\}//' | sed '/./!d'
++}
++
++if [[ ${1:-} == -h || ${1:-} == --help ]]; then
++  usage
++  exit 0
++fi
++
++status=0
++"${SCRIPT_DIR}/functional/run.sh" "$@" || status=$?
++"${SCRIPT_DIR}/runtime/run.sh" "$@" || status=$?
++"${SCRIPT_DIR}/memory/run.sh" "$@" || status=$?
++exit "${status}"

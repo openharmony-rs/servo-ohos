@@ -1,0 +1,317 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Qingwei Li <lqw332664203@mail.ustc.edu.cn>
+Date: Wed, 9 Dec 2026 17:03:04 +0800
+Subject: [PATCH] script_bindings: Reuse DOM stub data during materialization
+
+Reuse the existing opaque data and transfer reflector references after property initialization. Pin the fetchable QuickJS revision with the corresponding implementation and update the memory benchmark expectations.
+
+Validation: Test by building ServoShell with QuickJS lazy binding and running the lazy-binding and DOM reclamation suites.
+AI-assisted: Codex implemented the source change and synchronized it onto the consolidated stack.
+Signed-off-by: Qingwei Li <lqw332664203@mail.ustc.edu.cn>
+---
+ components/script_bindings/codegen/codegen.py | 11 ----
+ components/script_bindings/conversions.rs     | 22 -------
+ .../script_bindings/quickjs_runtime_helper.rs |  8 +--
+ components/script_bindings/reflector.rs       | 59 +++++--------------
+ support/quickjs/cargo-config.toml             |  2 +-
+ .../memory/01-static-rainbow.html.in          |  2 +-
+ .../memory/03-parser-insertadjacenthtml.html  |  2 +-
+ .../memory/05-root-object-children-stubs.html |  2 +-
+ tests/gc/lazy-binding/memory/README.md        | 10 +++-
+ tests/gc/lazy-binding/memory/mb.js            |  3 +-
+ 10 files changed, 33 insertions(+), 88 deletions(-)
+
+diff --git a/components/script_bindings/codegen/codegen.py b/components/script_bindings/codegen/codegen.py
+index 20fe89d3b46..dd4d0e01397 100644
+--- a/components/script_bindings/codegen/codegen.py
++++ b/components/script_bindings/codegen/codegen.py
+@@ -7327,17 +7327,6 @@ def finalizeHook(descriptor: Descriptor, hookName: str, context: str) -> str:
+                 slotIndex=memberReservedSlot(m, descriptor),
+             ))
+ 
+-    # QuickJS: a never-materialized `JSDomStub` has no reserved slots, so the observable-array
+-    # cleanup must not touch it (it cannot own observable proxies either). The release below must
+-    # still run: it is what finalizes the DOM node for a stub.
+-    if cleanup:
+-        cleanup = ["\n".join([
+-            "// QuickJS: `JSDomStub`s have no reserved slots and no observable proxies.",
+-            "if !crate::conversions::is_dom_stub(obj) {",
+-            *cleanup,
+-            "}",
+-        ])]
+-
+     if descriptor.isGlobal():
+         release = "finalize_global(obj, this);"
+     elif descriptor.weakReferenceable:
+diff --git a/components/script_bindings/conversions.rs b/components/script_bindings/conversions.rs
+index 9c52cf0ac00..da6b0f0220f 100644
+--- a/components/script_bindings/conversions.rs
++++ b/components/script_bindings/conversions.rs
+@@ -251,33 +251,11 @@ pub unsafe fn is_dom_proxy(obj: *mut JSObject) -> bool {
+ // globals and non-globals.
+ pub const DOM_OBJECT_SLOT: u32 = 0;
+ 
+-/// Whether `obj` is a `JSDomStub`, i.e. not yet materialized into a real `JSObject`.
+-///
+-/// Always false when lazy binding is disabled.
+-#[inline]
+-pub unsafe fn is_dom_stub(obj: *mut JSObject) -> bool {
+-    #[cfg(all(feature = "js-quickjs", feature = "lazy-binding"))]
+-    {
+-        unsafe { js::quickjs::JS_IsDomStub(obj) }
+-    }
+-    #[cfg(not(all(feature = "js-quickjs", feature = "lazy-binding")))]
+-    {
+-        let _ = obj;
+-        false
+-    }
+-}
+-
+ /// Get the private pointer of a DOM object from a given reflector.
+ ///
+ /// # Safety
+ /// obj must point to a valid non-null JS object.
+ pub unsafe fn private_from_object(obj: *mut JSObject) -> *const libc::c_void {
+-    #[cfg(all(feature = "js-quickjs", feature = "lazy-binding"))]
+-    if unsafe { is_dom_stub(obj) } {
+-        // A `JSDomStub` is not a `JSObject`: it stores the DOM node directly.
+-        return unsafe { js::quickjs::JS_GetDomStubDomPtr(obj) };
+-    }
+-
+     let mut value = UndefinedValue();
+     unsafe {
+         if is_dom_object(obj) {
+diff --git a/components/script_bindings/quickjs_runtime_helper.rs b/components/script_bindings/quickjs_runtime_helper.rs
+index c976777d0c1..53f765ef394 100644
+--- a/components/script_bindings/quickjs_runtime_helper.rs
++++ b/components/script_bindings/quickjs_runtime_helper.rs
+@@ -14,7 +14,7 @@
+ //! runtime.materialize_calls(); // calls to `materialize_if_needed`, including no-ops
+ //! runtime.reset_materialize_stats();
+ //! runtime.dom_stub_count();    // live DOM stubs on this script thread
+-//! runtime.dom_stub_size();     // bytes those stubs occupy (32B each, the stub itself)
++//! runtime.dom_stub_size();     // bytes those stubs occupy (40B each on the current 64-bit build)
+ //! runtime.obj_count();         // live JSObjects on this script thread
+ //! runtime.obj_size();          // bytes those objects occupy (the JSObject itself, 64B each)
+ //! runtime.memory_usage();      // [objCount, objSize, domStubCount, domStubSize] in one heap walk
+@@ -131,7 +131,7 @@ unsafe extern "C" fn dom_stub_count(_cx: *mut RawJSContext, argc: u32, vp: *mut
+     true
+ }
+ 
+-/// Bytes occupied by the DOM stubs alive on this script thread: 32 bytes each on 64-bit, i.e.
++/// Bytes occupied by the DOM stubs alive on this script thread: 40 bytes each on the current 64-bit build, i.e.
+ /// `sizeof(JSDomStub)`. Allocator block headers are not included; use `memory_stats()`'s
+ /// `malloc_size` column for the allocator's view.
+ #[expect(unsafe_code)]
+@@ -178,8 +178,8 @@ unsafe extern "C" fn obj_size(_cx: *mut RawJSContext, argc: u32, vp: *mut JSVal)
+ /// ```
+ ///
+ /// The values are the same ones `obj_count()`, `obj_size()`, `dom_stub_count()` and
+-/// `dom_stub_size()` return, but those four each walk the engine's whole GC object list, while
+-/// this function reads all of them from a single walk. `objSize` counts one `sizeof(JSObject)`
++/// `dom_stub_size()` return. With stub support enabled, each individual query scans the heap,
++/// while this function reads all four values from a single walk. `objSize` counts one `sizeof(JSObject)`
+ /// per object and `stubSize` one `sizeof(JSDomStub)` per stub; property slots, shapes, strings
+ /// and allocator overhead are excluded (`memory_stats()` records those).
+ #[expect(unsafe_code)]
+diff --git a/components/script_bindings/reflector.rs b/components/script_bindings/reflector.rs
+index e3ced10d930..65a18e99964 100644
+--- a/components/script_bindings/reflector.rs
++++ b/components/script_bindings/reflector.rs
+@@ -11,26 +11,19 @@ use std::rc::Rc;
+ 
+ use js::context::JSContext;
+ #[cfg(all(feature = "js-quickjs", feature = "lazy-binding"))]
+-use js::jsapi::JS_SetReservedSlot;
++use js::jsapi::JSAutoRealm;
+ use js::jsapi::{AddAssociatedMemory, Heap, JSObject, MemoryUse, RemoveAssociatedMemory};
+ #[cfg(all(feature = "js-quickjs", feature = "lazy-binding"))]
+-use js::jsapi::{JSAutoRealm, JSClass};
+-#[cfg(all(feature = "js-quickjs", feature = "lazy-binding"))]
+-use js::jsval::{PrivateValue, UndefinedValue};
++use js::jsval::UndefinedValue;
+ #[cfg(all(feature = "js-quickjs", feature = "lazy-binding"))]
+ use js::quickjs::{
+-    JS_GetDomStubDomPtr, JS_GetDomStubInfo, JS_GetDomStubPoolRefCount, JS_GetDomStubRefCount,
+-    JS_IsDomStub, JS_UnbindDomStub,
++    JS_GetDomStubInfo, JS_IsDomStub, new_dom_object_for_stub, transfer_dom_stub_data,
+ };
+ #[cfg(all(feature = "js-quickjs", feature = "lazy-binding"))]
+-use js::rust::wrappers2::{
+-    JS_InitializePropertiesFromCompatibleNativeObject, JS_NewObjectWithGivenProto,
+-};
++use js::rust::wrappers2::JS_InitializePropertiesFromCompatibleNativeObject;
+ use js::rust::{HandleObject, MutableHandleObject};
+ use malloc_size_of_derive::MallocSizeOf;
+ 
+-#[cfg(all(feature = "js-quickjs", feature = "lazy-binding"))]
+-use crate::conversions::DOM_OBJECT_SLOT;
+ use crate::conversions::DerivedFrom;
+ #[cfg(all(feature = "js-quickjs", feature = "lazy-binding"))]
+ use crate::import::module::JS_GetReservedSlot;
+@@ -287,11 +280,7 @@ impl<T> Reflector<T> {
+     #[cfg(all(feature = "js-quickjs", feature = "lazy-binding"))]
+     unsafe fn materialize_dom_stub(&self, stub: *mut JSObject) {
+         unsafe {
+-            let dom_ptr = JS_GetDomStubDomPtr(stub);
+-            assert!(!dom_ptr.is_null(), "JSDomStub without a DOM object");
+-
+-            // Read the realm's global and shim context before unbinding the stub:
+-            // `JS_UnbindDomStub` clears the realm and releases the stub's reference to it.
++            // Both the canonical prototype and the real object belong to the stub's realm.
+             let mut scope: *mut JSObject = std::ptr::null_mut();
+             let mut raw_cx: *mut js::jsapi::JSContext = std::ptr::null_mut();
+             JS_GetDomStubInfo(stub, &mut scope, &mut raw_cx);
+@@ -305,8 +294,6 @@ impl<T> Reflector<T> {
+                 !dom_js_class.is_null(),
+                 "JSDomStub without an interface class"
+             );
+-            // `DOMJSClass::base` is its first field, so this pointer also names the `JSClass`.
+-            let class = dom_js_class as *const JSClass;
+             let dom_class = &(*dom_js_class).dom_class;
+ 
+             // Recover the shim context from the stub's realm, which the stub keeps alive, rather
+@@ -332,31 +319,15 @@ impl<T> Reflector<T> {
+             );
+             assert!(!canonical_proto.is_null());
+ 
+-            // Bind to a real JSObject, carrying over the stub's non-pool references. The pool
+-            // entries that keep the stub alive are dropped by a later drain; only `k - m`
+-            // references belong to Rust or JS. The new object's initial count is itself adopted
+-            // into the pool and will be released by that drain, so retain all `k - m` transferred
+-            // references without adding pool entries.
+-            let ref_count = JS_GetDomStubRefCount(stub);
+-            let pool_ref_count = JS_GetDomStubPoolRefCount(stub);
+-            assert!(
+-                pool_ref_count <= ref_count as u32,
+-                "JSDomStub pool has more references than the object"
+-            );
+-            let transferred_ref_count = ref_count - pool_ref_count as i32;
+-            assert!(
+-                transferred_ref_count >= 1,
+-                "materializing a JSDomStub with no non-pool reference"
+-            );
+-            let proto = canonical_proto.get();
+-            rval.set(JS_NewObjectWithGivenProto(
++            // Leave the opaque slot empty until property initialization succeeds. Until
++            // then the stub remains responsible for tracing and finalizing the node.
++            rval.set(new_dom_object_for_stub(
+                 cx,
+-                class,
+-                HandleObject::from_marked_location(&proto),
++                stub,
++                &(*dom_js_class).base,
++                canonical_proto.get(),
+             ));
+             assert!(!rval.is_null());
+-            js::quickjs::retain_object_count(rval.get(), transferred_ref_count as u32);
+-            JS_SetReservedSlot(rval.get(), DOM_OBJECT_SLOT, &PrivateValue(dom_ptr));
+ 
+             // Copy the legacy unforgeable properties, which the interface defines on its holder,
+             // onto the instance.
+@@ -376,11 +347,9 @@ impl<T> Reflector<T> {
+                 ));
+             }
+ 
+-            // The new object holds its own realm reference (`ObjectData::new`): only now is it
+-            // safe to detach the stub's node and drop the stub's reference to the realm. The
+-            // stub must no longer finalize the node before its non-pool references are released.
+-            JS_UnbindDomStub(cx, stub);
+-            js::quickjs::release_dom_stub_count(stub, transferred_ref_count as u32);
++            // Allocation and property initialization can trigger GC and release Rust
++            // references to the node. Move the count together with the opaque data now.
++            transfer_dom_stub_data(stub, rval.get());
+             self.rebind_jsobject(rval.get());
+         }
+     }
+diff --git a/support/quickjs/cargo-config.toml b/support/quickjs/cargo-config.toml
+index e521aff0c12..19d64b5cded 100644
+--- a/support/quickjs/cargo-config.toml
++++ b/support/quickjs/cargo-config.toml
+@@ -10,4 +10,4 @@
+ SERVO_QUICKJS_DEBUGGER = "1"
+ 
+ [patch.crates-io]
+-mozjs = { git = "https://github.com/openharmony-rs/servo-quickjs.git", rev = "8d982f5dde4a49ba1ffba69427b8347c8c9f8a25" }
++mozjs = { git = "https://github.com/openharmony-rs/servo-quickjs.git", rev = "17f44f0a943ac4f58616a593c9c59c3b3866d092" }
+diff --git a/tests/gc/lazy-binding/memory/01-static-rainbow.html.in b/tests/gc/lazy-binding/memory/01-static-rainbow.html.in
+index 27f18bc6a3b..dd37cbd2eb2 100644
+--- a/tests/gc/lazy-binding/memory/01-static-rainbow.html.in
++++ b/tests/gc/lazy-binding/memory/01-static-rainbow.html.in
+@@ -26,7 +26,7 @@
+       MB.expectRange("one stub per static element", 120960, 140000, snapshot.stubs);
+       console.info("JSObject count:", snapshot.objects);
+       MB.expectTrue("DOM stub count exceeds 50 times the JSObject count", snapshot.objects * 50 < snapshot.stubs);
+-      MB.expect("32 bytes per stub", snapshot.stubs * 32, snapshot.stubBytes);
++      MB.expect("stub bytes match the stub count", snapshot.stubs * MB.stubSize, snapshot.stubBytes);
+       MB.expect("64 bytes per JSObject", snapshot.objects * 64, snapshot.objectBytes);
+       MB.finish("01-static-rainbow");
+     </script>
+diff --git a/tests/gc/lazy-binding/memory/03-parser-insertadjacenthtml.html b/tests/gc/lazy-binding/memory/03-parser-insertadjacenthtml.html
+index 82f06749d0d..5d6ef8fdcba 100644
+--- a/tests/gc/lazy-binding/memory/03-parser-insertadjacenthtml.html
++++ b/tests/gc/lazy-binding/memory/03-parser-insertadjacenthtml.html
+@@ -67,7 +67,7 @@
+     }
+ 
+     MB.expectRange("the parser creates one stub per element", N, N + 5, MB.delta(inserted, base, "stubs")); // N+2
+-    MB.expectRange("stub bytes grow with the stub count", N * 32, (N + 5) * 32, MB.delta(inserted, base, "stubBytes"));
++    MB.expectRange("stub bytes grow with the stub count", N * MB.stubSize, (N + 5) * MB.stubSize, MB.delta(inserted, base, "stubBytes"));
+     MB.expectRange("parsing adds only fragment bookkeeping objects", -1, 3, MB.delta(inserted, base, "objects"));
+     MB.expectRange("parsing leaves object bytes near baseline", -128, 128, MB.delta(inserted, base, "objectBytes"));
+     MB.expectRange("accessing one parsed node materializes one JSObject", 1, 1, MB.delta(queried, inserted, "objects"));
+diff --git a/tests/gc/lazy-binding/memory/05-root-object-children-stubs.html b/tests/gc/lazy-binding/memory/05-root-object-children-stubs.html
+index 38fc5867a31..c3b4c5eebe4 100644
+--- a/tests/gc/lazy-binding/memory/05-root-object-children-stubs.html
++++ b/tests/gc/lazy-binding/memory/05-root-object-children-stubs.html
+@@ -35,7 +35,7 @@
+     MB.counts(deleted);
+ 
+     MB.expectRange("parsing creates stubs for the root and its children", children + 1, children + 6, MB.delta(parsed, base, "stubs"));
+-    MB.expectRange("root and child stubs occupy 32 bytes each", (children + 1) * 32, (children + 6) * 32, MB.delta(parsed, base, "stubBytes"));
++    MB.expectRange("root and child stub bytes match the stub count", (children + 1) * MB.stubSize, (children + 6) * MB.stubSize, MB.delta(parsed, base, "stubBytes"));
+     MB.expectRange("parsing leaves object count near baseline", -2, 2, MB.delta(parsed, base, "objects"));
+     MB.expectRange("parsing leaves object bytes near baseline", -128, 128, MB.delta(parsed, base, "objectBytes"));
+     MB.expectRange("accessing the root materializes its wrapper", 0, 2, MB.delta(queried, parsed, "objects"));
+diff --git a/tests/gc/lazy-binding/memory/README.md b/tests/gc/lazy-binding/memory/README.md
+index 2b84a65dff0..b6363dddd06 100644
+--- a/tests/gc/lazy-binding/memory/README.md
++++ b/tests/gc/lazy-binding/memory/README.md
+@@ -33,7 +33,15 @@ The suite covers all five planned creation scenarios. Page 01 covers the large s
+ 
+ ## Running the tests and inspecting the CSV
+ 
+-Run from the repository root. The runner uses `target/release/servoshell` by default. Use `--binary PATH` to specify a local QuickJS build.
++Run from the repository root with a QuickJS build that enables stub allocation. The runner
++uses `target/release/servoshell` by default. Use `--binary PATH` to specify another build.
++
++```sh
++./mach build --release --js-engine quickjs --features alloc_stub,js/lazy-binding
++```
++
++On the current 64-bit build, the engine counts 48 bytes per `JSDomStub` and
++64 bytes per `JSObject`. These sizes exclude allocation headers, Rust `ObjectData`, and reserved slot storage.
+ 
+ ```sh
+ bash tests/gc/lazy-binding/memory/run.sh -x --verbose
+diff --git a/tests/gc/lazy-binding/memory/mb.js b/tests/gc/lazy-binding/memory/mb.js
+index e5fcc6fcc2b..d029eb1b673 100644
+--- a/tests/gc/lazy-binding/memory/mb.js
++++ b/tests/gc/lazy-binding/memory/mb.js
+@@ -13,7 +13,7 @@
+ // All four counters come from one `runtime.memory_usage()` call, which returns
+ // `[objects, objectBytes, stubs, stubBytes]` from a single
+ // `JS_ComputeMemoryUsage` heap walk: one `sizeof(JSObject)` per live object
+-// (64 bytes on 64-bit) and one 32-byte `JSDomStub` per stub.
++// (64 bytes on 64-bit) and one `sizeof(JSDomStub)` per stub (48 bytes).
+ //
+ // Two rules keep the snapshots comparable:
+ //
+@@ -137,6 +137,7 @@ var MB = (function () {
+   });
+ 
+   return {
++    stubSize: 48,
+     record: record,
+     counts: counts,
+     delta: delta,
