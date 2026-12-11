@@ -187,6 +187,8 @@ those scripts (they need network access). `check_stack.py` runs each with
 161. `quickjs: Pin the rebased lazy-binding shim` — C · CI · watch: components/script_bindings/Cargo.toml python/servo/build_commands.py
 162. `ci: Run the QuickJS lazy-binding regression suite` — C · CI · watch: .github/workflows/dispatch-workflow.yml python/servo/pr_jobs.py
 163. `docs: Archive the rebased lazy-binding patch stack` — B · tooling · watch: docs/ohos-sync/check_stack.py docs/ohos-sync/gen_patches.py
+164. `script: Append the element first in the event handler scope chain` — B · CI · watch: components/script_bindings/reflector.rs
+165. `docs: record patches 164 to 165 in the stack manifest` — B · none · watch: -
 
 ## Sync log
 
