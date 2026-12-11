@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>doc</title>
+<link rel="help" href="https://html.spec.whatwg.org/C/#getting-the-current-value-of-the-event-handler">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+
+<img name="foo" id="docfoo">
+<form name="fname">
+  <input id="i" name="iname" onclick="window.r = name">
+  <input name="foo" id="formfoo">
+  <button id="b" type="button" title="button" onclick="window.r = title">b</button>
+  <button id="c" type="button" onclick="window.r = foo.id">c</button>
+</form>
+<div title="div" onclick="window.r = title"><span id="d"></span></div>
+
+<script>
+"use strict";
+
+function clicked(id) {
+  window.r = undefined;
+  document.getElementById(id).click();
+  return window.r;
+}
+
+test(() => {
+  assert_equals(clicked("i"), "iname");
+}, "The element shadows its form owner");
+
+test(() => {
+  assert_equals(clicked("b"), "button");
+}, "The element shadows the document");
+
+test(() => {
+  assert_equals(clicked("c"), "formfoo");
+}, "The form owner shadows the document");
+
+test(() => {
+  assert_equals(clicked("d"), "div");
+}, "An element without a form owner shadows the document, for a handler on an element script never touched");
+</script>
