@@ -1,0 +1,173 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ustc3412 <352812717@qq.com>
+Date: Fri, 11 Dec 2026 16:57:03 +0000
+Subject: [PATCH] script: Append the element first in the event handler scope
+ chain
+
+The event handler processing algorithm's Scope steps wrap the global
+environment with the document, then the form owner, then the element, each
+as the new innermost environment, so the element's properties must resolve
+first. get_compiled_event_handler appended the objects to the environment
+chain in the opposite order, document first, while JS::CompileFunction
+resolves names starting from the first object appended to the
+JS::EnvironmentChain, so the document was the innermost environment and
+could shadow the element's and the form owner's properties.
+
+The order also shared the chains between handlers. SpiderMonkey caches the
+non-syntactic lexical environment of a compiled function under the innermost
+`with` object, the first one appended, so with the document first every
+event handler in a document reused the environment chain of the first
+handler compiled in it, form owner and element included. This is what made
+the "<div> doesn't have a form owner" subtest of
+compile-event-handler-lexical-scopes-form-owner.html fail on SpiderMonkey.
+Append the element, then the form owner, then the document; the cache key
+is then each handler's own element, and the subtest's
+`js_engine == "spidermonkey": FAIL` expectation is no longer needed. The
+element is still materialized before it is appended on lazy-binding builds;
+the form owner and the document have named getters, so they are proxies and
+never lazily bound.
+
+The servo-quickjs pin bump in the same commit is not independent: the old
+shim nested the `with` statements so that the last append won, which made
+the old append order behave correctly on QuickJS by accident.
+openharmony-rs/servo-quickjs#38 reversed the nesting to match SpiderMonkey,
+so with the new pin alone the document would win on QuickJS too; the swap
+and the bump together keep the element innermost on both engines. The bump
+from 1545cba to f581d49 carries exactly the six commits of that pull
+request: the JS_GetScriptedCallerPrivate fix, the environment-chain order,
+weakmap holder-map keys, GC parameter persistence, JS_FireOnNewGlobalObject
+and a fix-record tooling change.
+
+No existing test checks which scope wins: with the new pin and the old
+order, /html/webappapis/scripting/events/ and
+compile-event-handler-lexical-scopes-simple.html still run as expected.
+compile-event-handler-scope-precedence.html checks that the element shadows
+its form owner and the document, and that the form owner shadows the
+document; one handler sits on an element no script touched, so that
+lazy-binding builds materialize it on the way.
+
+Fixes #57.
+
+Validation: Release builds of both engines: ./mach test-wpt on /html/webappapis/scripting/events/, /html/browsers/origin/cross-origin-objects/, /html/semantics/scripting-1/the-script-element/module/dynamic-import/, /html/webappapis/timers/ and the new test runs as expected on both engines (the new test fails 4/4 with the new pin and the old order); ./mach test-devtools passes; the alloc_stub,materialize_stats,js/lazy-binding build passes tests/gc/lazy-binding/run.sh.
+AI-assisted: Yes (agent session; the swap, the pin bump and the commit message written by the agent; rebase onto the lazy-binding stack, the precedence test and the validation above by a second agent session)
+Signed-off-by: ustc3412 <352812717@qq.com>
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ components/script/dom/event/eventtarget.rs    |  9 ++--
+ support/quickjs/cargo-config.toml             |  2 +-
+ ...handler-lexical-scopes-form-owner.html.ini |  4 --
+ tests/wpt/mozilla/meta/MANIFEST.json          |  7 ++++
+ ...ompile-event-handler-scope-precedence.html | 41 +++++++++++++++++++
+ 5 files changed, 54 insertions(+), 9 deletions(-)
+ delete mode 100644 tests/wpt/meta/html/webappapis/scripting/events/compile-event-handler-lexical-scopes-form-owner.html.ini
+ create mode 100644 tests/wpt/mozilla/tests/mozilla/compile-event-handler-scope-precedence.html
+
+diff --git a/components/script/dom/event/eventtarget.rs b/components/script/dom/event/eventtarget.rs
+index 38bf4daebc9..8fdd0c7ce43 100644
+--- a/components/script/dom/event/eventtarget.rs
++++ b/components/script/dom/event/eventtarget.rs
+@@ -747,14 +747,15 @@ impl EventTarget {
+         // Step 3.9, subsection Scope steps 1-6
+         let scopechain = js::rust::EnvironmentChain::new(cx, SupportUnscopables::Yes);
+ 
++        // Earlier appends take precedence, so the element, as the innermost scope, comes first.
+         if let Some(element) = element {
+-            scopechain.append(document.reflector().get_jsobject().get());
+-            if let Some(form_owner) = form_owner {
+-                scopechain.append(form_owner.reflector().get_jsobject().get());
+-            }
+             #[cfg(all(feature = "js-quickjs", feature = "lazy-binding"))]
+             element.reflector().materialize_if_needed();
+             scopechain.append(element.reflector().get_jsobject().get());
++            if let Some(form_owner) = form_owner {
++                scopechain.append(form_owner.reflector().get_jsobject().get());
++            }
++            scopechain.append(document.reflector().get_jsobject().get());
+         }
+ 
+         rooted!(&in(cx) let mut handler = unsafe {
+diff --git a/support/quickjs/cargo-config.toml b/support/quickjs/cargo-config.toml
+index 38dbe6ced0d..16ab3519044 100644
+--- a/support/quickjs/cargo-config.toml
++++ b/support/quickjs/cargo-config.toml
+@@ -10,4 +10,4 @@
+ SERVO_QUICKJS_DEBUGGER = "1"
+ 
+ [patch.crates-io]
+-mozjs = { git = "https://github.com/openharmony-rs/servo-quickjs.git", rev = "1545cba76dc105d780c54dc8839c65a744379862" }
++mozjs = { git = "https://github.com/openharmony-rs/servo-quickjs.git", rev = "f581d497379c2004ab83fd835478ebb340ed9a5b" }
+diff --git a/tests/wpt/meta/html/webappapis/scripting/events/compile-event-handler-lexical-scopes-form-owner.html.ini b/tests/wpt/meta/html/webappapis/scripting/events/compile-event-handler-lexical-scopes-form-owner.html.ini
+deleted file mode 100644
+index 7faa5604388..00000000000
+--- a/tests/wpt/meta/html/webappapis/scripting/events/compile-event-handler-lexical-scopes-form-owner.html.ini
++++ /dev/null
+@@ -1,4 +0,0 @@
+-[compile-event-handler-lexical-scopes-form-owner.html]
+-  [<div> doesn't have a form owner]
+-    expected:
+-      if js_engine == "spidermonkey": FAIL
+diff --git a/tests/wpt/mozilla/meta/MANIFEST.json b/tests/wpt/mozilla/meta/MANIFEST.json
+index 06e70bc5376..d2432af9157 100644
+--- a/tests/wpt/mozilla/meta/MANIFEST.json
++++ b/tests/wpt/mozilla/meta/MANIFEST.json
+@@ -14151,6 +14151,13 @@
+       {}
+      ]
+     ],
++    "compile-event-handler-scope-precedence.html": [
++     "8fd42baa6a5bf4ebc09f7c282d079ac32a1dc864",
++     [
++      null,
++      {}
++     ]
++    ],
+     "createEvent-storageevent.html": [
+      "f5deb0173b1459a655ecd62d1c1fd1b45c42c35b",
+      [
+diff --git a/tests/wpt/mozilla/tests/mozilla/compile-event-handler-scope-precedence.html b/tests/wpt/mozilla/tests/mozilla/compile-event-handler-scope-precedence.html
+new file mode 100644
+index 00000000000..8fd42baa6a5
+--- /dev/null
++++ b/tests/wpt/mozilla/tests/mozilla/compile-event-handler-scope-precedence.html
+@@ -0,0 +1,41 @@
++<!DOCTYPE html>
++<meta charset="utf-8">
++<title>doc</title>
++<link rel="help" href="https://html.spec.whatwg.org/C/#getting-the-current-value-of-the-event-handler">
++<script src="/resources/testharness.js"></script>
++<script src="/resources/testharnessreport.js"></script>
++
++<img name="foo" id="docfoo">
++<form name="fname">
++  <input id="i" name="iname" onclick="window.r = name">
++  <input name="foo" id="formfoo">
++  <button id="b" type="button" title="button" onclick="window.r = title">b</button>
++  <button id="c" type="button" onclick="window.r = foo.id">c</button>
++</form>
++<div title="div" onclick="window.r = title"><span id="d"></span></div>
++
++<script>
++"use strict";
++
++function clicked(id) {
++  window.r = undefined;
++  document.getElementById(id).click();
++  return window.r;
++}
++
++test(() => {
++  assert_equals(clicked("i"), "iname");
++}, "The element shadows its form owner");
++
++test(() => {
++  assert_equals(clicked("b"), "button");
++}, "The element shadows the document");
++
++test(() => {
++  assert_equals(clicked("c"), "formfoo");
++}, "The form owner shadows the document");
++
++test(() => {
++  assert_equals(clicked("d"), "div");
++}, "An element without a form owner shadows the document, for a handler on an element script never touched");
++</script>

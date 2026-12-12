@@ -747,14 +747,15 @@ impl EventTarget {
         // Step 3.9, subsection Scope steps 1-6
         let scopechain = js::rust::EnvironmentChain::new(cx, SupportUnscopables::Yes);
 
+        // Earlier appends take precedence, so the element, as the innermost scope, comes first.
         if let Some(element) = element {
-            scopechain.append(document.reflector().get_jsobject().get());
-            if let Some(form_owner) = form_owner {
-                scopechain.append(form_owner.reflector().get_jsobject().get());
-            }
             #[cfg(all(feature = "js-quickjs", feature = "lazy-binding"))]
             element.reflector().materialize_if_needed();
             scopechain.append(element.reflector().get_jsobject().get());
+            if let Some(form_owner) = form_owner {
+                scopechain.append(form_owner.reflector().get_jsobject().get());
+            }
+            scopechain.append(document.reflector().get_jsobject().get());
         }
 
         rooted!(&in(cx) let mut handler = unsafe {
