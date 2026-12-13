@@ -3743,6 +3743,9 @@ impl Window {
         // Suspend timer events.
         self.as_global_scope().suspend();
 
+        // A suspended document may never resume, and its timers no longer run.
+        self.Document().encode_for_code_cache(cx);
+
         // Set the window proxy to be a cross-origin window.
         if self.window_proxy().currently_active() == Some(self.global().pipeline_id()) {
             self.window_proxy().unset_currently_active(cx);

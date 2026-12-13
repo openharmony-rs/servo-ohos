@@ -68,6 +68,7 @@ use crate::event_loop::document_loader::{LoadBlocker, LoadType};
 use crate::fetch::fetch::{RequestWithGlobalScope, create_a_potential_cors_request_with_claim};
 use crate::fetch::network_listener::{self, FetchResponseListener, ResourceTimingListener};
 use crate::runtime::script_runtime::IntroductionType;
+use crate::scripting::code_cache::{self, CodeCacheFetch};
 use crate::scripting::fetching_options::ScriptFetchOptions;
 use crate::scripting::import_map::{ImportMap, parse_an_import_map_string, register_import_map};
 use crate::scripting::script_execution::{
@@ -331,6 +332,8 @@ struct ClassicContext {
     fetch_options: ScriptFetchOptions,
     /// Used to set muted errors flag of classic scripts
     response_was_cors_cross_origin: bool,
+    /// The bytecode cache lookup for this script, and the hash of its body so far.
+    code_cache: Option<CodeCacheFetch>,
 }
 
 impl FetchResponseListener for ClassicContext {
@@ -340,7 +343,7 @@ impl FetchResponseListener for ClassicContext {
     fn process_response(
         &mut self,
         _: &mut JSContext,
-        _: &GlobalScope,
+        global: &GlobalScope,
         _: RequestId,
         metadata: Result<FetchMetadata, NetworkError>,
     ) {
@@ -369,6 +372,13 @@ impl FetchResponseListener for ClassicContext {
                 )))
             }
         };
+
+        if self.status.is_ok() &&
+            let Some(metadata) = &self.metadata &&
+            let Some(window) = global.downcast::<Window>()
+        {
+            self.code_cache = CodeCacheFetch::start(window, metadata);
+        }
     }
 
     fn process_response_chunk(
@@ -380,6 +390,9 @@ impl FetchResponseListener for ClassicContext {
     ) {
         if self.status.is_ok() {
             self.data.extend_from_slice(&chunk);
+            if let Some(code_cache) = &mut self.code_cache {
+                code_cache.process_chunk(&chunk);
+            }
         }
     }
 
@@ -485,15 +498,29 @@ impl FetchResponseListener for ClassicContext {
 
         // Step 5.7. Let script be the result of creating a classic script given
         // sourceText, settingsObject, response's URL, options, mutedErrors, and url.
-        let script = global.create_a_classic_script(
-            cx,
-            source_text,
-            final_url,
-            script_options,
-            fetch_options,
-            Some(IntroductionType::SRC_SCRIPT),
-            1,
-        );
+        let script = match self.code_cache.take() {
+            Some(code_cache) => code_cache::create_a_classic_script(
+                cx,
+                &global,
+                &elem.owner_document(),
+                code_cache,
+                encoding,
+                source_text,
+                final_url,
+                script_options,
+                fetch_options,
+                Some(IntroductionType::SRC_SCRIPT),
+            ),
+            None => global.create_a_classic_script(
+                cx,
+                source_text,
+                final_url,
+                script_options,
+                fetch_options,
+                Some(IntroductionType::SRC_SCRIPT),
+                1,
+            ),
+        };
 
         let load = Script::Classic(script);
         *elem.result.borrow_mut() = Some(Ok(load.into()));
@@ -584,6 +611,7 @@ fn fetch_a_classic_script(
         status: Ok(()),
         fetch_options: options,
         response_was_cors_cross_origin: false,
+        code_cache: None,
     };
     doc.fetch_background(request, context);
 }

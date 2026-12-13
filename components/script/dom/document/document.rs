@@ -234,6 +234,7 @@ use crate::fetch::network_listener::FetchResponseListener;
 use crate::mime::{APPLICATION, CHARSET};
 use crate::navigation::navigate;
 use crate::runtime::script_runtime::compute_size;
+use crate::scripting::code_cache::{self, CODE_CACHE_DEADLINE, PendingEncode};
 use crate::scripting::script_module::{ModuleRequest, ModuleStatus};
 use crate::tasks::task_manager::TaskManager;
 use crate::tasks::task_source::TaskSourceName;
@@ -681,6 +682,11 @@ pub(crate) struct Document {
     intersection_observers: DomRefCell<Vec<Dom<IntersectionObserver>>>,
     /// The node that is currently highlighted by the devtools
     highlighted_dom_node: MutNullableDom<Node>,
+    /// Scripts compiled for the JavaScript bytecode cache, waiting to be encoded with the
+    /// functions the page ran. See `scripting::code_cache`.
+    code_cache_pending: DomRefCell<Vec<PendingEncode>>,
+    /// Whether an encode of `code_cache_pending` is scheduled after the load event.
+    code_cache_encode_scheduled: Cell<bool>,
     /// Resolved LCP candidate elements, keyed by their [LCPCandidateID].
     lcp_candidates: DomRefCell<HashMapTracedValues<LCPCandidateID, LCPCandidateAndElement>>,
     /// The [`PaintTimingInfo`] for this document with [`rendering_update_end_time`] set.
@@ -2446,6 +2452,9 @@ impl Document {
             return;
         }
 
+        // The scripts waiting for the bytecode cache would otherwise be lost.
+        self.encode_for_code_cache(cx);
+
         // TODO: Step 1, increase the event loop's termination nesting level by 1.
         // Step 2
         self.incr_ignore_opens_during_unload_counter();
@@ -2607,6 +2616,7 @@ impl Document {
                 load_event.set_trusted(true);
                 debug!("About to dispatch load for {:?}", document.url());
                 window.dispatch_event_with_target_override(cx, &load_event);
+                document.schedule_code_cache_encode();
 
                 // Step 9.6. Invoke WebDriver BiDi load complete with the Document's browsing context,
                 // and a new WebDriver BiDi navigation status whose id is the Document object's during-loading navigation ID
@@ -4498,6 +4508,8 @@ impl Document {
             intersection_observer_task_queued: Cell::new(false),
             intersection_observers: Default::default(),
             highlighted_dom_node: Default::default(),
+            code_cache_pending: Default::default(),
+            code_cache_encode_scheduled: Cell::new(false),
             lcp_candidates: DomRefCell::new(Default::default()),
             paint_timing_info: Cell::new(PaintTimingInfo::now()),
             container_timing_records: DomRefCell::new(Default::default()),
@@ -5589,6 +5601,55 @@ impl Document {
 
         // Step 6. Return (topLevelSite, secondKey).
         Some(top_level_site)
+    }
+
+    #[cfg_attr(feature = "js-quickjs", expect(dead_code))]
+    pub(crate) fn code_cache_pending_count(&self) -> usize {
+        self.code_cache_pending.borrow().len()
+    }
+
+    /// Queues a script for the bytecode cache: `add` pushes it, so that it is never unrooted. It
+    /// is encoded a moment after the load event, so that the functions the page ran during
+    /// loading are included, or after a deadline if the load never completes.
+    #[cfg_attr(feature = "js-quickjs", expect(dead_code))]
+    pub(crate) fn add_code_cache_pending(&self, add: impl FnOnce(&mut Vec<PendingEncode>)) {
+        let first = self.code_cache_pending.borrow().is_empty();
+        add(&mut self.code_cache_pending.borrow_mut());
+        if first {
+            self.window.as_global_scope().schedule_callback(
+                OneshotTimerCallback::CodeCacheEncodeDue,
+                CODE_CACHE_DEADLINE,
+            );
+        }
+        if self.ready_state.get() == DocumentReadyState::Complete {
+            self.schedule_code_cache_encode();
+        }
+    }
+
+    /// Schedules the encoding of the scripts waiting for the bytecode cache, after the load event.
+    pub(crate) fn schedule_code_cache_encode(&self) {
+        if self.code_cache_encode_scheduled.get() || self.code_cache_pending.borrow().is_empty() {
+            return;
+        }
+        self.code_cache_encode_scheduled.set(true);
+        let delay = Duration::from_millis(pref!(js_code_cache_encode_delay_ms).max(0) as u64);
+        self.window
+            .as_global_scope()
+            .schedule_callback(OneshotTimerCallback::CodeCacheEncodeDue, delay);
+    }
+
+    /// Encodes the scripts waiting for the bytecode cache and hands them to the cache.
+    pub(crate) fn encode_for_code_cache(&self, cx: &mut JSContext) {
+        self.code_cache_encode_scheduled.set(false);
+        if self.code_cache_pending.borrow().is_empty() {
+            return;
+        }
+        code_cache::encode(
+            cx,
+            self.window.as_global_scope(),
+            &self.code_cache_pending.borrow(),
+        );
+        self.code_cache_pending.borrow_mut().clear();
     }
 
     pub(crate) fn highlight_dom_node(&self, node: Option<&Node>) {

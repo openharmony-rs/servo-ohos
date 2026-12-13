@@ -91,6 +91,45 @@ impl ClassicScript {
         self.error_to_rethrow.is_some()
     }
 
+    /// A script whose record is `record`, compiled or decoded by the caller.
+    #[cfg_attr(feature = "js-quickjs", expect(dead_code))]
+    pub(crate) fn with_record(
+        record: *mut JSScript,
+        options: ScriptOptions,
+    ) -> RootedTraceableBox<ClassicScript> {
+        let script = RootedTraceableBox::new(ClassicScript {
+            record: Some(Heap::default()),
+            error_to_rethrow: None,
+            options,
+        });
+        script.record.as_ref().unwrap().set(record);
+        script
+    }
+
+    /// A script that failed to compile, whose error to rethrow is the pending exception. Without
+    /// a pending exception, it has neither a record nor an error and runs as aborted.
+    #[cfg_attr(feature = "js-quickjs", expect(dead_code))]
+    pub(crate) fn with_pending_exception(
+        cx: &mut JSContext,
+        options: ScriptOptions,
+    ) -> RootedTraceableBox<ClassicScript> {
+        let mut script = RootedTraceableBox::new(ClassicScript {
+            record: None,
+            error_to_rethrow: None,
+            options,
+        });
+        if JS_IsExceptionPending(cx) {
+            let error = RethrowError::from_pending_exception(cx);
+            script.error_to_rethrow = Some(Heap::default());
+            script
+                .error_to_rethrow
+                .as_ref()
+                .unwrap()
+                .set(error.handle().get());
+        }
+        script
+    }
+
     #[expect(unsafe_code)]
     pub(crate) fn from_stencil(
         cx: &mut JSContext,

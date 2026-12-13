@@ -31,6 +31,7 @@ use timers::{BoxedTimerCallback, TimerEventRequest};
 
 use crate::dom::bindings::callback::ExceptionHandling::Report;
 use crate::dom::bindings::codegen::Bindings::FunctionBinding::Function;
+use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::codegen::UnionTypes::TrustedScriptOrString;
 use crate::dom::bindings::error::Fallible;
 use crate::dom::bindings::inheritance::Castable;
@@ -215,6 +216,8 @@ pub(crate) enum OneshotTimerCallback {
     RefreshRedirectDue(RefreshRedirectDue),
     /// Apply the web fonts that finished loading, see `Window::handle_web_font_loaded`.
     WebFontLoadsDue,
+    /// Encode the scripts waiting for the bytecode cache, see `Document::schedule_code_cache_encode`.
+    CodeCacheEncodeDue,
     /// <https://html.spec.whatwg.org/multipage/#run-steps-after-a-timeout>
     RunStepsAfterTimeout {
         /// Step 1. timerKey
@@ -241,6 +244,9 @@ impl OneshotTimerCallback {
             OneshotTimerCallback::RefreshRedirectDue(callback) => callback.invoke(cx, global),
             OneshotTimerCallback::WebFontLoadsDue => {
                 global.as_window().apply_pending_web_font_loads(cx)
+            },
+            OneshotTimerCallback::CodeCacheEncodeDue => {
+                global.as_window().Document().encode_for_code_cache(cx)
             },
             OneshotTimerCallback::RunStepsAfterTimeout { completion, .. } => {
                 // <https://html.spec.whatwg.org/multipage/#run-steps-after-a-timeout>

@@ -9504,6 +9504,7 @@ dependencies = [
  "app_units",
  "arrayvec",
  "atomic_refcell",
+ "aws-lc-rs",
  "backtrace",
  "base64 0.23.1",
  "bitflags 2.13.2",

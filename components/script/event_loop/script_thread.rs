@@ -63,6 +63,7 @@ use layout_api::{LayoutConfig, LayoutFactory, RestyleReason, ScriptThreadFactory
 use media::WindowGLContext;
 use metrics::MAX_TASK_NS;
 use net_traits::blob_url_store::UrlWithBlobClaim;
+use net_traits::code_cache::SiteCodeCacheClient;
 use net_traits::fetch::fetch_controller::FetchController;
 use net_traits::image_cache::{ImageCacheFactory, ImageCacheResponseMessage};
 use net_traits::pub_domains::is_same_site;
@@ -321,6 +322,10 @@ pub struct ScriptThread {
 
     #[no_trace]
     storage_threads: StorageThreads,
+
+    /// This event loop's access to the JavaScript bytecode cache, bound to its site.
+    #[no_trace]
+    code_cache: Option<SiteCodeCacheClient>,
 
     /// A queue of tasks to be executed in this script-thread.
     task_queue: TaskQueue<MainThreadScriptMsg>,
@@ -975,6 +980,7 @@ impl ScriptThread {
                     image_cache_factory,
                     resource_threads: state.resource_threads,
                     storage_threads: state.storage_threads,
+                    code_cache: state.code_cache,
                     task_queue,
                     background_hang_monitor,
                     closing,
@@ -4731,6 +4737,11 @@ impl ScriptThread {
 
     pub(crate) fn online() -> bool {
         with_script_thread(|script_thread| script_thread.online.get())
+    }
+
+    #[cfg_attr(feature = "js-quickjs", expect(dead_code))]
+    pub(crate) fn code_cache_client() -> Option<SiteCodeCacheClient> {
+        with_script_thread(|script_thread| script_thread.code_cache.clone())
     }
 }
 
