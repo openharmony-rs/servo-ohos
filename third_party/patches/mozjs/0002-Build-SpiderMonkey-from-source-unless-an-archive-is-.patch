@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jonathan Schwender <schwenderjonathan@gmail.com>
+Date: Sun, 13 Dec 2026 18:58:16 +0000
+Subject: [PATCH] Build SpiderMonkey from source unless an archive is given
+
+The build script downloads the archive that upstream built for the
+release with the crate's version, which holds SpiderMonkey, the compiled
+glue and the generated bindings. A copy of mozjs with patches to any of
+those must not link it: at best the build fails on a missing binding, at
+worst it silently runs without a patch to SpiderMonkey.
+
+Build from source by default. `MOZJS_ARCHIVE` still selects an archive,
+for one that was built from the same sources with
+`MOZJS_CREATE_ARCHIVE`.
+
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ mozjs-sys/build.rs | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/mozjs-sys/build.rs b/mozjs-sys/build.rs
+index 53f4872dc4..042a2b0fae 100644
+--- a/mozjs-sys/build.rs
++++ b/mozjs-sys/build.rs
+@@ -533,7 +533,9 @@ fn should_build_from_source() -> bool {
+         println!("jitspew feature is enabled. Building from source directly.");
+         true
+     } else {
+-        false
++        // The archives of upstream's releases were built without the patches of this copy.
++        println!("MOZJS_ARCHIVE is not set. Building from source directly.");
++        true
+     }
+ }
+ 

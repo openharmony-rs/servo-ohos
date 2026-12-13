@@ -17,9 +17,9 @@
 # bump only needs upstream's Cargo.lock and a re-run of this script. The script fails if the
 # tag's `mozjs` is not the version Cargo.toml requires, since Cargo would leave the patch unused.
 #
-# SpiderMonkey's prebuilt archive, which the build script of `mozjs_sys` downloads by version,
-# holds the compiled glue (mozjs-sys/src/) and its bindings. A patch that changes what is in the
-# archive only takes effect in builds with MOZJS_FROM_SOURCE=1.
+# SpiderMonkey's prebuilt archive, which the build script of `mozjs_sys` would download by
+# version, holds SpiderMonkey, the compiled glue (mozjs-sys/src/) and its bindings, all without
+# the patches here. So one of the patches makes the build script build from source by default.
 #
 # UNUSED_PYTHON lists the packages under mozjs-sys/mozjs/third_party/python/ that are left out:
 # SpiderMonkey bundles them for Firefox tooling, and no file of them is read when building it from
@@ -61,7 +61,7 @@ if [ "${1-}" = --export-patches ]; then
     repo=$2
     rev=$3
     rm -f ./*.patch
-    git -C "$repo" format-patch --quiet --zero-commit --no-signature -o "$PWD" "$upstream_commit..$rev"
+    git -C "$repo" format-patch --quiet --zero-commit --no-signature --no-numbered -o "$PWD" "$upstream_commit..$rev"
     echo "Exported $(ls ./*.patch 2>/dev/null | wc -l) patches to $PWD."
     exit 0
 fi

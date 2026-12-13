@@ -533,7 +533,9 @@ fn should_build_from_source() -> bool {
         println!("jitspew feature is enabled. Building from source directly.");
         true
     } else {
-        false
+        // The archives of upstream's releases were built without the patches of this copy.
+        println!("MOZJS_ARCHIVE is not set. Building from source directly.");
+        true
     }
 }
 
