@@ -1,0 +1,804 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jonathan Schwender <schwenderjonathan@gmail.com>
+Date: Sun, 13 Dec 2026 18:21:57 +0000
+Subject: [PATCH] servo: Test the JavaScript bytecode cache across restarts
+
+`components/servo/tests/code_cache.rs` starts an HTTP server and runs
+each test's phases in child processes of the test binary that share a
+profile directory, like a browser that is restarted. A phase loads a
+page with one external script, waits for the cache's final decision
+about it from the `js_code_cache_trace` events, and reports the events,
+the script's result and the cache's entries with their use counts, so a
+cache that never hits fails the tests.
+
+The tests cover a warm start in single-process and multiprocess mode, a
+warm start with the script in the persistent HTTP cache, a late answer
+from the cache, a changed script of the same length, a corrupt entry, a
+cache written by another build, a script too large to store, a
+`no-store` script, a cached script that turns `no-store`, a navigation
+redirected to another site with and without content processes, clearing
+the cache, and partitioning by top-level site.
+
+The late answer test runs with content processes, the only mode in
+which an answer can be late, and delays the cache's lookup thread with
+`js_code_cache_testing_lookup_delay_ms`.
+
+Validation: the 13 tests pass at this commit (debug build, the test binary run directly). Builds and the other tests: see the last patch of the series.
+AI-assisted: Yes (agent session; designed, written and tested by the agent)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ Cargo.lock                           |   1 +
+ components/servo/Cargo.toml          |   5 +
+ components/servo/tests/code_cache.rs | 729 +++++++++++++++++++++++++++
+ 3 files changed, 735 insertions(+)
+ create mode 100644 components/servo/tests/code_cache.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index b4687fea39c..2278f78f365 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -8345,6 +8345,7 @@ dependencies = [
+  "stylo",
+  "stylo_traits",
+  "surfman",
++ "tempfile",
+  "tokio",
+  "tracing",
+  "url",
+diff --git a/components/servo/Cargo.toml b/components/servo/Cargo.toml
+index 2687b069074..faa1fef3090 100644
+--- a/components/servo/Cargo.toml
++++ b/components/servo/Cargo.toml
+@@ -230,12 +230,17 @@ rustls = { workspace = true, default-features = false }
+ # This must always be a path dependency, we don't want to add a dependency on a
+ # crates.io version of ourselves - we want to enable a feature of ourselves.
+ servo = { path = ".", features = ["testbinding", "tracing"] }
++tempfile = { workspace = true }
+ tracing = { workspace = true }
+ winit = { workspace = true }
+ 
+ [lints]
+ workspace = true
+ 
++[[test]]
++name = "code_cache"
++harness = false
++
+ [[test]]
+ name = "multiprocess"
+ harness = false
+diff --git a/components/servo/tests/code_cache.rs b/components/servo/tests/code_cache.rs
+new file mode 100644
+index 00000000000..08774eddc9d
+--- /dev/null
++++ b/components/servo/tests/code_cache.rs
+@@ -0,0 +1,729 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Tests of the JavaScript bytecode cache across restarts.
++//!
++//! Each test starts an HTTP server and runs its phases in child processes of this binary that
++//! share one profile directory, like a browser that is restarted. A child loads a page with one
++//! external script, waits until the cache has made its decision about the script, and prints the
++//! cache events, the page's result and the cache entries for the test to check.
++
++mod common;
++
++use std::collections::HashMap;
++use std::path::{Path, PathBuf};
++use std::process::Command;
++use std::rc::Rc;
++use std::sync::{Arc, Mutex};
++use std::time::{Duration, Instant};
++use std::{env, fs};
++
++use common::{ServoTest, WebViewDelegateImpl, evaluate_javascript};
++use http::{HeaderName, HeaderValue};
++use http_body_util::combinators::BoxBody;
++use hyper::body::{Bytes, Incoming};
++use hyper::{Request as HyperRequest, Response as HyperResponse};
++use net::test_util::{Server, make_body, make_server, replace_host_table};
++use servo::{JSValue, Preferences, WebViewBuilder, run_content_process};
++use servo_config::opts::Opts;
++use servo_url::ServoUrl;
++
++/// The argument that makes this binary run one phase of a test instead of the tests.
++const PHASE: &str = "--code-cache-phase";
++
++/// The prefix of the lines a phase prints for its test.
++const OUTPUT: &str = "code-cache-test";
++
++/// The events after which the cache makes no more decisions about a script.
++const FINAL_EVENTS: &[&str] = &[
++    "load:diskcache",
++    "diskcache:encoded",
++    "diskcache:giveup",
++    "diskcache:failed",
++    "diskcache:toolarge",
++    "diskcache:disabled reason=toolarge",
++    "diskcache:disabled reason=policy",
++    "diskcache:disabled reason=site",
++    "diskcache:disabled reason=uncacheable",
++];
++
++/// A script larger than the cache's minimum, whose result depends on `version`. Versions of
++/// the same length give scripts of the same length.
++fn script(version: &str) -> String {
++    let mut script = String::new();
++    for index in 0..64 {
++        script += &format!("function helper{index}(value) {{ return value + {index}; }}\n");
++    }
++    script += "function answer() { return helper20(helper1(21)) - 1; }\n";
++    script += &format!("window.result = '{version}:' + answer();\n");
++    script
++}
++
++struct ServerState {
++    script: String,
++    cache_control: Option<&'static str>,
++    script_requests: usize,
++}
++
++struct TestServer {
++    server: Server,
++    url: ServoUrl,
++    state: Arc<Mutex<ServerState>>,
++}
++
++impl TestServer {
++    /// Serves `/lib.js`, a page at `/` that loads it, a page at `/cross-site` that loads it from
++    /// `localhost` whatever the page's host, and a redirect to the page on `b.test` at `/to-b`.
++    fn start() -> Self {
++        let state = Arc::new(Mutex::new(ServerState {
++            script: script("v1"),
++            cache_control: None,
++            script_requests: 0,
++        }));
++        let handler_state = state.clone();
++        let handler =
++            move |request: HyperRequest<Incoming>,
++                  response: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>| {
++                let mut state = handler_state.lock().unwrap();
++                let port = request
++                    .headers()
++                    .get(http::header::HOST)
++                    .and_then(|host| host.to_str().ok())
++                    .and_then(|host| host.rsplit_once(':'))
++                    .map(|(_, port)| port.to_owned())
++                    .unwrap_or_default();
++                let (content_type, body) = match request.uri().path() {
++                    "/to-b" => {
++                        *response.status_mut() = http::StatusCode::FOUND;
++                        response.headers_mut().insert(
++                            http::header::LOCATION,
++                            HeaderValue::from_str(&format!("http://b.test:{port}/")).unwrap(),
++                        );
++                        ("text/html", String::new())
++                    },
++                    "/lib.js" => {
++                        state.script_requests += 1;
++                        if let Some(cache_control) = state.cache_control {
++                            response.headers_mut().insert(
++                                http::header::CACHE_CONTROL,
++                                HeaderValue::from_static(cache_control),
++                            );
++                        }
++                        ("text/javascript", state.script.clone())
++                    },
++                    "/cross-site" => (
++                        "text/html",
++                        format!(
++                            "<!doctype html><script src='http://localhost:{port}/lib.js'></script>"
++                        ),
++                    ),
++                    _ => (
++                        "text/html",
++                        "<!doctype html><script src='lib.js'></script>".to_owned(),
++                    ),
++                };
++                response.headers_mut().insert(
++                    HeaderName::from_static("content-type"),
++                    HeaderValue::from_static(content_type),
++                );
++                *response.body_mut() = make_body(body.into_bytes());
++            };
++        let (server, url) = make_server(handler);
++        Self {
++            server,
++            url: url.url(),
++            state,
++        }
++    }
++
++    fn set_script(&self, version: &str) {
++        self.state.lock().unwrap().script = script(version);
++    }
++
++    fn set_cache_control(&self, cache_control: &'static str) {
++        self.state.lock().unwrap().cache_control = Some(cache_control);
++    }
++
++    fn take_script_requests(&self) -> usize {
++        std::mem::take(&mut self.state.lock().unwrap().script_requests)
++    }
++
++    fn url_on_host(&self, host: &str, path: &str) -> String {
++        format!("http://{host}:{}{path}", self.url.port().unwrap())
++    }
++}
++
++#[derive(Debug)]
++struct Entry {
++    site: String,
++    top_level_site: String,
++    size: u64,
++    uses: u64,
++}
++
++/// What a phase reports about the script.
++#[derive(Debug)]
++struct PhaseOutput {
++    events: Vec<String>,
++    result: String,
++    entries: Vec<Entry>,
++}
++
++/// Runs a phase in a child process: loads `url` with the profile in `dir`. `flags` are
++/// `--http-cache` (also keep the HTTP cache in `dir`), `--clear` (clear the caches before the
++/// load), `--multiprocess`, `--hosts` (resolve `a.test` and `b.test` to the loopback address)
++/// `--lookup-delay=<ms>` (delay the cache's answers to lookups) and `--cache-size=<bytes>`.
++fn run_phase(dir: &Path, url: &str, flags: &[&str]) -> PhaseOutput {
++    let output = Command::new(env::current_exe().unwrap())
++        .arg(PHASE)
++        .arg(dir)
++        .arg(url)
++        .args(flags)
++        .output()
++        .unwrap();
++    let stdout = String::from_utf8_lossy(&output.stdout);
++    assert!(
++        output.status.success(),
++        "phase failed with {}\nstdout:\n{stdout}\nstderr:\n{}",
++        output.status,
++        String::from_utf8_lossy(&output.stderr)
++    );
++    let mut phase = PhaseOutput {
++        events: Vec::new(),
++        result: String::new(),
++        entries: Vec::new(),
++    };
++    for line in stdout.lines() {
++        let Some(line) = line.strip_prefix(OUTPUT) else {
++            continue;
++        };
++        let fields: Vec<_> = line.split('\t').skip(1).collect();
++        match fields[..] {
++            ["event", event] => phase.events.push(event.to_owned()),
++            ["result", result] => phase.result = result.to_owned(),
++            ["entry", site, top_level_site, size, uses] => phase.entries.push(Entry {
++                site: site.to_owned(),
++                top_level_site: top_level_site.to_owned(),
++                size: size.parse().unwrap(),
++                uses: uses.parse().unwrap(),
++            }),
++            _ => panic!("unexpected phase output {line:?}"),
++        }
++    }
++    phase
++}
++
++const STORED: &[&str] = &["load:source", "diskcache:register", "diskcache:encoded"];
++const USED: &[&str] = &["load:diskcache"];
++
++fn assert_stored(phase: &PhaseOutput, result: &str) {
++    assert_eq!(phase.events, STORED, "{phase:?}");
++    assert_eq!(phase.result, result, "{phase:?}");
++    assert_eq!(phase.entries.len(), 1, "{phase:?}");
++    assert_eq!(phase.entries[0].uses, 0, "{phase:?}");
++    assert!(phase.entries[0].size > 0, "{phase:?}");
++}
++
++fn assert_used(phase: &PhaseOutput, result: &str) {
++    assert_eq!(phase.events, USED, "{phase:?}");
++    assert_eq!(phase.result, result, "{phase:?}");
++    assert_eq!(phase.entries.len(), 1, "{phase:?}");
++    assert_eq!(phase.entries[0].uses, 1, "{phase:?}");
++}
++
++fn code_cache_dir(profile: &Path) -> PathBuf {
++    profile.join("code-cache")
++}
++
++fn entry_files(profile: &Path) -> Vec<PathBuf> {
++    fs::read_dir(code_cache_dir(profile))
++        .unwrap()
++        .map(|entry| entry.unwrap().path())
++        .filter(|path| path.extension().is_some_and(|extension| extension == "jsc"))
++        .collect()
++}
++
++/// The first load stores the script's stencil; a restart loads it from the cache and runs the
++/// script as compiling it would have.
++fn test_warm_start_uses_the_cache() {
++    let server = TestServer::start();
++    let profile = tempfile::tempdir().unwrap();
++    let url = server.url.as_str();
++
++    let cold = run_phase(profile.path(), url, &[]);
++    assert_stored(&cold, "\"v1:41\"");
++    assert_eq!(cold.entries[0].site, "http://localhost");
++    assert_eq!(cold.entries[0].top_level_site, "http://localhost");
++
++    let warm = run_phase(profile.path(), url, &[]);
++    assert_used(&warm, "\"v1:41\"");
++    server.server.close();
++}
++
++/// The same with a multiprocess browser, where script runs in content processes and the cache
++/// in the main process.
++fn test_warm_start_uses_the_cache_multiprocess() {
++    let server = TestServer::start();
++    let profile = tempfile::tempdir().unwrap();
++    let url = server.url.as_str();
++
++    let cold = run_phase(profile.path(), url, &["--multiprocess"]);
++    assert_stored(&cold, "\"v1:41\"");
++
++    let warm = run_phase(profile.path(), url, &["--multiprocess"]);
++    assert_used(&warm, "\"v1:41\"");
++    server.server.close();
++}
++
++/// A script that the HTTP cache serves on a restart can arrive faster than the bytecode cache
++/// answers, and must still be loaded from it.
++fn test_warm_start_with_the_script_in_the_http_cache() {
++    let server = TestServer::start();
++    server.set_cache_control("max-age=3600");
++    let profile = tempfile::tempdir().unwrap();
++    let url = server.url.as_str();
++
++    let cold = run_phase(profile.path(), url, &["--http-cache"]);
++    assert_stored(&cold, "\"v1:41\"");
++    assert_eq!(server.take_script_requests(), 1);
++
++    let warm = run_phase(profile.path(), url, &["--http-cache", "--lookup-delay=10"]);
++    assert_eq!(
++        server.take_script_requests(),
++        0,
++        "the HTTP cache served the script"
++    );
++    assert_used(&warm, "\"v1:41\"");
++    server.server.close();
++}
++
++/// If the cache answers too late, the script is compiled from its source and the entry is left
++/// alone. Only a content process can get a late answer: with a single process, the lookup is
++/// answered on the script thread while it asks.
++fn test_late_answer_compiles_from_source() {
++    let server = TestServer::start();
++    let profile = tempfile::tempdir().unwrap();
++    let url = server.url.as_str();
++
++    assert_stored(&run_phase(profile.path(), url, &[]), "\"v1:41\"");
++
++    let late = run_phase(
++        profile.path(),
++        url,
++        &["--multiprocess", "--lookup-delay=500"],
++    );
++    assert_eq!(
++        late.events,
++        [
++            "load:source reason=late",
++            "diskcache:register",
++            "diskcache:giveup"
++        ],
++        "{late:?}"
++    );
++    assert_eq!(late.result, "\"v1:41\"");
++    assert_eq!(late.entries.len(), 1, "{late:?}");
++
++    assert_used(&run_phase(profile.path(), url, &[]), "\"v1:41\"");
++    server.server.close();
++}
++
++/// A script that changed, even to one of the same length, is compiled from its source, and its
++/// new stencil replaces the old one.
++fn test_changed_script_replaces_the_entry() {
++    let server = TestServer::start();
++    let profile = tempfile::tempdir().unwrap();
++    let url = server.url.as_str();
++
++    assert_stored(&run_phase(profile.path(), url, &[]), "\"v1:41\"");
++
++    server.set_script("v2");
++    let changed = run_phase(profile.path(), url, &[]);
++    assert_eq!(
++        changed.events,
++        [
++            "load:fallback reason=mismatch",
++            "load:source",
++            "diskcache:register",
++            "diskcache:encoded"
++        ],
++        "{changed:?}"
++    );
++    assert_eq!(changed.result, "\"v2:41\"");
++    assert_eq!(changed.entries.len(), 1, "{changed:?}");
++
++    assert_used(&run_phase(profile.path(), url, &[]), "\"v2:41\"");
++    server.server.close();
++}
++
++/// A damaged entry is never decoded: the script is compiled from source and stored again.
++fn test_corrupt_entry_is_replaced() {
++    let server = TestServer::start();
++    let profile = tempfile::tempdir().unwrap();
++    let url = server.url.as_str();
++
++    assert_stored(&run_phase(profile.path(), url, &[]), "\"v1:41\"");
++
++    let files = entry_files(profile.path());
++    assert_eq!(files.len(), 1);
++    let mut bytes = fs::read(&files[0]).unwrap();
++    let middle = bytes.len() / 2;
++    bytes[middle] ^= 0xff;
++    fs::write(&files[0], bytes).unwrap();
++
++    assert_stored(&run_phase(profile.path(), url, &[]), "\"v1:41\"");
++    assert_used(&run_phase(profile.path(), url, &[]), "\"v1:41\"");
++    server.server.close();
++}
++
++/// A cache written by another build of Servo is emptied.
++fn test_other_build_empties_the_cache() {
++    let server = TestServer::start();
++    let profile = tempfile::tempdir().unwrap();
++    let url = server.url.as_str();
++
++    assert_stored(&run_phase(profile.path(), url, &[]), "\"v1:41\"");
++
++    fs::write(
++        code_cache_dir(profile.path()).join("stamp"),
++        b"another build",
++    )
++    .unwrap();
++    assert_stored(&run_phase(profile.path(), url, &[]), "\"v1:41\"");
++    assert_used(&run_phase(profile.path(), url, &[]), "\"v1:41\"");
++    server.server.close();
++}
++
++/// A stencil larger than the cache's limit for an entry is not sent to it, and a script whose
++/// source alone is larger is not encoded.
++fn test_too_large_script_is_not_stored() {
++    let server = TestServer::start();
++    let profile = tempfile::tempdir().unwrap();
++    let url = server.url.as_str();
++    let source_length = script("v1").len() as u64;
++
++    // An eighth of the budget, between the source and its stencil.
++    let budget = format!("--cache-size={}", 16 * source_length);
++    let phase = run_phase(profile.path(), url, &[&budget]);
++    assert_eq!(
++        phase.events,
++        ["load:source", "diskcache:register", "diskcache:toolarge"],
++        "{phase:?}"
++    );
++    assert_eq!(phase.result, "\"v1:41\"");
++    assert!(phase.entries.is_empty(), "{phase:?}");
++
++    let budget = format!("--cache-size={}", 4 * source_length);
++    let phase = run_phase(profile.path(), url, &[&budget]);
++    assert_eq!(
++        phase.events,
++        ["diskcache:disabled reason=toolarge"],
++        "{phase:?}"
++    );
++    assert_eq!(phase.result, "\"v1:41\"");
++    assert!(phase.entries.is_empty(), "{phase:?}");
++    server.server.close();
++}
++
++/// A script whose response may not be stored is not cached: its stencil contains its source.
++fn test_no_store_script_is_not_cached() {
++    let server = TestServer::start();
++    server.set_cache_control("no-store");
++    let profile = tempfile::tempdir().unwrap();
++    let url = server.url.as_str();
++
++    for _ in 0..2 {
++        let phase = run_phase(profile.path(), url, &[]);
++        assert_eq!(
++            phase.events,
++            ["diskcache:disabled reason=policy"],
++            "{phase:?}"
++        );
++        assert_eq!(phase.result, "\"v1:41\"");
++        assert!(phase.entries.is_empty(), "{phase:?}");
++    }
++    server.server.close();
++}
++
++/// Clearing the caches removes the stored stencils.
++fn test_clear_cache_removes_entries() {
++    let server = TestServer::start();
++    let profile = tempfile::tempdir().unwrap();
++    let url = server.url.as_str();
++
++    assert_stored(&run_phase(profile.path(), url, &[]), "\"v1:41\"");
++    assert_stored(&run_phase(profile.path(), url, &["--clear"]), "\"v1:41\"");
++    assert_used(&run_phase(profile.path(), url, &[]), "\"v1:41\"");
++    server.server.close();
++}
++
++/// The same script is cached separately for each top-level site that loads it.
++/// A navigation that is redirected to another site stays in the event loop of the first site.
++/// In a content process, its document must not use that site's entries.
++fn test_cross_site_redirect_only_uses_the_cache_without_content_processes() {
++    let server = TestServer::start();
++    let profile = tempfile::tempdir().unwrap();
++    let url = server.url_on_host("a.test", "/to-b");
++
++    for _ in 0..2 {
++        let phase = run_phase(profile.path(), &url, &["--hosts", "--multiprocess"]);
++        assert_eq!(
++            phase.events,
++            ["diskcache:disabled reason=site"],
++            "{phase:?}"
++        );
++        assert_eq!(phase.result, "\"v1:41\"");
++        assert!(phase.entries.is_empty(), "{phase:?}");
++    }
++
++    let single = run_phase(profile.path(), &url, &["--hosts"]);
++    assert_stored(&single, "\"v1:41\"");
++    assert_eq!(single.entries[0].site, "http://a.test");
++    assert_eq!(single.entries[0].top_level_site, "http://b.test");
++    server.server.close();
++}
++
++/// A script that was cached and then comes with `no-store` loses its entry, which contains
++/// the source of the earlier response.
++fn test_no_store_response_removes_the_entry() {
++    let server = TestServer::start();
++    let profile = tempfile::tempdir().unwrap();
++    let url = server.url.as_str();
++
++    assert_stored(&run_phase(profile.path(), url, &[]), "\"v1:41\"");
++
++    server.set_cache_control("no-store");
++    let phase = run_phase(profile.path(), url, &[]);
++    assert_eq!(
++        phase.events,
++        ["diskcache:disabled reason=policy"],
++        "{phase:?}"
++    );
++    assert_eq!(phase.result, "\"v1:41\"");
++    assert!(phase.entries.is_empty(), "{phase:?}");
++    server.server.close();
++}
++
++fn test_entries_are_partitioned_by_top_level_site() {
++    let server = TestServer::start();
++    let profile = tempfile::tempdir().unwrap();
++    let a = server.url_on_host("a.test", "/cross-site");
++    let b = server.url_on_host("b.test", "/cross-site");
++
++    let first = run_phase(profile.path(), &a, &["--hosts"]);
++    assert_stored(&first, "\"v1:41\"");
++    assert_eq!(first.entries[0].site, "http://a.test");
++    assert_eq!(first.entries[0].top_level_site, "http://a.test");
++
++    let other_site = run_phase(profile.path(), &b, &["--hosts"]);
++    assert_eq!(other_site.events, STORED, "{other_site:?}");
++    assert_eq!(other_site.entries.len(), 2, "{other_site:?}");
++
++    let again = run_phase(profile.path(), &a, &["--hosts"]);
++    assert_eq!(again.events, USED, "{again:?}");
++    server.server.close();
++}
++
++/// A phase: see [`run_phase`].
++fn phase(dir: PathBuf, url: String, flags: &[String]) {
++    let flag = |name: &str| flags.iter().any(|flag| flag == name);
++    let servo_test = ServoTest::new_with_builder(|builder| {
++        let mut opts = Opts::default();
++        opts.multiprocess = flag("--multiprocess");
++        opts.code_cache_dir = Some(code_cache_dir(&dir));
++        if flag("--http-cache") {
++            opts.http_cache_dir = Some(dir.join("http-cache"));
++        }
++        let mut preferences = Preferences::default();
++        preferences.network_http_proxy_uri = String::new();
++        preferences.network_https_proxy_uri = String::new();
++        preferences.js_code_cache_trace = true;
++        preferences.js_code_cache_encode_delay_ms = 0;
++        preferences.js_code_cache_testing_lookup_delay_ms = flags
++            .iter()
++            .find_map(|flag| flag.strip_prefix("--lookup-delay="))
++            .map_or(0, |delay| delay.parse().unwrap());
++        if let Some(size) = flags
++            .iter()
++            .find_map(|flag| flag.strip_prefix("--cache-size="))
++        {
++            preferences.js_code_cache_size = size.parse().unwrap();
++        }
++        builder.opts(opts).preferences(preferences)
++    });
++    // After Servo is built: the host table reads its options.
++    if flag("--hosts") {
++        let loopback = "127.0.0.1".parse().unwrap();
++        replace_host_table(HashMap::from([
++            ("a.test".to_owned(), loopback),
++            ("b.test".to_owned(), loopback),
++        ]));
++    }
++    if flag("--clear") {
++        servo_test.servo().network_manager().clear_cache();
++    }
++
++    let delegate = Rc::new(WebViewDelegateImpl::default());
++    let webview = WebViewBuilder::new(servo_test.servo(), servo_test.rendering_context.clone())
++        .delegate(delegate.clone())
++        .url(url::Url::parse(&url).unwrap())
++        .build();
++    let result = match evaluate_javascript(&servo_test, webview.clone(), "window.result") {
++        Ok(JSValue::String(result)) => format!("{result:?}"),
++        other => format!("{other:?}"),
++    };
++    println!("{OUTPUT}\tresult\t{result}");
++
++    let events = || -> Vec<String> {
++        delegate
++            .console_messages
++            .borrow()
++            .iter()
++            .filter_map(|(_, message)| message.strip_prefix("code-cache event:"))
++            .filter_map(|message| message.rsplit_once(" url:"))
++            .filter(|(_, url)| url.ends_with("/lib.js"))
++            .map(|(event, _)| event.to_owned())
++            .collect()
++    };
++    let deadline = Instant::now() + Duration::from_secs(20);
++    servo_test.spin(|| {
++        Instant::now() < deadline &&
++            !events()
++                .iter()
++                .any(|event| FINAL_EVENTS.contains(&event.as_str()))
++    });
++    for event in events() {
++        println!("{OUTPUT}\tevent\t{event}");
++    }
++
++    // The cache lists its entries after the stores it has received, but in multiprocess mode
++    // they may arrive after this request for its entries.
++    let mut entries = servo_test.servo().network_manager().code_cache_entries();
++    loop {
++        servo_test.servo().spin_event_loop();
++        std::thread::sleep(Duration::from_millis(100));
++        let again = servo_test.servo().network_manager().code_cache_entries();
++        let settled = again.len() == entries.len() &&
++            again
++                .iter()
++                .zip(&entries)
++                .all(|(a, b)| (a.size, a.uses) == (b.size, b.uses));
++        entries = again;
++        if settled || Instant::now() > deadline {
++            break;
++        }
++    }
++    for entry in entries {
++        println!(
++            "{OUTPUT}\tentry\t{}\t{}\t{}\t{}",
++            entry.site, entry.top_level_site, entry.size, entry.uses
++        );
++    }
++
++    if flag("--http-cache") {
++        servo_test
++            .servo()
++            .network_manager()
++            .notify_application_backgrounded();
++    }
++}
++
++const TESTS: &[(&str, fn())] = &[
++    (
++        "test_warm_start_uses_the_cache",
++        test_warm_start_uses_the_cache,
++    ),
++    (
++        "test_warm_start_uses_the_cache_multiprocess",
++        test_warm_start_uses_the_cache_multiprocess,
++    ),
++    (
++        "test_warm_start_with_the_script_in_the_http_cache",
++        test_warm_start_with_the_script_in_the_http_cache,
++    ),
++    (
++        "test_late_answer_compiles_from_source",
++        test_late_answer_compiles_from_source,
++    ),
++    (
++        "test_changed_script_replaces_the_entry",
++        test_changed_script_replaces_the_entry,
++    ),
++    (
++        "test_corrupt_entry_is_replaced",
++        test_corrupt_entry_is_replaced,
++    ),
++    (
++        "test_other_build_empties_the_cache",
++        test_other_build_empties_the_cache,
++    ),
++    (
++        "test_too_large_script_is_not_stored",
++        test_too_large_script_is_not_stored,
++    ),
++    (
++        "test_no_store_script_is_not_cached",
++        test_no_store_script_is_not_cached,
++    ),
++    (
++        "test_clear_cache_removes_entries",
++        test_clear_cache_removes_entries,
++    ),
++    (
++        "test_cross_site_redirect_only_uses_the_cache_without_content_processes",
++        test_cross_site_redirect_only_uses_the_cache_without_content_processes,
++    ),
++    (
++        "test_no_store_response_removes_the_entry",
++        test_no_store_response_removes_the_entry,
++    ),
++    (
++        "test_entries_are_partitioned_by_top_level_site",
++        test_entries_are_partitioned_by_top_level_site,
++    ),
++];
++
++fn main() {
++    let args: Vec<String> = env::args().collect();
++    if let Some(index) = args.iter().position(|arg| arg == "--content-process") {
++        return run_content_process(args[index + 1].clone());
++    }
++    if let Some(index) = args.iter().position(|arg| arg == PHASE) {
++        return phase(
++            PathBuf::from(&args[index + 1]),
++            args[index + 2].clone(),
++            &args[index + 3..],
++        );
++    }
++
++    // See nextest custom test harness requirements:
++    // <https://nexte.st/docs/design/custom-test-harnesses/>
++    if args.iter().any(|arg| arg == "--ignored") {
++        return;
++    }
++    if args.iter().any(|arg| arg == "--list") {
++        for (name, _) in TESTS {
++            println!("{name}: test");
++        }
++        return;
++    }
++    let exact = args.iter().any(|arg| arg == "--exact");
++    let filters: Vec<_> = args[1..]
++        .iter()
++        .filter(|arg| !arg.starts_with("--"))
++        .collect();
++    for (name, test) in TESTS {
++        let selected = filters.iter().any(|filter| {
++            if exact {
++                name == filter
++            } else {
++                name.contains(filter.as_str())
++            }
++        });
++        if filters.is_empty() || selected {
++            println!("running {name}");
++            test();
++        }
++    }
++}

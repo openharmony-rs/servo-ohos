@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jonathan Schwender <schwenderjonathan@gmail.com>
+Date: Sun, 13 Dec 2026 18:09:58 +0000
+Subject: [PATCH] backport: script: Fix servo_build_id using garbage address
+ (#50565)
+
+servo_id[0] is b'S', which is 0x53, which was then cast to char*
+resulting in a ptr to 0x53.
+We now actually pass the real address to a NULL terminated string. This
+didn't cause issues, because the build_id isn't currently used yet in
+servo.
+
+Testing: Not covered by any tests
+
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+
+Fork note: upstream 3a6d1e7c87b, which came after Servo 0.8.0, backported
+unchanged. The JavaScript bytecode cache makes SpiderMonkey call the
+build id callback, which wrote through the address 0x53 before this fix.
+Drop this patch at the first sync onto a release that contains #50565,
+where it applies empty.
+
+Validation: the patch is the same as upstream's (`git show` of both, compared). With MOZJS_FROM_SOURCE=1, on the tip of the bytecode cache series this patch is the first of: `./mach clippy --locked -- -- --deny warnings`, `RUSTFLAGS="-D warnings" ./mach build --use-crown --locked --profile checked-release`, the same for `--ohos` in both flavors (each with a signed HAP), and `./mach test-unit --profile checked-release` with and without `--doc` pass. `./mach test-tidy` reports one error, a cargo-deny advisory for p521 0.14.0.
+AI-assisted: Yes (agent session; backported unchanged by the agent)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ components/script/runtime/script_runtime.rs | 5 ++---
+ 1 file changed, 2 insertions(+), 3 deletions(-)
+
+diff --git a/components/script/runtime/script_runtime.rs b/components/script/runtime/script_runtime.rs
+index 4f0c1460483..7f8e480b5de 100644
+--- a/components/script/runtime/script_runtime.rs
++++ b/components/script/runtime/script_runtime.rs
+@@ -7,7 +7,6 @@
+ 
+ #![expect(dead_code)]
+ 
+-use core::ffi::c_char;
+ use std::cell::{Cell, LazyCell, RefCell};
+ use std::collections::{HashMap, HashSet};
+ use std::ffi::{CStr, CString};
+@@ -1030,8 +1029,8 @@ unsafe extern "C" fn trace_rust_roots(tr: *mut JSTracer, data: *mut os::raw::c_v
+ 
+ #[expect(unsafe_code)]
+ unsafe extern "C" fn servo_build_id(build_id: *mut BuildIdCharVector) -> bool {
+-    let servo_id = b"Servo\0";
+-    unsafe { SetBuildId(build_id, servo_id[0] as *const c_char, servo_id.len()) }
++    let servo_id = c"Servo";
++    unsafe { SetBuildId(build_id, servo_id.as_ptr(), servo_id.count_bytes()) }
+ }
+ 
+ #[expect(unsafe_code)]

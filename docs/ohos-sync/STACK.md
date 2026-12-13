@@ -191,6 +191,18 @@ those scripts (they need network access). `check_stack.py` runs each with
 165. `docs: record patches 164 to 165 in the stack manifest` — B · none · watch: -
 166. `third_party: vendor mozjs` — B · CI · watch: Cargo.toml
 167. `docs: record patches 166 to 167 in the stack manifest` — B · none · watch: -
+168. `backport: script: Fix servo_build_id using garbage address (#50565)` — B · CI · watch: -
+169. `script: Handle a failed stencil instantiation of an off-thread compiled script` — B · CI · watch: -
+170. `script: Register a build-unique SpiderMonkey build id unconditionally` — B · CI · watch: -
+171. `third_party: Build the vendored SpiderMonkey from source by default` — B · CI · watch: -
+172. `third_party: Add stencil transcoding glue to mozjs` — B · CI · watch: Cargo.toml
+173. `net: Add a persistent store for JavaScript bytecode` — B · CI · watch: components/shared/net/pub_domains.rs
+174. `constellation, net: Give each script event loop a code cache client bound to its site` — B · CI · watch: -
+175. `script: Use the JavaScript bytecode cache for external classic scripts` — B · CI · watch: -
+176. `servo: Test the JavaScript bytecode cache across restarts` — A · CI · watch: -
+177. `script: Use the JavaScript bytecode cache for external module scripts` — B · CI · watch: -
+178. `net: Add a pref to read code cache entries on a reader thread` — B · CI · watch: -
+179. `docs: record patches 168 to 179 in the stack manifest` — B · none · watch: -
 
 ## Sync log
 

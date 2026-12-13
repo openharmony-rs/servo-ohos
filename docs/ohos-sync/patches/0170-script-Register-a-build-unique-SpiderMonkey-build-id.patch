@@ -1,0 +1,247 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jonathan Schwender <schwenderjonathan@gmail.com>
+Date: Fri, 4 Dec 2026 14:22:30 +0000
+Subject: [PATCH] script: Register a build-unique SpiderMonkey build id
+ unconditionally
+
+SpiderMonkey writes the embedder's build id into every encoded stencil
+and checks it when decoding, and it calls the build-id op without
+checking that one is set. Servo only registered the op when wasm was
+enabled, and the id was the constant "Servo", so bytecode encoded by
+one build would be accepted by any other.
+
+Register the op whenever a runtime is created, and make the id "Servo-"
+followed by the GNU build id of the binary that contains Servo. The
+linker derives that id from the linked code, so it changes with every
+change to Servo or to SpiderMonkey, including local patches that keep
+the crate versions. `servo_base::build_id` reads it with
+`dl_iterate_phdr` on Linux, Android and OpenHarmony; elsewhere it is
+None, the id stays "Servo", and callers must not persist encoded
+stencils.
+
+This is the first step of the persistent bytecode cache, which keys
+its entries with the same id. It does not depend on the rest of the
+cache.
+
+Validation: `./mach check --locked` passes at this commit. `./mach test-unit -p servo-base`: 39 tests pass, including new tests that parse build-id notes (among other notes, and truncated) and that the test binary has a build id on Linux.
+AI-assisted: Yes (agent session; written and tested by the agent)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ components/script/runtime/script_runtime.rs |  26 ++--
+ components/shared/base/build_id.rs          | 141 ++++++++++++++++++++
+ components/shared/base/lib.rs               |   1 +
+ 3 files changed, 160 insertions(+), 8 deletions(-)
+ create mode 100644 components/shared/base/build_id.rs
+
+diff --git a/components/script/runtime/script_runtime.rs b/components/script/runtime/script_runtime.rs
+index 7f8e480b5de..a643e454463 100644
+--- a/components/script/runtime/script_runtime.rs
++++ b/components/script/runtime/script_runtime.rs
+@@ -15,6 +15,7 @@ use std::ops::{Deref, DerefMut};
+ use std::os::raw::c_void;
+ use std::ptr::NonNull;
+ use std::rc::Weak;
++use std::sync::LazyLock;
+ use std::time::Instant;
+ use std::{os, ptr};
+ 
+@@ -742,12 +743,9 @@ impl Runtime {
+         };
+         let wasm_enabled = pref!(js_wasm_enabled);
+         cx_opts.set_wasm_(wasm_enabled);
+-        if wasm_enabled {
+-            // If WASM is enabled without setting the buildIdOp,
+-            // initializing a module will report an out of memory error.
+-            // https://dxr.mozilla.org/mozilla-central/source/js/src/wasm/WasmTypes.cpp#458
+-            unsafe { SetProcessBuildIdOp(Some(servo_build_id)) };
+-        }
++        // Wasm modules and encoded stencils both ask for the build id, and SpiderMonkey calls
++        // the op without checking that it is set.
++        unsafe { SetProcessBuildIdOp(Some(servo_build_id)) };
+         cx_opts.set_wasmBaseline_(pref!(js_wasm_baseline_enabled));
+         cx_opts.set_wasmIon_(pref!(js_wasm_ion_enabled));
+ 
+@@ -1027,10 +1025,22 @@ unsafe extern "C" fn trace_rust_roots(tr: *mut JSTracer, data: *mut os::raw::c_v
+     trace!("done custom root handler");
+ }
+ 
++/// The build id SpiderMonkey writes into encoded stencils and checks when decoding them: "Servo-"
++/// and the binary's GNU build id in hex, so that bytecode one build encoded is never decoded by
++/// another. Without a build id, encoded stencils must not outlive the process.
++static SPIDERMONKEY_BUILD_ID: LazyLock<String> =
++    LazyLock::new(|| match servo_base::build_id::build_id() {
++        Some(id) => id.iter().fold(String::from("Servo-"), |mut hex, byte| {
++            hex.push_str(&format!("{byte:02x}"));
++            hex
++        }),
++        None => String::from("Servo"),
++    });
++
+ #[expect(unsafe_code)]
+ unsafe extern "C" fn servo_build_id(build_id: *mut BuildIdCharVector) -> bool {
+-    let servo_id = c"Servo";
+-    unsafe { SetBuildId(build_id, servo_id.as_ptr(), servo_id.count_bytes()) }
++    let servo_id = SPIDERMONKEY_BUILD_ID.as_bytes();
++    unsafe { SetBuildId(build_id, servo_id.as_ptr().cast(), servo_id.len()) }
+ }
+ 
+ #[expect(unsafe_code)]
+diff --git a/components/shared/base/build_id.rs b/components/shared/base/build_id.rs
+new file mode 100644
+index 00000000000..c230d593bee
+--- /dev/null
++++ b/components/shared/base/build_id.rs
+@@ -0,0 +1,141 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Identifies the running build, for data that only the exact same code may read back.
++
++use std::sync::LazyLock;
++
++static BUILD_ID: LazyLock<Option<Vec<u8>>> = LazyLock::new(read_build_id);
++
++/// The GNU build id of the binary that contains Servo, if it has one. The linker derives it from
++/// the linked code, so every change to Servo or to the libraries linked into it, SpiderMonkey
++/// included, produces a different one.
++pub fn build_id() -> Option<&'static [u8]> {
++    BUILD_ID.as_deref()
++}
++
++#[cfg(any(target_os = "linux", target_os = "android"))]
++#[expect(unsafe_code)]
++fn read_build_id() -> Option<Vec<u8>> {
++    use std::ffi::{c_int, c_void};
++
++    use libc::{PT_LOAD, PT_NOTE, dl_iterate_phdr, dl_phdr_info, size_t};
++
++    struct Search {
++        address: usize,
++        build_id: Option<Vec<u8>>,
++    }
++
++    unsafe extern "C" fn visit(info: *mut dl_phdr_info, _: size_t, data: *mut c_void) -> c_int {
++        // SAFETY: `dl_iterate_phdr` passes a valid `info` for the duration of the call, and
++        // `data` is the `Search` passed below, which outlives the iteration.
++        let (info, search) = unsafe { (&*info, &mut *(data as *mut Search)) };
++        let base = info.dlpi_addr as usize;
++        // SAFETY: `dlpi_phdr` points to `dlpi_phnum` program headers of a loaded object.
++        let headers =
++            unsafe { std::slice::from_raw_parts(info.dlpi_phdr, info.dlpi_phnum as usize) };
++        let contains_address = headers.iter().any(|header| {
++            let start = base + header.p_vaddr as usize;
++            header.p_type == PT_LOAD &&
++                (start..start + header.p_memsz as usize).contains(&search.address)
++        });
++        if !contains_address {
++            return 0;
++        }
++        for header in headers.iter().filter(|header| header.p_type == PT_NOTE) {
++            // SAFETY: a note segment of a loaded object stays mapped while the object is loaded,
++            // which Servo's own binary is for the life of the process.
++            let notes = unsafe {
++                std::slice::from_raw_parts(
++                    (base + header.p_vaddr as usize) as *const u8,
++                    header.p_memsz as usize,
++                )
++            };
++            if let Some(id) = find_gnu_build_id(notes, header.p_align as usize) {
++                search.build_id = Some(id.to_vec());
++                break;
++            }
++        }
++        1
++    }
++
++    let mut search = Search {
++        address: read_build_id as fn() -> Option<Vec<u8>> as usize,
++        build_id: None,
++    };
++    // SAFETY: `visit` only reads the headers it is given, and `search` lives across the call.
++    unsafe { dl_iterate_phdr(Some(visit), &mut search as *mut Search as *mut c_void) };
++    search.build_id.filter(|id| !id.is_empty())
++}
++
++#[cfg(not(any(target_os = "linux", target_os = "android")))]
++fn read_build_id() -> Option<Vec<u8>> {
++    None
++}
++
++/// Finds the `NT_GNU_BUILD_ID` note in the contents of a `PT_NOTE` segment whose entries are
++/// padded to `alignment` bytes (4, or 8 for some 64-bit segments).
++fn find_gnu_build_id(mut notes: &[u8], alignment: usize) -> Option<&[u8]> {
++    const NT_GNU_BUILD_ID: usize = 3;
++    let alignment = alignment.max(4);
++    let pad = |size: usize| size.next_multiple_of(alignment);
++    while notes.len() >= 12 {
++        let word = |offset: usize| {
++            u32::from_ne_bytes(notes[offset..offset + 4].try_into().unwrap()) as usize
++        };
++        let (name_size, description_size, kind) = (word(0), word(4), word(8));
++        let description_start = 12 + pad(name_size);
++        let next = description_start.checked_add(pad(description_size))?;
++        if next > notes.len() {
++            return None;
++        }
++        if kind == NT_GNU_BUILD_ID && notes[12..12 + name_size] == *b"GNU\0" {
++            return Some(&notes[description_start..description_start + description_size]);
++        }
++        notes = &notes[next..];
++    }
++    None
++}
++
++#[cfg(test)]
++mod tests {
++    use super::find_gnu_build_id;
++
++    fn note(name: &[u8], kind: u32, description: &[u8]) -> Vec<u8> {
++        let mut bytes = Vec::new();
++        bytes.extend_from_slice(&(name.len() as u32).to_ne_bytes());
++        bytes.extend_from_slice(&(description.len() as u32).to_ne_bytes());
++        bytes.extend_from_slice(&kind.to_ne_bytes());
++        bytes.extend_from_slice(name);
++        bytes.resize(bytes.len().next_multiple_of(4), 0);
++        bytes.extend_from_slice(description);
++        bytes.resize(bytes.len().next_multiple_of(4), 0);
++        bytes
++    }
++
++    #[test]
++    fn finds_the_build_id_among_other_notes() {
++        let mut notes = note(b"GNU\0", 1, &[0, 0, 0, 0, 3, 0, 0, 0]);
++        notes.extend(note(b"Go\0\0", 3, b"not-gnu"));
++        notes.extend(note(b"GNU\0", 3, &[0xde, 0xad, 0xbe, 0xef, 0x01]));
++        assert_eq!(
++            find_gnu_build_id(&notes, 4),
++            Some(&[0xde, 0xad, 0xbe, 0xef, 0x01][..])
++        );
++    }
++
++    #[test]
++    fn rejects_truncated_notes() {
++        let notes = note(b"GNU\0", 3, &[1; 20]);
++        assert_eq!(find_gnu_build_id(&notes[..notes.len() - 4], 4), None);
++        assert_eq!(find_gnu_build_id(&[], 4), None);
++    }
++
++    #[cfg(any(target_os = "linux", target_os = "android"))]
++    #[test]
++    fn the_test_binary_has_a_build_id() {
++        // Linkers on these platforms emit a build id unless told not to.
++        assert!(super::build_id().is_some_and(|id| id.len() >= 8));
++    }
++}
+diff --git a/components/shared/base/lib.rs b/components/shared/base/lib.rs
+index 14a13e3cf69..74a1c6c4796 100644
+--- a/components/shared/base/lib.rs
++++ b/components/shared/base/lib.rs
+@@ -9,6 +9,7 @@
+ //! You should almost never need to add a data type to this crate. Instead look for
+ //! a more shared crate that has fewer dependents.
+ 
++pub mod build_id;
+ pub mod cross_process_instant;
+ pub mod generic_channel;
+ #[macro_use]

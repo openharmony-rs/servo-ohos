@@ -1,0 +1,96 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jonathan Schwender <schwenderjonathan@gmail.com>
+Date: Sun, 13 Dec 2026 19:00:42 +0000
+Subject: [PATCH] third_party: Build the vendored SpiderMonkey from source by
+ default
+
+The build script of mozjs_sys downloads the archive that upstream built
+for the release with the crate's version, which holds SpiderMonkey, the
+compiled glue and the generated bindings. The vendored copy must not
+link it once a patch changes any of those: at best the build fails on a
+missing binding, at worst it runs without a patch to SpiderMonkey.
+
+Add a mozjs patch that builds from source unless `MOZJS_ARCHIVE` names
+an archive. SpiderMonkey needs clang 19 or newer; where the default
+compiler is older, set `CC` and `CXX` for a host build, or
+`HOST_CC` and `HOST_CXX` for a cross build.
+
+`update.sh --export-patches` no longer numbers the subjects of the
+patches, so that adding a patch leaves the files of the others alone.
+
+Validation: `third_party/patches/mozjs/update.sh --check` reproduces the committed copy, and `cargo metadata --locked` passes. `./mach check` without MOZJS_FROM_SOURCE builds SpiderMonkey from source at this commit (a new libjs_static.a in the build directory of mozjs_sys). Builds and tests: see the last patch of the bytecode cache series, which this patch prepares.
+AI-assisted: Yes (agent session; written and tested by the agent)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ ...ey-from-source-unless-an-archive-is-.patch | 35 +++++++++++++++++++
+ third_party/patches/mozjs/update.sh           |  8 ++---
+ 2 files changed, 39 insertions(+), 4 deletions(-)
+ create mode 100644 third_party/patches/mozjs/0002-Build-SpiderMonkey-from-source-unless-an-archive-is-.patch
+
+diff --git a/third_party/patches/mozjs/0002-Build-SpiderMonkey-from-source-unless-an-archive-is-.patch b/third_party/patches/mozjs/0002-Build-SpiderMonkey-from-source-unless-an-archive-is-.patch
+new file mode 100644
+index 00000000000..674007df8cb
+--- /dev/null
++++ b/third_party/patches/mozjs/0002-Build-SpiderMonkey-from-source-unless-an-archive-is-.patch
+@@ -0,0 +1,35 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: Jonathan Schwender <schwenderjonathan@gmail.com>
++Date: Sun, 13 Dec 2026 18:58:16 +0000
++Subject: [PATCH] Build SpiderMonkey from source unless an archive is given
++
++The build script downloads the archive that upstream built for the
++release with the crate's version, which holds SpiderMonkey, the compiled
++glue and the generated bindings. A copy of mozjs with patches to any of
++those must not link it: at best the build fails on a missing binding, at
++worst it silently runs without a patch to SpiderMonkey.
++
++Build from source by default. `MOZJS_ARCHIVE` still selects an archive,
++for one that was built from the same sources with
++`MOZJS_CREATE_ARCHIVE`.
++
++Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
++---
++ mozjs-sys/build.rs | 4 +++-
++ 1 file changed, 3 insertions(+), 1 deletion(-)
++
++diff --git a/mozjs-sys/build.rs b/mozjs-sys/build.rs
++index 53f4872dc4..042a2b0fae 100644
++--- a/mozjs-sys/build.rs
+++++ b/mozjs-sys/build.rs
++@@ -533,7 +533,9 @@ fn should_build_from_source() -> bool {
++         println!("jitspew feature is enabled. Building from source directly.");
++         true
++     } else {
++-        false
+++        // The archives of upstream's releases were built without the patches of this copy.
+++        println!("MOZJS_ARCHIVE is not set. Building from source directly.");
+++        true
++     }
++ }
++ 
+diff --git a/third_party/patches/mozjs/update.sh b/third_party/patches/mozjs/update.sh
+index 6d2b353efec..50476083029 100755
+--- a/third_party/patches/mozjs/update.sh
++++ b/third_party/patches/mozjs/update.sh
+@@ -17,9 +17,9 @@
+ # bump only needs upstream's Cargo.lock and a re-run of this script. The script fails if the
+ # tag's `mozjs` is not the version Cargo.toml requires, since Cargo would leave the patch unused.
+ #
+-# SpiderMonkey's prebuilt archive, which the build script of `mozjs_sys` downloads by version,
+-# holds the compiled glue (mozjs-sys/src/) and its bindings. A patch that changes what is in the
+-# archive only takes effect in builds with MOZJS_FROM_SOURCE=1.
++# SpiderMonkey's prebuilt archive, which the build script of `mozjs_sys` would download by
++# version, holds SpiderMonkey, the compiled glue (mozjs-sys/src/) and its bindings, all without
++# the patches here. So one of the patches makes the build script build from source by default.
+ #
+ # UNUSED_PYTHON lists the packages under mozjs-sys/mozjs/third_party/python/ that are left out:
+ # SpiderMonkey bundles them for Firefox tooling, and no file of them is read when building it from
+@@ -61,7 +61,7 @@ if [ "${1-}" = --export-patches ]; then
+     repo=$2
+     rev=$3
+     rm -f ./*.patch
+-    git -C "$repo" format-patch --quiet --zero-commit --no-signature -o "$PWD" "$upstream_commit..$rev"
++    git -C "$repo" format-patch --quiet --zero-commit --no-signature --no-numbered -o "$PWD" "$upstream_commit..$rev"
+     echo "Exported $(ls ./*.patch 2>/dev/null | wc -l) patches to $PWD."
+     exit 0
+ fi

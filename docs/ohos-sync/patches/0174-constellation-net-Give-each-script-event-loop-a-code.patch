@@ -1,0 +1,599 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jonathan Schwender <schwenderjonathan@gmail.com>
+Date: Fri, 4 Dec 2026 14:35:05 +0000
+Subject: [PATCH] constellation, net: Give each script event loop a code cache
+ client bound to its site
+
+The constellation now opens the bytecode store at startup and gives
+every script event loop it spawns, through `InitialScriptState`, a
+`CodeCacheClient` that carries the event loop's site: the scheme and
+registrable domain of the URL the event loop is created for. The client is a `GenericCallback`
+created in the constellation's process, so in multiprocess mode the
+content process cannot choose the site it reads and writes under, as
+with Chromium's per-renderer code cache host and Firefox's checks of
+the remote type. Private event loops and those without a site
+(sandboxed origins, hostless URLs) get no client.
+
+If an event loop panics, or its content process exits with a failure,
+the constellation tells the store to drop what that event loop stored
+in this session. A sandboxed process's exit status is not available, so
+that case is not covered.
+
+`NetworkManager::clear_cache` clears the bytecode cache too, and the
+hidden `NetworkManager::code_cache_entries` lists its entries, for tests
+and diagnostics.
+
+A navigation that is redirected to another site stays in its event
+loop, so the site of a client is not always that of the documents that
+use it. With content processes, script therefore only uses the cache
+for documents of the client's site. That does not hold back a process
+which a document of another site has compromised; for that, the
+constellation would have to move a cross-site redirect to another event
+loop.
+
+Script does not use the client yet; that is the next change.
+
+Validation: `./mach check` passes at this commit. Builds and tests: see the last patch of the series.
+AI-assisted: Yes (agent session; designed, written and tested by the agent)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ components/constellation/constellation.rs   | 29 +++++++++++++++--
+ components/constellation/event_loop.rs      | 15 ++++++++-
+ components/constellation/process_manager.rs | 35 ++++++++++++++-------
+ components/net/code_cache/mod.rs            | 12 ++++++-
+ components/net/resource_thread.rs           | 18 +++++++++++
+ components/net/tests/http_loader.rs         |  2 ++
+ components/net/tests/resource_thread.rs     |  1 +
+ components/servo/lib.rs                     |  2 ++
+ components/servo/network_manager.rs         | 10 +++++-
+ components/servo/servo.rs                   |  6 ++++
+ components/shared/base/id.rs                |  6 ++++
+ components/shared/net/code_cache.rs         |  8 +++++
+ components/shared/net/lib.rs                | 12 ++++++-
+ components/shared/script/lib.rs             |  3 ++
+ 14 files changed, 140 insertions(+), 19 deletions(-)
+
+diff --git a/components/constellation/constellation.rs b/components/constellation/constellation.rs
+index 3467aa0a075..b6373b968b4 100644
+--- a/components/constellation/constellation.rs
++++ b/components/constellation/constellation.rs
+@@ -124,6 +124,7 @@ use layout_api::{LayoutFactory, ScriptThreadFactory};
+ use log::{debug, error, info, trace, warn};
+ use media::WindowGLContext;
+ use net::image_cache::ImageCacheFactoryImpl;
++use net_traits::code_cache::{CodeCacheProvider, site_key};
+ use net_traits::pub_domains::registered_domain_name;
+ use net_traits::{self, AsyncRuntime, FetchThread, ResourceThreads};
+ use paint_api::{
+@@ -374,6 +375,9 @@ pub struct Constellation<STF, SWF> {
+     /// for public browsing, and one for private browsing.
+     pub(crate) public_resource_threads: ResourceThreads,
+ 
++    /// The JavaScript bytecode cache, if there is one. See [`InitialConstellationState`].
++    pub(crate) code_cache: Option<Box<dyn CodeCacheProvider>>,
++
+     /// Channels for the constellation to send messages to the private
+     /// resource-related threads.  There are two groups of resource
+     /// threads: one for public browsing, and one for private
+@@ -565,6 +569,10 @@ pub struct InitialConstellationState {
+     /// A channel to the resource thread.
+     pub private_resource_threads: ResourceThreads,
+ 
++    /// The JavaScript bytecode cache, which hands each script event loop a client bound to its
++    /// site.
++    pub code_cache: Option<Box<dyn CodeCacheProvider>>,
++
+     /// A channel to the storage thread.
+     pub public_storage_threads: StorageThreads,
+ 
+@@ -713,6 +721,7 @@ where
+                     bluetooth_ipc_sender: state.bluetooth_thread,
+                     public_resource_threads: state.public_resource_threads,
+                     private_resource_threads: state.private_resource_threads,
++                    code_cache: state.code_cache,
+                     public_storage_threads: state.public_storage_threads,
+                     private_storage_threads: state.private_storage_threads,
+                     system_font_service: state.system_font_service,
+@@ -967,7 +976,10 @@ where
+             return Ok(event_loop);
+         }
+ 
+-        let event_loop = EventLoop::spawn(self, is_private)?;
++        let code_cache_site = registered_domain_name
++            .as_ref()
++            .and_then(|_| site_key(&load_data.url.origin()));
++        let event_loop = EventLoop::spawn(self, is_private, code_cache_site)?;
+         if let Some(registered_domain_name) = registered_domain_name {
+             self.set_event_loop(&event_loop, registered_domain_name, &webview_id);
+         }
+@@ -1247,7 +1259,13 @@ where
+                 self.handle_request_from_background_hang_monitor(message);
+             },
+             #[cfg(feature = "multiprocess")]
+-            Request::RemoveProcess(index) => self.process_manager.remove(index),
++            Request::RemoveProcess(index) => {
++                if let Some(event_loop_id) = self.process_manager.remove(index) &&
++                    let Some(code_cache) = &self.code_cache
++                {
++                    code_cache.drop_written_by(event_loop_id.into());
++                }
++            },
+             #[cfg(not(feature = "multiprocess"))]
+             Request::RemoveProcess(_) => {},
+         }
+@@ -2578,7 +2596,7 @@ where
+ 
+                     if let Ok(process) = content.spawn_multiprocess() {
+                         let crossbeam_receiver = receiver.route_preserving_errors();
+-                        self.process_manager.add(crossbeam_receiver, process);
++                        self.process_manager.add(crossbeam_receiver, process, None);
+                     } else {
+                         return warn!("Failed to spawn process for SW manager.");
+                     }
+@@ -3039,6 +3057,11 @@ where
+         };
+         debug!("Panic handler for {event_loop_id:?}: {reason:?}",);
+ 
++        // What a crashed event loop stored in the bytecode cache can no longer be trusted.
++        if let Some(code_cache) = &self.code_cache {
++            code_cache.drop_written_by(event_loop_id.into());
++        }
++
+         let mut webview_ids = HashSet::new();
+         let mut crashed_pipelines = Vec::new();
+         for pipeline in self.pipelines.values() {
+diff --git a/components/constellation/event_loop.rs b/components/constellation/event_loop.rs
+index 29f71b59d6b..1c35c322822 100644
+--- a/components/constellation/event_loop.rs
++++ b/components/constellation/event_loop.rs
+@@ -15,6 +15,7 @@ use embedder_traits::ScriptToEmbedderChan;
+ use layout_api::ScriptThreadFactory;
+ use log::error;
+ use media::WindowGLContext;
++use net_traits::code_cache::SiteCodeCacheClient;
+ use script_traits::{InitialScriptState, ScriptThreadMessage};
+ use serde::{Deserialize, Serialize};
+ use servo_base::generic_channel::{GenericReceiver, GenericSender, SendError};
+@@ -63,9 +64,12 @@ impl Drop for EventLoop {
+ }
+ 
+ impl EventLoop {
++    /// Spawns an event loop. `code_cache_site` is the site that its bytecode cache client is
++    /// bound to, if its documents have one.
+     pub(crate) fn spawn<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory>(
+         constellation: &mut Constellation<STF, SWF>,
+         is_private: bool,
++        code_cache_site: Option<String>,
+     ) -> Result<Rc<Self>, SendError> {
+         let (script_chan, script_port) =
+             servo_base::generic_channel::channel().expect("Pipeline script chan");
+@@ -86,6 +90,14 @@ impl EventLoop {
+         };
+ 
+         let event_loop_id = ScriptEventLoopId::new();
++        // The client carries the site of this event loop's documents, so that its process can
++        // only reach the bytecode that this site stored.
++        let code_cache = match (&constellation.code_cache, code_cache_site, is_private) {
++            (Some(code_cache), Some(site), false) => code_cache
++                .client(site.clone(), event_loop_id.into())
++                .map(|client| SiteCodeCacheClient { site, client }),
++            _ => None,
++        };
+         let initial_script_state = InitialScriptState {
+             id: event_loop_id,
+             script_to_constellation_sender: constellation.script_sender.clone(),
+@@ -97,6 +109,7 @@ impl EventLoop {
+             bluetooth_sender: constellation.bluetooth_ipc_sender.clone(),
+             system_font_service: constellation.system_font_service.to_sender(),
+             resource_threads,
++            code_cache,
+             storage_threads,
+             time_profiler_sender: constellation.time_profiler_chan.clone(),
+             memory_profiler_sender: constellation.mem_profiler_chan.clone(),
+@@ -184,7 +197,7 @@ impl EventLoop {
+         let crossbeam_receiver = lifeline_receiver.route_preserving_errors();
+         constellation
+             .process_manager
+-            .add(crossbeam_receiver, process);
++            .add(crossbeam_receiver, process, Some(id));
+ 
+         Ok(Self {
+             script_chan,
+diff --git a/components/constellation/process_manager.rs b/components/constellation/process_manager.rs
+index 0701d08243d..cf6d53a9501 100644
+--- a/components/constellation/process_manager.rs
++++ b/components/constellation/process_manager.rs
+@@ -8,6 +8,7 @@ use crossbeam_channel::{Receiver, Select};
+ use log::{debug, warn};
+ use profile_traits::mem::{ProfilerChan, ProfilerMsg};
+ use servo_base::generic_channel::SendError;
++use servo_base::id::ScriptEventLoopId;
+ 
+ pub enum Process {
+     Unsandboxed(Child),
+@@ -22,14 +23,14 @@ impl Process {
+         }
+     }
+ 
+-    fn wait(&mut self) {
++    /// Waits for the process to exit, and returns whether it failed, if that is known.
++    fn wait(&mut self) -> Option<bool> {
+         match self {
+-            Self::Unsandboxed(child) => {
+-                let _ = child.wait();
+-            },
++            Self::Unsandboxed(child) => child.wait().ok().map(|status| !status.success()),
+             Self::Sandboxed(_pid) => {
+                 // TODO: use nix::waitpid() on supported platforms.
+                 warn!("wait() is not yet implemented for sandboxed processes.");
++                None
+             },
+         }
+     }
+@@ -38,7 +39,9 @@ impl Process {
+ type ProcessReceiver = Receiver<Result<(), SendError>>;
+ 
+ pub(crate) struct ProcessManager {
+-    processes: Vec<(Process, ProcessReceiver)>,
++    /// Each process, the receiver that disconnects when it exits, and the script event loop it
++    /// runs, if any.
++    processes: Vec<(Process, ProcessReceiver, Option<ScriptEventLoopId>)>,
+     mem_profiler_chan: ProfilerChan,
+ }
+ 
+@@ -50,25 +53,32 @@ impl ProcessManager {
+         }
+     }
+ 
+-    pub fn add(&mut self, receiver: ProcessReceiver, process: Process) {
++    pub fn add(
++        &mut self,
++        receiver: ProcessReceiver,
++        process: Process,
++        event_loop: Option<ScriptEventLoopId>,
++    ) {
+         debug!("Adding process pid={}", process.pid());
+-        self.processes.push((process, receiver));
++        self.processes.push((process, receiver, event_loop));
+     }
+ 
+     pub fn register<'a>(&'a self, select: &mut Select<'a>) {
+-        for (_, receiver) in &self.processes {
++        for (_, receiver, _) in &self.processes {
+             select.recv(receiver);
+         }
+     }
+ 
+     pub fn receiver_at(&self, index: usize) -> &ProcessReceiver {
+-        let (_, receiver) = &self.processes[index];
++        let (_, receiver, _) = &self.processes[index];
+         receiver
+     }
+ 
++    /// Forgets the process at `index` once it has exited. Returns its script event loop if the
++    /// process is known to have failed.
+     #[servo_tracing::instrument(skip_all)]
+-    pub fn remove(&mut self, index: usize) {
+-        let (mut process, _) = self.processes.swap_remove(index);
++    pub fn remove(&mut self, index: usize) -> Option<ScriptEventLoopId> {
++        let (mut process, _, event_loop) = self.processes.swap_remove(index);
+         debug!("Removing process pid={}", process.pid());
+         // Unregister this process system memory profiler
+         self.mem_profiler_chan
+@@ -76,6 +86,7 @@ impl ProcessManager {
+                 "system-content-{}",
+                 process.pid()
+             )));
+-        process.wait();
++        let failed = process.wait();
++        event_loop.filter(|_| failed == Some(true))
+     }
+ }
+diff --git a/components/net/code_cache/mod.rs b/components/net/code_cache/mod.rs
+index b8f863f0de8..8dc74aca77b 100644
+--- a/components/net/code_cache/mod.rs
++++ b/components/net/code_cache/mod.rs
+@@ -29,7 +29,7 @@ use crossbeam_channel::{Receiver, Sender};
+ use log::debug;
+ use net_traits::code_cache::{
+     CodeCacheClient, CodeCacheEntry, CodeCacheEntryInfo, CodeCacheKey, CodeCacheLookup,
+-    CodeCacheLookupReply, CodeCacheRequest, CodeCacheValidation,
++    CodeCacheLookupReply, CodeCacheProvider, CodeCacheRequest, CodeCacheValidation,
+ };
+ use parking_lot::Mutex;
+ use servo_base::generic_channel::{GenericCallback, GenericSender, GenericSharedMemory};
+@@ -232,6 +232,16 @@ impl CodeCacheStore {
+     }
+ }
+ 
++impl CodeCacheProvider for CodeCacheStore {
++    fn client(&self, site: String, writer: u64) -> Option<CodeCacheClient> {
++        CodeCacheStore::client(self, site, writer)
++    }
++
++    fn drop_written_by(&self, writer: u64) {
++        CodeCacheStore::drop_written_by(self, writer)
++    }
++}
++
+ struct Indexed {
+     site: String,
+     key: CodeCacheKey,
+diff --git a/components/net/resource_thread.rs b/components/net/resource_thread.rs
+index a79f5c1dc38..3212cd64cf3 100644
+--- a/components/net/resource_thread.rs
++++ b/components/net/resource_thread.rs
+@@ -49,6 +49,7 @@ use servo_url::{ImmutableOrigin, ServoUrl};
+ use tokio::sync::Mutex as TokioMutex;
+ 
+ use crate::async_runtime::{init_async_runtime, spawn_blocking_task, spawn_task};
++use crate::code_cache::CodeCacheStore;
+ use crate::connector::{
+     CACertificates, CertificateErrorOverrideManager, create_http_client, create_tls_config,
+ };
+@@ -94,6 +95,7 @@ pub fn new_resource_threads(
+     certificate_path: Option<String>,
+     ignore_certificate_errors: bool,
+     protocols: Arc<ProtocolRegistry>,
++    code_cache: Option<CodeCacheStore>,
+ ) -> (ResourceThreads, ResourceThreads, Box<dyn AsyncRuntime>) {
+     // Initialize the async runtime, and get a handle to it for use in clean shutdown.
+     let async_runtime = init_async_runtime();
+@@ -115,6 +117,7 @@ pub fn new_resource_threads(
+         ca_certificates,
+         ignore_certificate_errors,
+         protocols,
++        code_cache,
+     );
+     (
+         ResourceThreads::new(public_core),
+@@ -134,6 +137,7 @@ pub fn new_core_resource_thread(
+     ca_certificates: CACertificates<'static>,
+     ignore_certificate_errors: bool,
+     protocols: Arc<ProtocolRegistry>,
++    code_cache: Option<CodeCacheStore>,
+ ) -> (CoreResourceThread, CoreResourceThread) {
+     let (public_setup_chan, public_setup_port) = generic_channel::channel().unwrap();
+     let (private_setup_chan, private_setup_port) = generic_channel::channel().unwrap();
+@@ -164,6 +168,7 @@ pub fn new_core_resource_thread(
+                 ignore_certificate_errors,
+                 cancellation_listeners: Default::default(),
+                 cookie_listeners: Default::default(),
++                code_cache,
+             };
+ 
+             mem_profiler_chan.run_with_memory_reporting(
+@@ -194,6 +199,8 @@ struct ResourceChannelManager {
+     ignore_certificate_errors: bool,
+     cancellation_listeners: FxHashMap<RequestId, Weak<CancellationListener>>,
+     cookie_listeners: FxHashMap<CookieStoreId, GenericCallback<CookieAsyncResponse>>,
++    /// The JavaScript bytecode cache, which "clear cache" clears too.
++    code_cache: Option<CodeCacheStore>,
+ }
+ 
+ /// This returns a tuple HttpState and a private HttpState.
+@@ -663,8 +670,19 @@ impl ResourceChannelManager {
+                     sender.send_or_ignore(());
+                 }
+             },
++            CoreResourceMsg::GetCodeCacheEntries(sender) => {
++                let entries = self
++                    .code_cache
++                    .as_ref()
++                    .map(CodeCacheStore::entries)
++                    .unwrap_or_default();
++                sender.send_or_ignore(entries);
++            },
+             CoreResourceMsg::ClearCache(sender) => {
+                 spawn_blocking_task(http_state.http_cache.clear());
++                if let Some(code_cache) = &self.code_cache {
++                    code_cache.clear();
++                }
+                 if let Some(sender) = sender {
+                     sender.send_or_ignore(());
+                 }
+diff --git a/components/net/tests/http_loader.rs b/components/net/tests/http_loader.rs
+index aa4a1962b03..60d93955d1c 100644
+--- a/components/net/tests/http_loader.rs
++++ b/components/net/tests/http_loader.rs
+@@ -3368,6 +3368,7 @@ fn test_fetch_controller_reports_whether_a_fetch_was_suspended() {
+         CACertificates::Default,
+         false, /* ignore_certificate_errors */
+         Arc::new(ProtocolRegistry::with_internal_protocols()),
++        None,
+     );
+     let suspend = |controller: &FetchController| {
+         let (reply, receiver) = GenericCallback::new_blocking().unwrap();
+@@ -3471,6 +3472,7 @@ fn test_fetch_controller_suspends_and_resumes_a_fetch() {
+         CACertificates::Default,
+         false, /* ignore_certificate_errors */
+         Arc::new(ProtocolRegistry::with_internal_protocols()),
++        None,
+     );
+ 
+     let mut server = make_streaming_server(false, 1, STREAM_LENGTH, false);
+diff --git a/components/net/tests/resource_thread.rs b/components/net/tests/resource_thread.rs
+index 9f66aaee03f..1104e2d7095 100644
+--- a/components/net/tests/resource_thread.rs
++++ b/components/net/tests/resource_thread.rs
+@@ -33,6 +33,7 @@ fn test_exit() {
+         CACertificates::Default,
+         false, /* ignore_certificate_errors */
+         std::sync::Arc::new(ProtocolRegistry::default()),
++        None,
+     );
+     resource_thread.send(CoreResourceMsg::Exit(sender)).unwrap();
+     receiver.recv().unwrap();
+diff --git a/components/servo/lib.rs b/components/servo/lib.rs
+index 97a7487e026..e6a271630a7 100644
+--- a/components/servo/lib.rs
++++ b/components/servo/lib.rs
+@@ -75,6 +75,8 @@ pub use media::{
+ };
+ pub use net::image_cache::should_panic_hook_suppress_termination;
+ pub use net_traits::CookieSource;
++#[doc(hidden)]
++pub use net_traits::code_cache::CodeCacheEntryInfo;
+ // This API should probably not be exposed in this way. Instead there should be a fully
+ // fleshed out public domains API if we want to expose it.
+ pub use net_traits::pub_domains::is_reg_domain;
+diff --git a/components/servo/network_manager.rs b/components/servo/network_manager.rs
+index dd1e9fa56c7..de9acca5f9d 100644
+--- a/components/servo/network_manager.rs
++++ b/components/servo/network_manager.rs
+@@ -5,6 +5,7 @@
+ use std::collections::HashSet;
+ 
+ use net_traits::ResourceThreads;
++use net_traits::code_cache::CodeCacheEntryInfo;
+ use servo_constellation_traits::EmbedderToConstellationMessage;
+ 
+ use crate::proxies::ConstellationProxy;
+@@ -89,7 +90,14 @@ impl NetworkManager {
+             .notify_application_backgrounded();
+     }
+ 
+-    /// Clears the network (HTTP) cache.
++    /// Lists the entries of the JavaScript bytecode cache, with how often each was used in
++    /// this session. For tests and diagnostics; the format may change.
++    #[doc(hidden)]
++    pub fn code_cache_entries(&self) -> Vec<CodeCacheEntryInfo> {
++        self.public_resource_threads.code_cache_entries()
++    }
++
++    /// Clears the network (HTTP) cache and the JavaScript bytecode cache.
+     ///
+     /// This removes all cached network responses maintained by the networking
+     /// layer for both public and private browsing contexts.
+diff --git a/components/servo/servo.rs b/components/servo/servo.rs
+index 9fc32cb56a5..c9b851f7078 100644
+--- a/components/servo/servo.rs
++++ b/components/servo/servo.rs
+@@ -40,6 +40,7 @@ use net::resource_thread::new_resource_threads;
+ #[cfg(feature = "multiprocess")]
+ use net_traits::FetchThread;
+ use net_traits::ResourceThreads;
++use net_traits::code_cache::CodeCacheProvider;
+ use paint::{InitialPaintState, Paint};
+ pub use paint_api::rendering_context::RenderingContext;
+ use paint_api::{CrossProcessPaintApi, PaintMessage, PaintProxy};
+@@ -1071,6 +1072,7 @@ impl Servo {
+         });
+ 
+         let protocols = Arc::new(protocols);
++        let code_cache = net::code_cache::CodeCacheStore::open_default();
+         let (public_resource_threads, private_resource_threads, async_runtime) =
+             new_resource_threads(
+                 devtools_sender.clone(),
+@@ -1081,6 +1083,7 @@ impl Servo {
+                 opts.certificate_path.clone(),
+                 opts.ignore_certificate_errors,
+                 protocols.clone(),
++                code_cache.clone(),
+             );
+ 
+         let (private_storage_threads, public_storage_threads) = new_storage_threads(
+@@ -1102,6 +1105,7 @@ impl Servo {
+             protocols,
+             public_resource_threads.clone(),
+             private_resource_threads.clone(),
++            code_cache,
+             async_runtime,
+             public_storage_threads.clone(),
+             private_storage_threads.clone(),
+@@ -1327,6 +1331,7 @@ fn create_constellation(
+     protocols: Arc<ProtocolRegistry>,
+     public_resource_threads: ResourceThreads,
+     private_resource_threads: ResourceThreads,
++    code_cache: Option<net::code_cache::CodeCacheStore>,
+     async_runtime: Box<dyn net_traits::AsyncRuntime>,
+     public_storage_threads: StorageThreads,
+     private_storage_threads: StorageThreads,
+@@ -1359,6 +1364,7 @@ fn create_constellation(
+         system_font_service,
+         public_resource_threads,
+         private_resource_threads,
++        code_cache: code_cache.map(|code_cache| Box::new(code_cache) as Box<dyn CodeCacheProvider>),
+         public_storage_threads,
+         private_storage_threads,
+         time_profiler_chan,
+diff --git a/components/shared/base/id.rs b/components/shared/base/id.rs
+index ae4bd99fed3..6663d400c2d 100644
+--- a/components/shared/base/id.rs
++++ b/components/shared/base/id.rs
+@@ -589,6 +589,12 @@ impl ScriptEventLoopId {
+     }
+ }
+ 
++impl From<ScriptEventLoopId> for u64 {
++    fn from(id: ScriptEventLoopId) -> u64 {
++        id.0.into()
++    }
++}
++
+ impl fmt::Display for ScriptEventLoopId {
+     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+         write!(f, "{}", self.0)
+diff --git a/components/shared/net/code_cache.rs b/components/shared/net/code_cache.rs
+index 7eab42f55f3..785a0caeb10 100644
+--- a/components/shared/net/code_cache.rs
++++ b/components/shared/net/code_cache.rs
+@@ -115,6 +115,14 @@ pub fn site_key(origin: &ImmutableOrigin) -> Option<String> {
+     }
+ }
+ 
++/// The side of the cache that the constellation uses.
++pub trait CodeCacheProvider: Send {
++    /// The client for the script event loop `writer`, whose documents all belong to `site`.
++    fn client(&self, site: String, writer: u64) -> Option<CodeCacheClient>;
++    /// The event loop `writer` crashed: forget what it stored in this session.
++    fn drop_written_by(&self, writer: u64);
++}
++
+ /// A description of a stored entry, for embedders and tests.
+ #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+ pub struct CodeCacheEntryInfo {
+diff --git a/components/shared/net/lib.rs b/components/shared/net/lib.rs
+index 22b38001c58..28ab52f1fce 100644
+--- a/components/shared/net/lib.rs
++++ b/components/shared/net/lib.rs
+@@ -607,6 +607,14 @@ impl ResourceThreads {
+         receiver.recv().unwrap()
+     }
+ 
++    pub fn code_cache_entries(&self) -> Vec<code_cache::CodeCacheEntryInfo> {
++        let (sender, receiver) = generic_channel::channel().unwrap();
++        let _ = self
++            .core_thread
++            .send(CoreResourceMsg::GetCodeCacheEntries(sender));
++        receiver.recv().unwrap_or_default()
++    }
++
+     /// Tell the networking layer the embedding application moved to the background.
+     ///
+     /// Blocks until the networking layer has persisted what it needs to, so that
+@@ -877,7 +885,9 @@ pub enum CoreResourceMsg {
+     RemoveHistoryStates(Vec<HistoryStateId>),
+     /// Gets a list of origin descriptors derived from entries in the cache
+     GetCacheEntries(GenericSender<Vec<CacheEntryDescriptor>>),
+-    /// Clear the network cache.
++    /// Lists the entries of the JavaScript bytecode cache.
++    GetCodeCacheEntries(GenericSender<Vec<code_cache::CodeCacheEntryInfo>>),
++    /// Clear the network cache and the JavaScript bytecode cache.
+     ClearCache(Option<GenericSender<()>>),
+     /// The embedding application moved to the background. Persist any network
+     /// state that is otherwise only written on a timer, because a backgrounded
+diff --git a/components/shared/script/lib.rs b/components/shared/script/lib.rs
+index 3520ca762d3..e1b7c96a421 100644
+--- a/components/shared/script/lib.rs
++++ b/components/shared/script/lib.rs
+@@ -490,6 +490,9 @@ pub struct InitialScriptState {
+     pub system_font_service: SystemFontServiceProxySender,
+     /// A channel to the resource manager thread.
+     pub resource_threads: ResourceThreads,
++    /// This event loop's access to the JavaScript bytecode cache, bound to its site. `None` for
++    /// private event loops, those without a site, or without a cache.
++    pub code_cache: Option<net_traits::code_cache::SiteCodeCacheClient>,
+     /// A channel to the storage manager thread.
+     pub storage_threads: StorageThreads,
+     /// A channel to the bluetooth thread.

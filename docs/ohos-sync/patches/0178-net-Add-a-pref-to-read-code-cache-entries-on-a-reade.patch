@@ -1,0 +1,389 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jonathan Schwender <schwenderjonathan@gmail.com>
+Date: Sun, 13 Dec 2026 17:52:33 +0000
+Subject: [PATCH] net: Add a pref to read code cache entries on a reader thread
+
+Answering a lookup on the script thread that asks keeps lookups out of
+the queue of writes, but the script thread then reads and hashes the
+entry itself, about 2.8 ms per MiB on a HarmonyOS phone. When the
+script's body is served by the HTTP cache it would have waited that long
+for the answer anyway. When the body comes from the network, or when a
+module graph has many cached modules, a thread of the cache could read
+the entry meanwhile.
+
+With the new pref `js_code_cache_reader_thread`, off by default, the
+thread that receives a lookup only consults the index. It answers a
+lookup that finds no entry at once, and hands one that finds an entry to
+a reader thread, which lookups from content processes already used.
+Script then waits at the end of the body for the answer, at most 50 ms.
+The pref is there to compare the two on real pages before choosing one.
+
+On a HarmonyOS phone (release build, no JIT, 10 runs per mode, the two
+modes alternated), with the pref against without:
+
+- A script from the HTTP cache: 28.5 against 23.6 ms for tailwind, 32.0
+  against 30.1 for echarts and 154.6 against 136.7 for mermaid. The
+  script thread waits for the reader thread as long as it would read
+  itself, and pays for the hand-over.
+- A script whose body arrives over 300 ms from the network loads as fast
+  in both modes, but the script thread is blocked for 7.2 against 24.9
+  ms during the download for mermaid, and 7.7 against 12.6 for echarts.
+- A graph of 21 modules from the HTTP cache with 29 MiB of stencils:
+  118.9 against 156.6 ms, as the reader thread reads the next entries
+  while the script thread decodes.
+
+`CodeCacheStore::open` takes the mode as an argument, so that tests need
+not set a pref, and lookups from content processes now also get the
+answer for a missing entry without a hop to the reader thread.
+
+Validation: `./mach test-unit -p servo-net code_cache` passes (16 tests, three runs; the new one covers a miss, a hit and a damaged entry with the reader thread). The 15 tests of components/servo/tests/code_cache.rs pass: a new warm start with the pref, and the late answer and HTTP cache tests each with the pref and, for the late answer, with content processes. On this commit, the last of the bytecode cache series: `./mach clippy --locked -- -- --deny warnings`, `RUSTFLAGS="-D warnings" ./mach build --use-crown --locked --profile checked-release`, the same for `--ohos` in both flavors (each with a signed HAP), and `./mach test-unit --profile checked-release` with and without `--doc` pass; `./mach test-tidy` reports one error, a cargo-deny advisory for p521 0.14.0. Every patch of the series passes `./mach check` on its own.
+AI-assisted: Yes (agent session; designed with the maintainer, written and tested by the agent)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ components/config/prefs.rs           |  7 ++-
+ components/net/code_cache/mod.rs     | 68 ++++++++++++++++++++++------
+ components/net/tests/code_cache.rs   | 56 ++++++++++++++++++++++-
+ components/servo/tests/code_cache.rs | 53 +++++++++++++++++-----
+ 4 files changed, 156 insertions(+), 28 deletions(-)
+
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index f2e8d210360..305d2b4fd3e 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -283,9 +283,13 @@ pub struct Preferences {
+     pub js_code_cache_enabled: bool,
+     /// How long after a document's load event its scripts are encoded for the code cache.
+     pub js_code_cache_encode_delay_ms: i64,
++    /// Read the code cache's entries on a thread of the cache, in parallel with the script's
++    /// fetch, instead of on the script thread when it asks. With content processes this is always
++    /// the case.
++    pub js_code_cache_reader_thread: bool,
+     /// The disk budget of the code cache, in bytes. One entry may take an eighth of it.
+     pub js_code_cache_size: i64,
+-    /// Delay the code cache's answers to lookups by this long, for tests.
++    /// Delay the answers of the code cache's reader thread by this long, for tests.
+     pub js_code_cache_testing_lookup_delay_ms: i64,
+     /// Report every code cache decision as a console message, for tests.
+     pub js_code_cache_trace: bool,
+@@ -588,6 +592,7 @@ impl Preferences {
+             js_baseline_jit_unsafe_eager_compilation_enabled: false,
+             js_code_cache_enabled: true,
+             js_code_cache_encode_delay_ms: 1000,
++            js_code_cache_reader_thread: false,
+             js_code_cache_size: 128 * 1024 * 1024,
+             js_code_cache_testing_lookup_delay_ms: 0,
+             js_code_cache_trace: false,
+diff --git a/components/net/code_cache/mod.rs b/components/net/code_cache/mod.rs
+index 8dc74aca77b..ab26f3879ab 100644
+--- a/components/net/code_cache/mod.rs
++++ b/components/net/code_cache/mod.rs
+@@ -51,6 +51,17 @@ pub enum WriteStrategy {
+     SecondUse,
+ }
+ 
++/// Where the cache reads the entry that a lookup finds.
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub enum LookupMode {
++    /// On the thread the request arrives on, before the request returns. Only for requests from
++    /// this process: they arrive on the script thread that asks.
++    OnCaller,
++    /// On a thread of the cache, while the script's fetch goes on. A lookup that finds no entry
++    /// is still answered on the thread the request arrives on.
++    OnReaderThread,
++}
++
+ #[derive(Clone, Copy, Debug)]
+ pub struct Limits {
+     /// The total size of all entries on disk.
+@@ -75,16 +86,17 @@ impl Limits {
+ /// A handle to the cache. Cloning it is cheap.
+ ///
+ /// A lookup is answered on the thread its request arrives on, which with a single process is the
+-/// script thread that asks, so the answer is there before the request returns. Requests from
+-/// other processes arrive on the IPC router's thread, which must not do such work, so then
+-/// lookups have a thread of their own. Entries are written on the writer thread. The index is
+-/// shared between these threads behind a lock, which is never held while an entry's data is read,
+-/// hashed or written.
++/// script thread that asks, so the answer is there before the request returns. With
++/// [`LookupMode::OnReaderThread`], that thread only consults the index, and entries are read on
++/// a thread of their own: requests from other processes arrive on the IPC router's thread, which
++/// must not read files. Entries are written on the writer thread. The index is shared between
++/// these threads behind a lock, which is never held while an entry's data is read, hashed or
++/// written.
+ #[derive(Clone)]
+ pub struct CodeCacheStore {
+     shared: Arc<Shared>,
+     writes: Sender<WriteJob>,
+-    /// Where lookups go if they must not run on the thread that receives them.
++    /// Where the lookups that find an entry go, with [`LookupMode::OnReaderThread`].
+     lookups: Option<Sender<LookupJob>>,
+ }
+ 
+@@ -120,7 +132,13 @@ impl CodeCacheStore {
+             WriteStrategy::FirstUse
+         };
+         let budget = pref!(js_code_cache_size).max(0) as u64;
+-        match CodeCacheStore::open(dir, stamp, Limits::for_budget(budget), strategy) {
++        let lookup_mode = if opts.multiprocess || pref!(js_code_cache_reader_thread) {
++            LookupMode::OnReaderThread
++        } else {
++            LookupMode::OnCaller
++        };
++        let limits = Limits::for_budget(budget);
++        match CodeCacheStore::open(dir, stamp, limits, strategy, lookup_mode) {
+             Ok(store) => Some(store),
+             Err(error) => {
+                 debug!("could not open the JavaScript bytecode cache: {error}");
+@@ -135,6 +153,7 @@ impl CodeCacheStore {
+         stamp: Vec<u8>,
+         limits: Limits,
+         strategy: WriteStrategy,
++        lookup_mode: LookupMode,
+     ) -> io::Result<CodeCacheStore> {
+         let shared = Arc::new(Shared::open(dir, stamp, limits, strategy)?);
+         let (writes, receiver) = crossbeam_channel::unbounded();
+@@ -142,7 +161,7 @@ impl CodeCacheStore {
+         thread::Builder::new()
+             .name("CodeCache".to_owned())
+             .spawn(move || writer_shared.run_writes(receiver))?;
+-        let lookups = if servo_config::opts::get().multiprocess {
++        let lookups = if lookup_mode == LookupMode::OnReaderThread {
+             let (lookups, receiver) = crossbeam_channel::unbounded::<LookupJob>();
+             let lookup_shared = shared.clone();
+             thread::Builder::new()
+@@ -175,12 +194,17 @@ impl CodeCacheStore {
+         let lookups = self.lookups.clone();
+         GenericCallback::new(move |request| match request {
+             Ok(CodeCacheRequest::Lookup { key, reply }) => match &lookups {
+-                Some(lookups) => {
+-                    let _ = lookups.send(LookupJob {
+-                        site: site.clone(),
+-                        key,
+-                        reply,
+-                    });
++                Some(lookups) => match shared.lookup_without_entry(&site, &key) {
++                    Some(miss) => {
++                        let _ = reply.send(miss);
++                    },
++                    None => {
++                        let _ = lookups.send(LookupJob {
++                            site: site.clone(),
++                            key,
++                            reply,
++                        });
++                    },
+                 },
+                 None => {
+                     let _ = reply.send(shared.lookup(&site, &key));
+@@ -513,6 +537,22 @@ impl Shared {
+         }
+     }
+ 
++    /// The answer to a lookup if the index has no entry for it, without reading any file.
++    fn lookup_without_entry(&self, site: &str, key: &CodeCacheKey) -> Option<CodeCacheLookupReply> {
++        let name = entry_file_name(site, key);
++        let mut index = self.index.lock();
++        if index.entries.contains_key(&name) {
++            return None;
++        }
++        Some(CodeCacheLookupReply {
++            generation: index.generation,
++            max_size: self.limits.entry_size,
++            lookup: CodeCacheLookup::Miss {
++                produce: self.wants_stencil(&mut index, name),
++            },
++        })
++    }
++
+     /// Whether the cache asks for the stencil of the entry `name`, which it does not have.
+     fn wants_stencil(&self, index: &mut Index, name: String) -> bool {
+         match self.strategy {
+diff --git a/components/net/tests/code_cache.rs b/components/net/tests/code_cache.rs
+index 172d97789c5..0878b6d0261 100644
+--- a/components/net/tests/code_cache.rs
++++ b/components/net/tests/code_cache.rs
+@@ -5,7 +5,7 @@
+ use std::fs;
+ use std::path::{Path, PathBuf};
+ 
+-use net::code_cache::{CodeCacheStore, Limits, WriteStrategy};
++use net::code_cache::{CodeCacheStore, Limits, LookupMode, WriteStrategy};
+ use net_traits::code_cache::{
+     CodeCacheClient, CodeCacheKey, CodeCacheLookup, CodeCacheLookupReply, CodeCacheRequest,
+     CodeCacheValidation, site_key,
+@@ -16,7 +16,24 @@ use servo_url::ServoUrl;
+ const STAMP: &[u8] = b"build-1";
+ 
+ fn open(dir: &Path, stamp: &[u8], limits: Limits, strategy: WriteStrategy) -> CodeCacheStore {
+-    CodeCacheStore::open(dir.to_owned(), stamp.to_vec(), limits, strategy).unwrap()
++    open_with_lookups(dir, stamp, limits, strategy, LookupMode::OnCaller)
++}
++
++fn open_with_lookups(
++    dir: &Path,
++    stamp: &[u8],
++    limits: Limits,
++    strategy: WriteStrategy,
++    lookup_mode: LookupMode,
++) -> CodeCacheStore {
++    CodeCacheStore::open(
++        dir.to_owned(),
++        stamp.to_vec(),
++        limits,
++        strategy,
++        lookup_mode,
++    )
++    .unwrap()
+ }
+ 
+ fn open_default(dir: &Path) -> CodeCacheStore {
+@@ -242,6 +259,41 @@ fn test_code_cache_scan_drops_entries_with_damaged_lengths() {
+     assert_eq!(entry_files(dir.path()), vec![files[2].clone()]);
+ }
+ 
++#[test]
++fn test_code_cache_reader_thread_answers_like_the_caller() {
++    let dir = tempfile::tempdir().unwrap();
++    let limits = Limits::for_budget(1 << 20);
++    let cache = open_with_lookups(
++        dir.path(),
++        STAMP,
++        limits,
++        WriteStrategy::SecondUse,
++        LookupMode::OnReaderThread,
++    );
++    let client = cache.client("example.com".into(), 1).unwrap();
++    let a = key("https://example.com/a.js");
++
++    // Misses, which the reader thread never sees, follow the write strategy.
++    let first = lookup(&client, &a);
++    assert!(matches!(
++        first.lookup,
++        CodeCacheLookup::Miss { produce: false }
++    ));
++    assert_eq!(first.max_size, limits.entry_size);
++    put(&cache, &client, &a, b"stencil");
++    assert_eq!(hit(&client, &a).unwrap().1, b"stencil");
++
++    // An entry that the index names and the reader thread cannot use is a miss, and is removed.
++    let files = entry_files(dir.path());
++    let mut bytes = fs::read(&files[0]).unwrap();
++    let last = bytes.len() - 1;
++    bytes[last] ^= 1;
++    fs::write(&files[0], &bytes).unwrap();
++    assert!(hit(&client, &a).is_none());
++    assert!(entry_files(dir.path()).is_empty());
++    assert!(cache.entries().is_empty());
++}
++
+ #[test]
+ fn test_code_cache_survives_its_directory_being_removed() {
+     let dir = tempfile::tempdir().unwrap();
+diff --git a/components/servo/tests/code_cache.rs b/components/servo/tests/code_cache.rs
+index b9fa3c37456..a1513a416ea 100644
+--- a/components/servo/tests/code_cache.rs
++++ b/components/servo/tests/code_cache.rs
+@@ -181,8 +181,9 @@ struct PhaseOutput {
+ 
+ /// Runs a phase in a child process: loads `url` with the profile in `dir`. `flags` are
+ /// `--http-cache` (also keep the HTTP cache in `dir`), `--clear` (clear the caches before the
+-/// load), `--multiprocess`, `--hosts` (resolve `a.test` and `b.test` to the loopback address)
+-/// `--lookup-delay=<ms>` (delay the cache's answers to lookups) and `--cache-size=<bytes>`.
++/// load), `--multiprocess`, `--hosts` (resolve `a.test` and `b.test` to the loopback address),
++/// `--reader-thread` (read entries on a thread of the cache), `--lookup-delay=<ms>` (delay that
++/// thread's answers to lookups) and `--cache-size=<bytes>`.
+ fn run_phase(dir: &Path, url: &str, flags: &[&str]) -> PhaseOutput {
+     let output = Command::new(env::current_exe().unwrap())
+         .arg(PHASE)
+@@ -313,9 +314,32 @@ fn test_warm_start_uses_the_cache_multiprocess() {
+     server.server.close();
+ }
+ 
++/// The same with the entries read on a thread of the cache.
++fn test_warm_start_uses_the_cache_with_a_reader_thread() {
++    let server = TestServer::start();
++    let profile = tempfile::tempdir().unwrap();
++    let url = server.url.as_str();
++
++    let cold = run_phase(profile.path(), url, &["--reader-thread"]);
++    assert_stored(&cold, "\"v1:41\"");
++
++    let warm = run_phase(profile.path(), url, &["--reader-thread"]);
++    assert_used(&warm, "\"v1:41\"");
++    server.server.close();
++}
++
+ /// A script that the HTTP cache serves on a restart can arrive faster than the bytecode cache
+-/// answers, and must still be loaded from it.
++/// answers if a thread of the cache reads the entry, and must still be loaded from it.
+ fn test_warm_start_with_the_script_in_the_http_cache() {
++    warm_start_with_the_script_in_the_http_cache(&["--http-cache", "--lookup-delay=10"]);
++    warm_start_with_the_script_in_the_http_cache(&[
++        "--http-cache",
++        "--lookup-delay=10",
++        "--reader-thread",
++    ]);
++}
++
++fn warm_start_with_the_script_in_the_http_cache(warm_flags: &[&str]) {
+     let server = TestServer::start();
+     server.set_cache_control("max-age=3600");
+     let profile = tempfile::tempdir().unwrap();
+@@ -325,7 +349,7 @@ fn test_warm_start_with_the_script_in_the_http_cache() {
+     assert_stored(&cold, "\"v1:41\"");
+     assert_eq!(server.take_script_requests(), 1);
+ 
+-    let warm = run_phase(profile.path(), url, &["--http-cache", "--lookup-delay=10"]);
++    let warm = run_phase(profile.path(), url, warm_flags);
+     assert_eq!(
+         server.take_script_requests(),
+         0,
+@@ -336,20 +360,22 @@ fn test_warm_start_with_the_script_in_the_http_cache() {
+ }
+ 
+ /// If the cache answers too late, the script is compiled from its source and the entry is left
+-/// alone. Only a content process can get a late answer: with a single process, the lookup is
+-/// answered on the script thread while it asks.
++/// alone. An answer can only be late if the entry is read on a thread of the cache: otherwise
++/// the lookup is answered on the script thread while it asks.
+ fn test_late_answer_compiles_from_source() {
++    for mode in ["--reader-thread", "--multiprocess"] {
++        late_answer_compiles_from_source(mode);
++    }
++}
++
++fn late_answer_compiles_from_source(mode: &str) {
+     let server = TestServer::start();
+     let profile = tempfile::tempdir().unwrap();
+     let url = server.url.as_str();
+ 
+     assert_stored(&run_phase(profile.path(), url, &[]), "\"v1:41\"");
+ 
+-    let late = run_phase(
+-        profile.path(),
+-        url,
+-        &["--multiprocess", "--lookup-delay=500"],
+-    );
++    let late = run_phase(profile.path(), url, &[mode, "--lookup-delay=500"]);
+     assert_eq!(
+         late.events,
+         [
+@@ -577,6 +603,7 @@ fn phase(dir: PathBuf, url: String, flags: &[String]) {
+         preferences.network_https_proxy_uri = String::new();
+         preferences.js_code_cache_trace = true;
+         preferences.js_code_cache_encode_delay_ms = 0;
++        preferences.js_code_cache_reader_thread = flag("--reader-thread");
+         preferences.js_code_cache_testing_lookup_delay_ms = flags
+             .iter()
+             .find_map(|flag| flag.strip_prefix("--lookup-delay="))
+@@ -679,6 +706,10 @@ const TESTS: &[(&str, fn())] = &[
+         "test_warm_start_uses_the_cache_multiprocess",
+         test_warm_start_uses_the_cache_multiprocess,
+     ),
++    (
++        "test_warm_start_uses_the_cache_with_a_reader_thread",
++        test_warm_start_uses_the_cache_with_a_reader_thread,
++    ),
+     (
+         "test_warm_start_with_the_script_in_the_http_cache",
+         test_warm_start_with_the_script_in_the_http_cache,

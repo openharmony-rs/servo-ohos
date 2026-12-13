@@ -1,0 +1,1140 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jonathan Schwender <schwenderjonathan@gmail.com>
+Date: Sun, 13 Dec 2026 18:21:57 +0000
+Subject: [PATCH] script: Use the JavaScript bytecode cache for external
+ classic scripts
+
+When the response of an external classic script of a window arrives,
+script asks the bytecode cache for a stencil and hashes the body as it
+streams in. At the end of the body it waits up to 50 ms for the answer,
+which is already there unless a thread of the cache reads the entry: a
+body that the HTTP cache serves ends before such a lookup does. A
+stencil is used only if it was stored for the same body hash and length,
+encoding and compile options; anything else, or a failed decode or
+instantiation, evicts the entry and compiles the source.
+
+Otherwise the script is compiled to a stencil, SpiderMonkey collects the
+functions the page compiles into it while loading, and the document
+encodes it a moment after the load event (`js_code_cache_encode_delay_ms`)
+or at the latest when the document unloads, its window is suspended or
+30 seconds have passed. The encoded stencil goes to the store with the
+generation of the lookup, so a stencil compiled before a cache clear is
+not written after it.
+
+Scripts shorter than 1 KiB, `data:`, `blob:`, `about:` and `javascript:`
+URLs, `Cache-Control: no-store` responses (a stencil contains its
+source), pages with an opaque top-level site, and the unminify and local
+script source modes do not use the cache. A `no-store` response also
+makes the store forget the entry of an earlier response. With content
+processes, a document of another site than its event loop's, which a
+redirected navigation leaves there, does not use the cache either
+(`diskcache:disabled reason=site`). Module scripts, inline
+scripts and workers are left for later.
+
+The store drops an entry larger than its entry limit, which the lookup
+reply carries. Script does not register a script whose source alone is
+larger, since the stencil contains it (`diskcache:disabled
+reason=toolarge`), and does not send a stencil that encodes larger
+(`diskcache:toolarge`).
+
+A pending encode holds the script in a `Heap`, so it must stay rooted:
+the document hands script its list of pending encodes to push into, as
+`GlobalScope` does for promise rejections, and the parts without GC
+things are in `StoreTarget`.
+
+servo-quickjs has no stencil encoding or decoding. QuickJS builds get
+`code_cache_unsupported.rs` instead: the same interface, with a fetch
+that never starts and uninhabited fetch and pending-encode types, so
+every script compiles from source as before. The cache's helpers that
+only the SpiderMonkey module calls are expected to be dead code there.
+
+With `js_code_cache_trace`, every decision is reported as a console
+message `code-cache event:<event> url:<url>`, with the event names of
+Firefox's script loader tests, for integration tests. The message is at
+info level: release builds of servoshell compile out debug logging, and
+on OpenHarmony console messages only reach hilog through `log`.
+
+Validation: a release servoshell with a profile directory stores a 21 KiB script on the first run (`load:source`, `diskcache:register`, `diskcache:encoded`), loads it from the cache on the next (`load:diskcache`), and stores it again after a rebuild changes the build id. On a HarmonyOS phone (release HAP) hilog shows the same events on the first and the second launch. `./mach check` and `./mach check --js-engine quickjs` pass at this commit. Builds and tests: see the last patch of the series.
+AI-assisted: Yes (agent session; designed, written and tested by the agent)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ Cargo.lock                                    |   1 +
+ components/script/Cargo.toml                  |   1 +
+ components/script/dom/document/document.rs    |  61 ++
+ .../dom/html/scripting/htmlscriptelement.rs   |  48 +-
+ components/script/dom/window/window.rs        |   3 +
+ components/script/event_loop/script_thread.rs |  11 +
+ components/script/event_loop/timers.rs        |   6 +
+ components/script/scripting/code_cache.rs     | 591 ++++++++++++++++++
+ .../scripting/code_cache_unsupported.rs       |  76 +++
+ components/script/scripting/mod.rs            |   5 +
+ .../script/scripting/script_execution.rs      |  39 ++
+ 11 files changed, 832 insertions(+), 10 deletions(-)
+ create mode 100644 components/script/scripting/code_cache.rs
+ create mode 100644 components/script/scripting/code_cache_unsupported.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 958c7b419c9..b4687fea39c 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -9504,6 +9504,7 @@ dependencies = [
+  "app_units",
+  "arrayvec",
+  "atomic_refcell",
++ "aws-lc-rs",
+  "backtrace",
+  "base64 0.23.1",
+  "bitflags 2.13.2",
+diff --git a/components/script/Cargo.toml b/components/script/Cargo.toml
+index 5cd9b408fbd..24db216334f 100644
+--- a/components/script/Cargo.toml
++++ b/components/script/Cargo.toml
+@@ -63,6 +63,7 @@ accesskit = { workspace = true }
+ app_units = { workspace = true }
+ arrayvec = { workspace = true }
+ atomic_refcell = { workspace = true }
++aws-lc-rs = { workspace = true }
+ backtrace = { workspace = true }
+ base64 = { workspace = true }
+ bitflags = { workspace = true }
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index 6a5aca53f9d..86f3ca8beaa 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -234,6 +234,7 @@ use crate::fetch::network_listener::FetchResponseListener;
+ use crate::mime::{APPLICATION, CHARSET};
+ use crate::navigation::navigate;
+ use crate::runtime::script_runtime::compute_size;
++use crate::scripting::code_cache::{self, CODE_CACHE_DEADLINE, PendingEncode};
+ use crate::scripting::script_module::{ModuleRequest, ModuleStatus};
+ use crate::tasks::task_manager::TaskManager;
+ use crate::tasks::task_source::TaskSourceName;
+@@ -681,6 +682,11 @@ pub(crate) struct Document {
+     intersection_observers: DomRefCell<Vec<Dom<IntersectionObserver>>>,
+     /// The node that is currently highlighted by the devtools
+     highlighted_dom_node: MutNullableDom<Node>,
++    /// Scripts compiled for the JavaScript bytecode cache, waiting to be encoded with the
++    /// functions the page ran. See `scripting::code_cache`.
++    code_cache_pending: DomRefCell<Vec<PendingEncode>>,
++    /// Whether an encode of `code_cache_pending` is scheduled after the load event.
++    code_cache_encode_scheduled: Cell<bool>,
+     /// Resolved LCP candidate elements, keyed by their [LCPCandidateID].
+     lcp_candidates: DomRefCell<HashMapTracedValues<LCPCandidateID, LCPCandidateAndElement>>,
+     /// The [`PaintTimingInfo`] for this document with [`rendering_update_end_time`] set.
+@@ -2446,6 +2452,9 @@ impl Document {
+             return;
+         }
+ 
++        // The scripts waiting for the bytecode cache would otherwise be lost.
++        self.encode_for_code_cache(cx);
++
+         // TODO: Step 1, increase the event loop's termination nesting level by 1.
+         // Step 2
+         self.incr_ignore_opens_during_unload_counter();
+@@ -2607,6 +2616,7 @@ impl Document {
+                 load_event.set_trusted(true);
+                 debug!("About to dispatch load for {:?}", document.url());
+                 window.dispatch_event_with_target_override(cx, &load_event);
++                document.schedule_code_cache_encode();
+ 
+                 // Step 9.6. Invoke WebDriver BiDi load complete with the Document's browsing context,
+                 // and a new WebDriver BiDi navigation status whose id is the Document object's during-loading navigation ID
+@@ -4498,6 +4508,8 @@ impl Document {
+             intersection_observer_task_queued: Cell::new(false),
+             intersection_observers: Default::default(),
+             highlighted_dom_node: Default::default(),
++            code_cache_pending: Default::default(),
++            code_cache_encode_scheduled: Cell::new(false),
+             lcp_candidates: DomRefCell::new(Default::default()),
+             paint_timing_info: Cell::new(PaintTimingInfo::now()),
+             container_timing_records: DomRefCell::new(Default::default()),
+@@ -5591,6 +5603,55 @@ impl Document {
+         Some(top_level_site)
+     }
+ 
++    #[cfg_attr(feature = "js-quickjs", expect(dead_code))]
++    pub(crate) fn code_cache_pending_count(&self) -> usize {
++        self.code_cache_pending.borrow().len()
++    }
++
++    /// Queues a script for the bytecode cache: `add` pushes it, so that it is never unrooted. It
++    /// is encoded a moment after the load event, so that the functions the page ran during
++    /// loading are included, or after a deadline if the load never completes.
++    #[cfg_attr(feature = "js-quickjs", expect(dead_code))]
++    pub(crate) fn add_code_cache_pending(&self, add: impl FnOnce(&mut Vec<PendingEncode>)) {
++        let first = self.code_cache_pending.borrow().is_empty();
++        add(&mut self.code_cache_pending.borrow_mut());
++        if first {
++            self.window.as_global_scope().schedule_callback(
++                OneshotTimerCallback::CodeCacheEncodeDue,
++                CODE_CACHE_DEADLINE,
++            );
++        }
++        if self.ready_state.get() == DocumentReadyState::Complete {
++            self.schedule_code_cache_encode();
++        }
++    }
++
++    /// Schedules the encoding of the scripts waiting for the bytecode cache, after the load event.
++    pub(crate) fn schedule_code_cache_encode(&self) {
++        if self.code_cache_encode_scheduled.get() || self.code_cache_pending.borrow().is_empty() {
++            return;
++        }
++        self.code_cache_encode_scheduled.set(true);
++        let delay = Duration::from_millis(pref!(js_code_cache_encode_delay_ms).max(0) as u64);
++        self.window
++            .as_global_scope()
++            .schedule_callback(OneshotTimerCallback::CodeCacheEncodeDue, delay);
++    }
++
++    /// Encodes the scripts waiting for the bytecode cache and hands them to the cache.
++    pub(crate) fn encode_for_code_cache(&self, cx: &mut JSContext) {
++        self.code_cache_encode_scheduled.set(false);
++        if self.code_cache_pending.borrow().is_empty() {
++            return;
++        }
++        code_cache::encode(
++            cx,
++            self.window.as_global_scope(),
++            &self.code_cache_pending.borrow(),
++        );
++        self.code_cache_pending.borrow_mut().clear();
++    }
++
+     pub(crate) fn highlight_dom_node(&self, node: Option<&Node>) {
+         self.highlighted_dom_node.set(node);
+         self.add_restyle_reason(RestyleReason::HighlightedDOMNodeChanged);
+diff --git a/components/script/dom/html/scripting/htmlscriptelement.rs b/components/script/dom/html/scripting/htmlscriptelement.rs
+index 2ccea0062af..142f563c92f 100644
+--- a/components/script/dom/html/scripting/htmlscriptelement.rs
++++ b/components/script/dom/html/scripting/htmlscriptelement.rs
+@@ -68,6 +68,7 @@ use crate::event_loop::document_loader::{LoadBlocker, LoadType};
+ use crate::fetch::fetch::{RequestWithGlobalScope, create_a_potential_cors_request_with_claim};
+ use crate::fetch::network_listener::{self, FetchResponseListener, ResourceTimingListener};
+ use crate::runtime::script_runtime::IntroductionType;
++use crate::scripting::code_cache::{self, CodeCacheFetch};
+ use crate::scripting::fetching_options::ScriptFetchOptions;
+ use crate::scripting::import_map::{ImportMap, parse_an_import_map_string, register_import_map};
+ use crate::scripting::script_execution::{
+@@ -331,6 +332,8 @@ struct ClassicContext {
+     fetch_options: ScriptFetchOptions,
+     /// Used to set muted errors flag of classic scripts
+     response_was_cors_cross_origin: bool,
++    /// The bytecode cache lookup for this script, and the hash of its body so far.
++    code_cache: Option<CodeCacheFetch>,
+ }
+ 
+ impl FetchResponseListener for ClassicContext {
+@@ -340,7 +343,7 @@ impl FetchResponseListener for ClassicContext {
+     fn process_response(
+         &mut self,
+         _: &mut JSContext,
+-        _: &GlobalScope,
++        global: &GlobalScope,
+         _: RequestId,
+         metadata: Result<FetchMetadata, NetworkError>,
+     ) {
+@@ -369,6 +372,13 @@ impl FetchResponseListener for ClassicContext {
+                 )))
+             }
+         };
++
++        if self.status.is_ok() &&
++            let Some(metadata) = &self.metadata &&
++            let Some(window) = global.downcast::<Window>()
++        {
++            self.code_cache = CodeCacheFetch::start(window, metadata);
++        }
+     }
+ 
+     fn process_response_chunk(
+@@ -380,6 +390,9 @@ impl FetchResponseListener for ClassicContext {
+     ) {
+         if self.status.is_ok() {
+             self.data.extend_from_slice(&chunk);
++            if let Some(code_cache) = &mut self.code_cache {
++                code_cache.process_chunk(&chunk);
++            }
+         }
+     }
+ 
+@@ -485,15 +498,29 @@ impl FetchResponseListener for ClassicContext {
+ 
+         // Step 5.7. Let script be the result of creating a classic script given
+         // sourceText, settingsObject, response's URL, options, mutedErrors, and url.
+-        let script = global.create_a_classic_script(
+-            cx,
+-            source_text,
+-            final_url,
+-            script_options,
+-            fetch_options,
+-            Some(IntroductionType::SRC_SCRIPT),
+-            1,
+-        );
++        let script = match self.code_cache.take() {
++            Some(code_cache) => code_cache::create_a_classic_script(
++                cx,
++                &global,
++                &elem.owner_document(),
++                code_cache,
++                encoding,
++                source_text,
++                final_url,
++                script_options,
++                fetch_options,
++                Some(IntroductionType::SRC_SCRIPT),
++            ),
++            None => global.create_a_classic_script(
++                cx,
++                source_text,
++                final_url,
++                script_options,
++                fetch_options,
++                Some(IntroductionType::SRC_SCRIPT),
++                1,
++            ),
++        };
+ 
+         let load = Script::Classic(script);
+         *elem.result.borrow_mut() = Some(Ok(load.into()));
+@@ -584,6 +611,7 @@ fn fetch_a_classic_script(
+         status: Ok(()),
+         fetch_options: options,
+         response_was_cors_cross_origin: false,
++        code_cache: None,
+     };
+     doc.fetch_background(request, context);
+ }
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index 07bbfba4741..ea2dab4c2c8 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -3743,6 +3743,9 @@ impl Window {
+         // Suspend timer events.
+         self.as_global_scope().suspend();
+ 
++        // A suspended document may never resume, and its timers no longer run.
++        self.Document().encode_for_code_cache(cx);
++
+         // Set the window proxy to be a cross-origin window.
+         if self.window_proxy().currently_active() == Some(self.global().pipeline_id()) {
+             self.window_proxy().unset_currently_active(cx);
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index 818445fd940..cd5ed8f66f6 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -63,6 +63,7 @@ use layout_api::{LayoutConfig, LayoutFactory, RestyleReason, ScriptThreadFactory
+ use media::WindowGLContext;
+ use metrics::MAX_TASK_NS;
+ use net_traits::blob_url_store::UrlWithBlobClaim;
++use net_traits::code_cache::SiteCodeCacheClient;
+ use net_traits::fetch::fetch_controller::FetchController;
+ use net_traits::image_cache::{ImageCacheFactory, ImageCacheResponseMessage};
+ use net_traits::pub_domains::is_same_site;
+@@ -322,6 +323,10 @@ pub struct ScriptThread {
+     #[no_trace]
+     storage_threads: StorageThreads,
+ 
++    /// This event loop's access to the JavaScript bytecode cache, bound to its site.
++    #[no_trace]
++    code_cache: Option<SiteCodeCacheClient>,
++
+     /// A queue of tasks to be executed in this script-thread.
+     task_queue: TaskQueue<MainThreadScriptMsg>,
+ 
+@@ -975,6 +980,7 @@ impl ScriptThread {
+                     image_cache_factory,
+                     resource_threads: state.resource_threads,
+                     storage_threads: state.storage_threads,
++                    code_cache: state.code_cache,
+                     task_queue,
+                     background_hang_monitor,
+                     closing,
+@@ -4732,6 +4738,11 @@ impl ScriptThread {
+     pub(crate) fn online() -> bool {
+         with_script_thread(|script_thread| script_thread.online.get())
+     }
++
++    #[cfg_attr(feature = "js-quickjs", expect(dead_code))]
++    pub(crate) fn code_cache_client() -> Option<SiteCodeCacheClient> {
++        with_script_thread(|script_thread| script_thread.code_cache.clone())
++    }
+ }
+ 
+ impl Drop for ScriptThread {
+diff --git a/components/script/event_loop/timers.rs b/components/script/event_loop/timers.rs
+index 51d69a97264..163ff8c612b 100644
+--- a/components/script/event_loop/timers.rs
++++ b/components/script/event_loop/timers.rs
+@@ -31,6 +31,7 @@ use timers::{BoxedTimerCallback, TimerEventRequest};
+ 
+ use crate::dom::bindings::callback::ExceptionHandling::Report;
+ use crate::dom::bindings::codegen::Bindings::FunctionBinding::Function;
++use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
+ use crate::dom::bindings::codegen::UnionTypes::TrustedScriptOrString;
+ use crate::dom::bindings::error::Fallible;
+ use crate::dom::bindings::inheritance::Castable;
+@@ -215,6 +216,8 @@ pub(crate) enum OneshotTimerCallback {
+     RefreshRedirectDue(RefreshRedirectDue),
+     /// Apply the web fonts that finished loading, see `Window::handle_web_font_loaded`.
+     WebFontLoadsDue,
++    /// Encode the scripts waiting for the bytecode cache, see `Document::schedule_code_cache_encode`.
++    CodeCacheEncodeDue,
+     /// <https://html.spec.whatwg.org/multipage/#run-steps-after-a-timeout>
+     RunStepsAfterTimeout {
+         /// Step 1. timerKey
+@@ -242,6 +245,9 @@ impl OneshotTimerCallback {
+             OneshotTimerCallback::WebFontLoadsDue => {
+                 global.as_window().apply_pending_web_font_loads(cx)
+             },
++            OneshotTimerCallback::CodeCacheEncodeDue => {
++                global.as_window().Document().encode_for_code_cache(cx)
++            },
+             OneshotTimerCallback::RunStepsAfterTimeout { completion, .. } => {
+                 // <https://html.spec.whatwg.org/multipage/#run-steps-after-a-timeout>
+                 // Step 4.4 Perform completionSteps.
+diff --git a/components/script/scripting/code_cache.rs b/components/script/scripting/code_cache.rs
+new file mode 100644
+index 00000000000..47c4696e1e7
+--- /dev/null
++++ b/components/script/scripting/code_cache.rs
+@@ -0,0 +1,591 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Script's side of the persistent JavaScript bytecode cache (`net::code_cache`).
++//!
++//! For an external classic script of a window, a lookup starts as soon as the response arrives,
++//! and the body is hashed as it streams in. If the cache has a stencil for the script and it
++//! matches the body, the encoding and the compile options, it is decoded and instantiated
++//! instead of compiling the source. Otherwise the script is compiled to a stencil, and the
++//! functions it compiles while the page loads are collected into it. Some time after the load
++//! event, or when the document goes away, those stencils are encoded and stored.
++//!
++//! Anything that goes wrong on the cache side falls back to compiling from source, so the cache
++//! can never fail a script.
++
++use std::borrow::Cow;
++use std::ffi::CStr;
++use std::ptr;
++use std::time::{Duration, Instant};
++
++use aws_lc_rs::digest::{Context, SHA256, digest};
++use encoding_rs::Encoding;
++use js::context::JSContext;
++use js::gc::Handle;
++use js::glue::{DecodeStencil_C, EncodeStencil_C, FreeTranscodeBuffer};
++use js::jsapi::JS::{CollectDelazificationsResult, TranscodeResult};
++use js::jsapi::{
++    AbortCollectingDelazifications, Heap, InstantiateOptions, IsStencilCacheable, JSScript,
++    JSTracer, already_AddRefed,
++};
++use js::rust::wrappers2::{
++    CompileGlobalScriptToStencil, InstantiateGlobalStencil, JS_ClearPendingException,
++    StartCollectingDelazifications,
++};
++use js::rust::{CompileOptionsWrapper, Stencil, transform_str_to_source_text};
++use log::debug;
++use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
++use net_traits::Metadata;
++use net_traits::code_cache::{
++    CodeCacheClient, CodeCacheEntry, CodeCacheKey, CodeCacheLookup, CodeCacheLookupReply,
++    CodeCacheRequest, CodeCacheValidation, SiteCodeCacheClient, site_key,
++};
++use net_traits::pub_domains::Site;
++use script_bindings::js::JS_IsExceptionPending;
++use script_bindings::trace::RootedTraceableBox;
++use servo_base::generic_channel::{self, GenericReceiver, GenericSharedMemory, TryReceiveError};
++use servo_config::pref;
++use servo_url::ServoUrl;
++
++use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
++use crate::dom::bindings::trace::JSTraceable;
++use crate::dom::document::Document;
++use crate::dom::globalscope::GlobalScope;
++use crate::dom::window::Window;
++use crate::event_loop::script_thread::ScriptThread;
++use crate::scripting::fetching_options::ScriptFetchOptions;
++use crate::scripting::script_execution::{
++    ClassicScript, ScriptOptions, fill_compile_options, maybe_associate_with_script,
++};
++
++/// Shorter scripts compile faster than their cache entry could be read, as in Firefox and
++/// Chromium.
++const MIN_SOURCE_LENGTH: usize = 1024;
++
++/// How long the end of a script's body waits for the cache's answer, which is usually there within
++/// a millisecond. Firefox gets the stencil with the response, and Chromium holds the response
++/// until the answer arrives.
++const LOOKUP_WAIT: Duration = Duration::from_millis(50);
++
++/// How many scripts of one document may wait to be encoded.
++const MAX_PENDING_SCRIPTS: usize = 256;
++
++/// How long after a document compiled its first cacheable script its scripts are encoded at the
++/// latest, for loads that never complete.
++pub(crate) const CODE_CACHE_DEADLINE: Duration = Duration::from_secs(30);
++
++/// The cache side of fetching one external classic script.
++pub(crate) struct CodeCacheFetch {
++    client: CodeCacheClient,
++    key: CodeCacheKey,
++    lookup: GenericReceiver<CodeCacheLookupReply>,
++    body_hash: Context,
++    body_length: u64,
++}
++
++impl CodeCacheFetch {
++    /// Starts the lookup for the response of a script fetch made by `window`, if the script may
++    /// be cached: a response of an eligible URL that may be stored, for a document with a site.
++    pub(crate) fn start(window: &Window, metadata: &Metadata) -> Option<CodeCacheFetch> {
++        let url = &metadata.final_url;
++        if window.local_script_source().is_some() ||
++            window.as_global_scope().unminified_js_dir().is_some()
++        {
++            return None;
++        }
++        let global = window.as_global_scope();
++        if matches!(url.scheme(), "data" | "blob" | "about" | "javascript") {
++            trace(global, "diskcache:disabled reason=policy", url);
++            return None;
++        }
++        let SiteCodeCacheClient { site, client } = ScriptThread::code_cache_client()?;
++        // A navigation that was redirected to another site stays in its event loop. Its document
++        // must not reach that site's entries from a content process.
++        if servo_config::opts::get().multiprocess &&
++            site_key(window.origin().immutable()).as_deref() != Some(&site)
++        {
++            trace(global, "diskcache:disabled reason=site", url);
++            return None;
++        }
++        let top_level_site = match window.Document().determine_the_network_partition_key()? {
++            Site::Tuple { scheme, host } => format!("{scheme}://{host}"),
++            Site::Opaque(_) => return None,
++        };
++        let key = CodeCacheKey {
++            top_level_site,
++            filename: url.as_str().to_owned(),
++        };
++        // An entry stored before the response forbade it contains the script's source too.
++        if forbids_storage(metadata) {
++            let _ = client.send(CodeCacheRequest::Forget { key });
++            trace(global, "diskcache:disabled reason=policy", url);
++            return None;
++        }
++        let (reply, lookup) = generic_channel::channel()?;
++        client
++            .send(CodeCacheRequest::Lookup {
++                key: key.clone(),
++                reply,
++            })
++            .ok()?;
++        Some(CodeCacheFetch {
++            client,
++            key,
++            lookup,
++            body_hash: Context::new(&SHA256),
++            body_length: 0,
++        })
++    }
++
++    pub(crate) fn process_chunk(&mut self, chunk: &[u8]) {
++        self.body_hash.update(chunk);
++        self.body_length += chunk.len() as u64;
++    }
++}
++
++/// Whether the response says it must not be stored, which also covers its compiled form: the
++/// stencil contains the source.
++fn forbids_storage(metadata: &Metadata) -> bool {
++    let Some(headers) = &metadata.headers else {
++        return false;
++    };
++    headers
++        .get_all(http::header::CACHE_CONTROL)
++        .iter()
++        .filter_map(|value| value.to_str().ok())
++        .flat_map(|value| value.split(','))
++        .any(|directive| directive.trim().eq_ignore_ascii_case("no-store"))
++}
++
++/// What the cache said when it asked for a script's stencil.
++#[derive(Clone, Copy)]
++struct Produce {
++    generation: u64,
++    max_size: u64,
++}
++
++/// Where, and for which script, a stencil is stored.
++struct StoreTarget {
++    client: CodeCacheClient,
++    key: CodeCacheKey,
++    validation: CodeCacheValidation,
++    /// The cache's answer, or the lookup itself if it had not been answered when the script was
++    /// compiled.
++    produce: Result<Produce, GenericReceiver<CodeCacheLookupReply>>,
++}
++
++/// A script that was compiled to a stencil, waiting for its document to finish loading so that
++/// the stencil includes the functions the page ran.
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++pub(crate) struct PendingEncode {
++    script: Box<Heap<*mut JSScript>>,
++    stencil: Stencil,
++    target: StoreTarget,
++}
++
++// SAFETY: the script is the only GC thing a pending encode holds.
++#[expect(unsafe_code)]
++unsafe impl JSTraceable for PendingEncode {
++    unsafe fn trace(&self, tracer: *mut JSTracer) {
++        unsafe { self.script.trace(tracer) };
++    }
++}
++
++impl MallocSizeOf for PendingEncode {
++    fn size_of(&self, _: &mut MallocSizeOfOps) -> usize {
++        // The stencil belongs to SpiderMonkey, which reports it.
++        0
++    }
++}
++
++/// <https://html.spec.whatwg.org/multipage/#creating-a-classic-script>, for an external classic
++/// script fetched with a [`CodeCacheFetch`]: decodes the cached stencil if it matches, and
++/// otherwise compiles the source and registers the script with `document` for encoding.
++#[expect(clippy::too_many_arguments)]
++#[expect(unsafe_code)]
++pub(crate) fn create_a_classic_script(
++    cx: &mut JSContext,
++    global: &GlobalScope,
++    document: &Document,
++    fetch: CodeCacheFetch,
++    encoding: &'static Encoding,
++    source: Cow<'_, str>,
++    url: ServoUrl,
++    options: ScriptOptions,
++    fetch_options: ScriptFetchOptions,
++    introduction_type: Option<&'static CStr>,
++) -> RootedTraceableBox<ClassicScript> {
++    let CodeCacheFetch {
++        client,
++        key,
++        lookup,
++        body_hash,
++        body_length,
++    } = fetch;
++    let line_number = 1;
++    if source.len() < MIN_SOURCE_LENGTH {
++        return global.create_a_classic_script(
++            cx,
++            source,
++            url,
++            options,
++            fetch_options,
++            introduction_type,
++            line_number,
++        );
++    }
++    let validation = CodeCacheValidation {
++        body_hash: body_hash.finish().as_ref().try_into().unwrap(),
++        body_length,
++        encoding: encoding.name().to_owned(),
++        options_fingerprint: options_fingerprint(options, introduction_type, line_number),
++    };
++    let compile_options =
++        fill_compile_options(cx, url.as_str(), options, introduction_type, line_number);
++
++    // The lookup started when the response arrived, but a body served by the HTTP cache ends
++    // before the answer does.
++    let waited = Instant::now();
++    let reply = lookup.try_recv_timeout(LOOKUP_WAIT);
++    debug!("waited {:?} for the code cache: {url}", waited.elapsed());
++    let mut late = false;
++    let produce = match reply {
++        Ok(CodeCacheLookupReply {
++            generation,
++            max_size,
++            lookup: CodeCacheLookup::Hit(entry),
++        }) => {
++            let entry_id = entry.entry_id;
++            let used = match decode_entry(cx, &compile_options, &entry, &validation) {
++                Ok(stencil) => {
++                    rooted!(&in(cx) let record = unsafe {
++                        InstantiateGlobalStencil(
++                            cx,
++                            &instantiate_options(&compile_options),
++                            *stencil,
++                            ptr::null_mut(),
++                        )
++                    });
++                    if record.is_null() {
++                        clear_cache_exception(cx);
++                        Err("instantiate")
++                    } else {
++                        maybe_associate_with_script(
++                            cx,
++                            record.handle(),
++                            url.clone(),
++                            fetch_options.clone(),
++                        );
++                        Ok(record.get())
++                    }
++                },
++                Err(reason) => Err(reason),
++            };
++            match used {
++                Ok(record) => {
++                    let _ = client.send(CodeCacheRequest::Used { key, entry_id });
++                    trace(global, "load:diskcache", &url);
++                    return ClassicScript::with_record(record, options);
++                },
++                Err(reason) => {
++                    let _ = client.send(CodeCacheRequest::Evict {
++                        key: key.clone(),
++                        entry_id,
++                    });
++                    trace(global, &format!("load:fallback reason={reason}"), &url);
++                    Ok(Produce {
++                        generation,
++                        max_size,
++                    })
++                },
++            }
++        },
++        Ok(CodeCacheLookupReply {
++            generation,
++            max_size,
++            lookup: CodeCacheLookup::Miss { produce },
++        }) => {
++            if !produce {
++                trace(global, "load:source", &url);
++                return global.create_a_classic_script(
++                    cx,
++                    source,
++                    url,
++                    options,
++                    fetch_options,
++                    introduction_type,
++                    line_number,
++                );
++            }
++            Ok(Produce {
++                generation,
++                max_size,
++            })
++        },
++        Err(TryReceiveError::Empty) => {
++            late = true;
++            Err(lookup)
++        },
++        Err(TryReceiveError::ReceiveError(_)) => {
++            trace(global, "load:source", &url);
++            return global.create_a_classic_script(
++                cx,
++                source,
++                url,
++                options,
++                fetch_options,
++                introduction_type,
++                line_number,
++            );
++        },
++    };
++    // The stencil contains the source.
++    if produce
++        .as_ref()
++        .is_ok_and(|produce| source.len() as u64 > produce.max_size)
++    {
++        trace(global, "diskcache:disabled reason=toolarge", &url);
++        return global.create_a_classic_script(
++            cx,
++            source,
++            url,
++            options,
++            fetch_options,
++            introduction_type,
++            line_number,
++        );
++    }
++    trace(
++        global,
++        if late {
++            "load:source reason=late"
++        } else {
++            "load:source"
++        },
++        &url,
++    );
++
++    let mut source_text = transform_str_to_source_text(&source);
++    let stencil = unsafe {
++        Stencil::from_raw(CompileGlobalScriptToStencil(
++            cx,
++            compile_options.ptr,
++            &mut source_text,
++        ))
++    };
++    if stencil.is_null() {
++        return ClassicScript::with_pending_exception(cx, options);
++    }
++    rooted!(&in(cx) let record = unsafe {
++        InstantiateGlobalStencil(cx, &instantiate_options(&compile_options), *stencil, ptr::null_mut())
++    });
++    if record.is_null() {
++        return ClassicScript::with_pending_exception(cx, options);
++    }
++    maybe_associate_with_script(cx, record.handle(), url.clone(), fetch_options);
++
++    let target = StoreTarget {
++        client,
++        key,
++        validation,
++        produce,
++    };
++    if register_for_encoding(cx, document, record.handle(), stencil, target) {
++        trace(global, "diskcache:register", &url);
++    } else {
++        trace(global, "diskcache:disabled reason=uncacheable", &url);
++    }
++    ClassicScript::with_record(record.get(), options)
++}
++
++/// Decodes `entry` if it was stored for exactly this script.
++#[expect(unsafe_code)]
++fn decode_entry(
++    cx: &mut JSContext,
++    compile_options: &CompileOptionsWrapper,
++    entry: &CodeCacheEntry,
++    validation: &CodeCacheValidation,
++) -> Result<Stencil, &'static str> {
++    if entry.validation != *validation {
++        return Err("mismatch");
++    }
++    // The decoder requires 4-byte alignment. Shared memory is page aligned, and allocations of
++    // this size are aligned in practice; anything else is copied.
++    let copy = (entry.stencil.as_ptr().align_offset(4) != 0).then(|| {
++        let mut words = vec![0u32; entry.stencil.len().div_ceil(4)];
++        // SAFETY: `words` has room for the stencil's bytes, and the two do not overlap.
++        unsafe {
++            ptr::copy_nonoverlapping(
++                entry.stencil.as_ptr(),
++                words.as_mut_ptr() as *mut u8,
++                entry.stencil.len(),
++            )
++        };
++        words
++    });
++    let data = copy
++        .as_ref()
++        .map_or(entry.stencil.as_ptr(), |words| words.as_ptr() as *const u8);
++    let mut raw_stencil = ptr::null_mut();
++    let result = unsafe {
++        DecodeStencil_C(
++            cx.raw_cx(),
++            compile_options.ptr,
++            data,
++            entry.stencil.len(),
++            &mut raw_stencil,
++        )
++    };
++    if result != TranscodeResult::Ok {
++        clear_cache_exception(cx);
++        return Err(if result == TranscodeResult::Failure_BadBuildId {
++            "build"
++        } else {
++            "decode"
++        });
++    }
++    Ok(unsafe {
++        Stencil::from_raw(already_AddRefed {
++            _phantom_0: Default::default(),
++            mRawPtr: raw_stencil,
++        })
++    })
++}
++
++/// Clears an exception that a failed decode or instantiation left. Scripts are only created
++/// with no exception pending, so it can only come from the cache attempt.
++#[expect(unsafe_code)]
++fn clear_cache_exception(cx: &mut JSContext) {
++    if JS_IsExceptionPending(cx) {
++        unsafe { JS_ClearPendingException(cx) };
++    }
++}
++
++/// Starts collecting the functions `record` compiles into `stencil` and registers the script
++/// with `document` for encoding. Returns false if the script can't be cached.
++#[expect(unsafe_code)]
++fn register_for_encoding(
++    cx: &mut JSContext,
++    document: &Document,
++    record: Handle<'_, *mut JSScript>,
++    stencil: Stencil,
++    target: StoreTarget,
++) -> bool {
++    if !unsafe { IsStencilCacheable(*stencil) } ||
++        document.code_cache_pending_count() >= MAX_PENDING_SCRIPTS
++    {
++        return false;
++    }
++    let mut collecting = CollectDelazificationsResult::NotSupported;
++    if !unsafe { StartCollectingDelazifications(cx, record, *stencil, &mut collecting) } ||
++        collecting != CollectDelazificationsResult::NewlyStarted
++    {
++        return false;
++    }
++    document.add_code_cache_pending(|pending| {
++        pending.push(PendingEncode {
++            script: Heap::boxed(record.get()),
++            stencil,
++            target,
++        })
++    });
++    true
++}
++
++/// Ends the collection of each script's functions and hands the stencils to the cache.
++#[expect(unsafe_code)]
++pub(crate) fn encode(cx: &mut JSContext, global: &GlobalScope, pending: &[PendingEncode]) {
++    for pending in pending {
++        unsafe { AbortCollectingDelazifications(pending.script.get()) };
++        let target = &pending.target;
++        let produce = match &target.produce {
++            Ok(produce) => *produce,
++            Err(lookup) => match lookup.try_recv() {
++                Ok(CodeCacheLookupReply {
++                    generation,
++                    max_size,
++                    lookup: CodeCacheLookup::Miss { produce: true },
++                }) => Produce {
++                    generation,
++                    max_size,
++                },
++                _ => {
++                    trace_filename(global, "diskcache:giveup", &target.key.filename);
++                    continue;
++                },
++            },
++        };
++        let mut data = ptr::null_mut();
++        let mut length = 0;
++        let result =
++            unsafe { EncodeStencil_C(cx.raw_cx(), *pending.stencil, &mut data, &mut length) };
++        if result != TranscodeResult::Ok {
++            clear_cache_exception(cx);
++            trace_filename(global, "diskcache:failed", &target.key.filename);
++            continue;
++        }
++        if length as u64 > produce.max_size {
++            unsafe { FreeTranscodeBuffer(data, length) };
++            trace_filename(global, "diskcache:toolarge", &target.key.filename);
++            continue;
++        }
++        // SAFETY: on success, `data` points to `length` bytes that we own until freed.
++        let stencil =
++            GenericSharedMemory::from_bytes(unsafe { std::slice::from_raw_parts(data, length) });
++        unsafe { FreeTranscodeBuffer(data, length) };
++        let _ = target.client.send(CodeCacheRequest::Store {
++            key: target.key.clone(),
++            validation: target.validation.clone(),
++            stencil,
++            generation: produce.generation,
++        });
++        trace_filename(global, "diskcache:encoded", &target.key.filename);
++    }
++}
++
++fn instantiate_options(options: &CompileOptionsWrapper) -> InstantiateOptions {
++    // As SpiderMonkey's `InstantiateOptions(const ReadOnlyCompileOptions&)`.
++    #[expect(unsafe_code)]
++    let base = unsafe { &(*options.ptr)._base };
++    InstantiateOptions {
++        skipFilenameValidation: base.skipFilenameValidation_,
++        hideScriptFromDebugger: base.hideScriptFromDebugger_,
++        deferDebugMetadata: base.deferDebugMetadata_,
++        eagerDelazificationStrategy_: base.eagerDelazificationStrategy_,
++        eagerBaselineStrategy_: base.eagerBaselineStrategy_,
++    }
++}
++
++/// A hash of what goes into compiling a script besides its source and filename: everything
++/// `fill_compile_options` derives the options from, and the prefs that change parsing. A
++/// change to how Servo builds the options changes the build id, which empties the cache.
++fn options_fingerprint(
++    options: ScriptOptions,
++    introduction_type: Option<&'static CStr>,
++    line_number: u32,
++) -> u64 {
++    let mut input = vec![options.bits()];
++    input.extend_from_slice(&line_number.to_le_bytes());
++    input.extend_from_slice(introduction_type.map_or(&b""[..], CStr::to_bytes));
++    input.push(pref!(js_asmjs_enabled) as u8);
++    let hash = digest(&SHA256, &input);
++    u64::from_le_bytes(hash.as_ref()[..8].try_into().unwrap())
++}
++
++fn trace(global: &GlobalScope, event: &str, url: &ServoUrl) {
++    trace_filename(global, event, url.as_str());
++}
++
++/// Reports a cache decision, as a console message if `js_code_cache_trace` is set, for tests. The
++/// message is at info level: release builds of servoshell compile out debug logging.
++fn trace_filename(global: &GlobalScope, event: &str, filename: &str) {
++    debug!("code cache: {event} {filename}");
++    if pref!(js_code_cache_trace) {
++        global.send_to_embedder(embedder_traits::EmbedderMsg::ShowConsoleApiMessage(
++            global.webview_id(),
++            embedder_traits::ConsoleLogLevel::Info,
++            format!("code-cache event:{event} url:{filename}"),
++        ));
++    }
++}
+diff --git a/components/script/scripting/code_cache_unsupported.rs b/components/script/scripting/code_cache_unsupported.rs
+new file mode 100644
+index 00000000000..f382ffb1472
+--- /dev/null
++++ b/components/script/scripting/code_cache_unsupported.rs
+@@ -0,0 +1,76 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! The interface of `code_cache` for JavaScript engines that cannot encode their compiled
++//! scripts: no script is ever fetched for the cache, so all are compiled from source.
++
++use std::borrow::Cow;
++use std::ffi::CStr;
++use std::time::Duration;
++
++use encoding_rs::Encoding;
++use js::context::JSContext;
++use js::jsapi::JSTracer;
++use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
++use net_traits::Metadata;
++use script_bindings::trace::RootedTraceableBox;
++use servo_url::ServoUrl;
++
++use crate::dom::bindings::trace::JSTraceable;
++use crate::dom::document::Document;
++use crate::dom::globalscope::GlobalScope;
++use crate::dom::window::Window;
++use crate::scripting::fetching_options::ScriptFetchOptions;
++use crate::scripting::script_execution::{ClassicScript, ScriptOptions};
++
++pub(crate) const CODE_CACHE_DEADLINE: Duration = Duration::from_secs(30);
++
++pub(crate) enum CodeCacheFetch {}
++
++impl CodeCacheFetch {
++    pub(crate) fn start(_: &Window, _: &Metadata) -> Option<CodeCacheFetch> {
++        None
++    }
++
++    pub(crate) fn process_chunk(&mut self, _: &[u8]) {
++        match *self {}
++    }
++}
++
++pub(crate) enum PendingEncode {}
++
++#[expect(unsafe_code)]
++unsafe impl JSTraceable for PendingEncode {
++    unsafe fn trace(&self, _: *mut JSTracer) {
++        match *self {}
++    }
++}
++
++impl MallocSizeOf for PendingEncode {
++    fn size_of(&self, _: &mut MallocSizeOfOps) -> usize {
++        match *self {}
++    }
++}
++
++#[expect(clippy::too_many_arguments)]
++pub(crate) fn create_a_classic_script(
++    _: &mut JSContext,
++    _: &GlobalScope,
++    _: &Document,
++    fetch: CodeCacheFetch,
++    _: &'static Encoding,
++    _: Cow<'_, str>,
++    _: ServoUrl,
++    _: ScriptOptions,
++    _: ScriptFetchOptions,
++    _: Option<&'static CStr>,
++) -> RootedTraceableBox<ClassicScript> {
++    match fetch {}
++}
++
++pub(crate) fn encode(_: &mut JSContext, _: &GlobalScope, pending: &[PendingEncode]) {
++    if let Some(pending) = pending.first() {
++        match *pending {}
++    }
++}
+diff --git a/components/script/scripting/mod.rs b/components/script/scripting/mod.rs
+index 40e180506d7..d116547eac5 100644
+--- a/components/script/scripting/mod.rs
++++ b/components/script/scripting/mod.rs
+@@ -2,6 +2,11 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
++#[cfg(not(feature = "js-quickjs"))]
++pub(crate) mod code_cache;
++#[cfg(feature = "js-quickjs")]
++#[path = "code_cache_unsupported.rs"]
++pub(crate) mod code_cache;
+ pub(crate) mod fetching_options;
+ pub(crate) mod import_map;
+ mod module_loading;
+diff --git a/components/script/scripting/script_execution.rs b/components/script/scripting/script_execution.rs
+index c43676e493f..10b99da8fc7 100644
+--- a/components/script/scripting/script_execution.rs
++++ b/components/script/scripting/script_execution.rs
+@@ -91,6 +91,45 @@ impl ClassicScript {
+         self.error_to_rethrow.is_some()
+     }
+ 
++    /// A script whose record is `record`, compiled or decoded by the caller.
++    #[cfg_attr(feature = "js-quickjs", expect(dead_code))]
++    pub(crate) fn with_record(
++        record: *mut JSScript,
++        options: ScriptOptions,
++    ) -> RootedTraceableBox<ClassicScript> {
++        let script = RootedTraceableBox::new(ClassicScript {
++            record: Some(Heap::default()),
++            error_to_rethrow: None,
++            options,
++        });
++        script.record.as_ref().unwrap().set(record);
++        script
++    }
++
++    /// A script that failed to compile, whose error to rethrow is the pending exception. Without
++    /// a pending exception, it has neither a record nor an error and runs as aborted.
++    #[cfg_attr(feature = "js-quickjs", expect(dead_code))]
++    pub(crate) fn with_pending_exception(
++        cx: &mut JSContext,
++        options: ScriptOptions,
++    ) -> RootedTraceableBox<ClassicScript> {
++        let mut script = RootedTraceableBox::new(ClassicScript {
++            record: None,
++            error_to_rethrow: None,
++            options,
++        });
++        if JS_IsExceptionPending(cx) {
++            let error = RethrowError::from_pending_exception(cx);
++            script.error_to_rethrow = Some(Heap::default());
++            script
++                .error_to_rethrow
++                .as_ref()
++                .unwrap()
++                .set(error.handle().get());
++        }
++        script
++    }
++
+     #[expect(unsafe_code)]
+     pub(crate) fn from_stencil(
+         cx: &mut JSContext,

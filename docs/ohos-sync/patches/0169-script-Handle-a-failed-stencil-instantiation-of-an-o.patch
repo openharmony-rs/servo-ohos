@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jonathan Schwender <schwenderjonathan@gmail.com>
+Date: Fri, 4 Dec 2026 11:41:39 +0000
+Subject: [PATCH] script: Handle a failed stencil instantiation of an
+ off-thread compiled script
+
+`ClassicScript::from_stencil`, used for classic scripts compiled off the
+main thread (`dom_script_asynch`), passed the result of
+`InstantiateGlobalStencil` to `maybe_associate_with_script` without
+checking it. Instantiation returns null on OOM or over-recursion, and
+`JS_GetScriptPrivate` then dereferences the null script. Treat the
+failure like a parse error instead: keep the pending exception as the
+script's error to rethrow. Without a pending exception (an uncatchable
+failure), neither the record nor the error is set, and
+`run_a_classic_script` reports the script as aborted.
+
+The fix stands on its own and can go upstream separately from the
+bytecode cache, which instantiates decoded stencils the same way.
+Upstream Servo has the same code; drop this patch at the first sync
+onto a release with an equivalent fix.
+
+Validation: `./mach check --locked` passes at this commit. The failure needs an allocation failure during instantiation, which SpiderMonkey only simulates in debug builds, so it was not reproduced.
+AI-assisted: Yes (agent session; found by an independent Codex review of the bytecode cache plan, then fixed by the agent)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ components/script/scripting/script_execution.rs | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/components/script/scripting/script_execution.rs b/components/script/scripting/script_execution.rs
+index 5e6f849e1c6..c43676e493f 100644
+--- a/components/script/scripting/script_execution.rs
++++ b/components/script/scripting/script_execution.rs
+@@ -123,6 +123,22 @@ impl ClassicScript {
+                     *stencil,
+                     storage.as_mut_ptr(),
+                 )});
++
++                // Instantiation fails on OOM or over-recursion. Without a pending exception,
++                // neither the record nor the error is set and the script reports as aborted.
++                if script.is_null() {
++                    if JS_IsExceptionPending(cx) {
++                        let error = RethrowError::from_pending_exception(cx);
++                        classic_script.error_to_rethrow = Some(Heap::default());
++                        classic_script
++                            .error_to_rethrow
++                            .as_ref()
++                            .unwrap()
++                            .set(error.handle().get());
++                    }
++                    return classic_script;
++                }
++
+                 maybe_associate_with_script(cx, script.handle(), url, fetch_options);
+ 
+                 classic_script.record = Some(Heap::default());

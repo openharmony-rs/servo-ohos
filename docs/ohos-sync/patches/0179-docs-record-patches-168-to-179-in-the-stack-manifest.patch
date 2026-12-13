@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jonathan Schwender <schwenderjonathan@gmail.com>
+Date: Sun, 13 Dec 2026 21:11:39 +0000
+Subject: [PATCH] docs: record patches 168 to 179 in the stack manifest
+
+The JavaScript bytecode cache: the backport of upstream's build id
+pointer fix (168), two fixes in script that can go upstream on their own
+(169, 170), two mozjs patches, which build the vendored SpiderMonkey
+from source by default and add the stencil transcoding glue (171, 172),
+the store (173), the per-site client (174), classic scripts (175), the
+restart tests (176), module scripts (177) and the pref for a reader
+thread (178). All are tier B with CI coverage, as they add seams in
+shared code and the unit test run includes the store's and the restart
+tests, except the tests' patch, which only adds files. 172 watches
+Cargo.toml for the mozjs version its patch has to apply to, and 173
+watches the site computation its keys rely on. This bookkeeping entry is
+B, like the earlier ones.
+
+Validation: `uv run docs/ohos-sync/check_stack.py base/2026-11-09` and `uv run docs/ohos-sync/check_integrity.py` pass. Builds and tests: see 178.
+AI-assisted: Yes (agent session; written by the agent)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ docs/ohos-sync/STACK.md | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/docs/ohos-sync/STACK.md b/docs/ohos-sync/STACK.md
+index f92f225f928..edbada90b81 100644
+--- a/docs/ohos-sync/STACK.md
++++ b/docs/ohos-sync/STACK.md
+@@ -191,6 +191,18 @@ those scripts (they need network access). `check_stack.py` runs each with
+ 165. `docs: record patches 164 to 165 in the stack manifest` — B · none · watch: -
+ 166. `third_party: vendor mozjs` — B · CI · watch: Cargo.toml
+ 167. `docs: record patches 166 to 167 in the stack manifest` — B · none · watch: -
++168. `backport: script: Fix servo_build_id using garbage address (#50565)` — B · CI · watch: -
++169. `script: Handle a failed stencil instantiation of an off-thread compiled script` — B · CI · watch: -
++170. `script: Register a build-unique SpiderMonkey build id unconditionally` — B · CI · watch: -
++171. `third_party: Build the vendored SpiderMonkey from source by default` — B · CI · watch: -
++172. `third_party: Add stencil transcoding glue to mozjs` — B · CI · watch: Cargo.toml
++173. `net: Add a persistent store for JavaScript bytecode` — B · CI · watch: components/shared/net/pub_domains.rs
++174. `constellation, net: Give each script event loop a code cache client bound to its site` — B · CI · watch: -
++175. `script: Use the JavaScript bytecode cache for external classic scripts` — B · CI · watch: -
++176. `servo: Test the JavaScript bytecode cache across restarts` — A · CI · watch: -
++177. `script: Use the JavaScript bytecode cache for external module scripts` — B · CI · watch: -
++178. `net: Add a pref to read code cache entries on a reader thread` — B · CI · watch: -
++179. `docs: record patches 168 to 179 in the stack manifest` — B · none · watch: -
+ 
+ ## Sync log
+ 
