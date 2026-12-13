@@ -189,6 +189,8 @@ those scripts (they need network access). `check_stack.py` runs each with
 163. `docs: Archive the rebased lazy-binding patch stack` — B · tooling · watch: docs/ohos-sync/check_stack.py docs/ohos-sync/gen_patches.py
 164. `script: Append the element first in the event handler scope chain` — B · CI · watch: components/script_bindings/reflector.rs
 165. `docs: record patches 164 to 165 in the stack manifest` — B · none · watch: -
+166. `third_party: vendor mozjs` — B · CI · watch: Cargo.toml
+167. `docs: record patches 166 to 167 in the stack manifest` — B · none · watch: -
 
 ## Sync log
 

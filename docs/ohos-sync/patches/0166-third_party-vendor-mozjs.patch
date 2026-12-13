@@ -1,0 +1,482 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jonathan Schwender <schwenderjonathan@gmail.com>
+Date: Sun, 13 Dec 2026 11:31:31 +0000
+Subject: [PATCH] third_party: vendor mozjs
+
+Build mozjs, mozjs_sys and the crates SpiderMonkey's Rust dependencies
+were extracted into from third_party/mozjs through a `[patch.crates-io]`
+entry instead of the crates.io packages, so that the fork can carry
+patches to the glue and to SpiderMonkey. The `mozjs` dependency keeps
+upstream's version requirement exactly as upstream Servo writes it.
+third_party/patches/mozjs/update.sh reads the `mozjs_sys` version from
+Cargo.lock, fetches servo/mozjs at that version's release tag
+(`mozjs-sys-v<version>`, the only tags upstream makes), applies the
+patches next to it and copies the tracked files (minus upstream's CI and
+git configuration, and minus 64 Python packages that SpiderMonkey bundles
+for Firefox tooling and its own build never reads) into
+third_party/mozjs. It fails if the tag's `mozjs`
+is not the version Cargo.toml requires, as Cargo would then leave the
+patch unused. `update.sh --export-patches` regenerates the patches from a
+mozjs checkout and `update.sh --check` verifies the committed copy.
+
+The copy is upstream's tag mozjs-sys-v153.6.0-2 (mozjs 0.26.14) with one
+patch. Cargo caps the lints of registry and git dependencies but not of
+path dependencies, so CI's `RUSTFLAGS="-D warnings"` builds failed on
+warnings in mozjs: two in the build script of mozjs_sys, a lint on the
+generated bindings, a deprecated constant, and a crown lint on the
+wrappers. The patch fixes or allows them. It changes nothing that is in
+SpiderMonkey's prebuilt archive, so builds still link the archive. The
+archive also holds the compiled glue and its bindings; a patch that
+changes those needs builds with MOZJS_FROM_SOURCE=1.
+
+Only `mozjs` is patched. `mozjs_sys` and the extracted crates follow as
+its path dependencies, and `./mach build --js-engine quickjs`, whose
+Cargo configuration replaces `mozjs`, is left without an unused patch.
+
+Upstream tracks four files with CRLF line endings, so .gitattributes
+turns line ending conversion off under third_party/mozjs, and the script
+leaves upstream's own .gitattributes out. A build leaves the lock file of
+the vendored workspace behind, because the build scripts of the glue
+crates run cbindgen; .gitignore and `update.sh --check` ignore it, as
+upstream does.
+
+Validation: `third_party/patches/mozjs/update.sh --check` reproduces the committed copy and fails on a modified one. Before the patch and with the Python packages, the vendored mozjs, mozjs_sys, mozjs_icu_collator and mozjs_collator_glue had the same files as their crates.io packages. `cargo metadata --locked` passes with all 14 mozjs crates from third_party/mozjs, and no unused patch with or without support/quickjs/cargo-config.toml. `./mach clippy --locked -- -- --deny warnings`, `RUSTFLAGS="-D warnings" ./mach build --use-crown --locked --profile checked-release`, `RUSTFLAGS="-D warnings" ./mach build --locked --ohos --profile checked-release` for both flavors (each with a signed HAP), `./mach test-unit --profile checked-release` with and without `--doc`, `./mach test-scripts` and `./mach check --js-engine quickjs` pass. `./mach test-tidy` reports one error, a cargo-deny advisory for p521 0.14.0, a crate this commit does not touch. `MOZJS_FROM_SOURCE=1 ./mach build --locked` and `MOZJS_FROM_SOURCE=1 ./mach build --locked --ohos --release` build SpiderMonkey from the vendored sources (with Python 3.12) and leave the tree clean. The Python packages left out are those of which neither of these two builds read a file, by file access time, except five that other packages import on older Python versions.
+AI-assisted: Yes (agent session; written and tested by the agent)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ .gitattributes                                |   2 +
+ .gitignore                                    |   1 +
+ Cargo.lock                                    |  28 ----
+ Cargo.toml                                    |   3 +
+ docs/ohos-sync.md                             |   3 +-
+ docs/ohos-sync/stacklib.py                    |   2 +-
+ ...ithout-warnings-as-a-path-dependency.patch |  96 +++++++++++++
+ third_party/patches/mozjs/update.sh           | 126 ++++++++++++++++++
+ 8 files changed, 231 insertions(+), 30 deletions(-)
+ create mode 100644 third_party/patches/mozjs/0001-Build-without-warnings-as-a-path-dependency.patch
+ create mode 100755 third_party/patches/mozjs/update.sh
+
+diff --git a/.gitattributes b/.gitattributes
+index 23d8a9638df..e4cf05d3232 100644
+--- a/.gitattributes
++++ b/.gitattributes
+@@ -2,6 +2,8 @@
+ tests/blink_perf_tests/** linguist-vendored
+ tests/wpt/** linguist-vendored
+ support/openharmony/**/*.ets linguist-language=ts
++# Upstream mozjs tracks some files with CRLF line endings, and update.sh --check compares bytes.
++third_party/mozjs/** -text linguist-vendored
+ 
+ # Denote all files that are truly binary and should not be modified.
+ *.png binary
+diff --git a/.gitignore b/.gitignore
+index e074e135802..9c08eaf2aca 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -29,6 +29,7 @@ servo.pftrace
+ webrender-captures/
+ /screenshots
+ /etc/notarization/
++/third_party/mozjs/Cargo.lock
+ 
+ # Python setuptools
+ /servo.egg-info
+diff --git a/Cargo.lock b/Cargo.lock
+index 50c84e19e4b..958c7b419c9 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -5420,8 +5420,6 @@ dependencies = [
+ [[package]]
+ name = "mozjs"
+ version = "0.26.14"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "1a28e00320a723648e8d51b9bac89a55abf6f2029287fc3126ec3c0c395bbaa6"
+ dependencies = [
+  "bindgen",
+  "cc",
+@@ -5435,8 +5433,6 @@ dependencies = [
+ [[package]]
+ name = "mozjs_collator_glue"
+ version = "153.6.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "35033c6b0805271adbed9b50047bf07efb5e999c1a8a86753af79b742b02f8dd"
+ dependencies = [
+  "arraystring",
+  "arrayvec",
+@@ -5450,8 +5446,6 @@ dependencies = [
+ [[package]]
+ name = "mozjs_icu_collator"
+ version = "153.6.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "00b76d0de5caa407560685c101a9823a58902008b3d9e6c062c4315c66917945"
+ dependencies = [
+  "displaydoc",
+  "icu_locale",
+@@ -5471,14 +5465,10 @@ dependencies = [
+ [[package]]
+ name = "mozjs_icu_collator_data"
+ version = "153.6.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "905f380c3d72b517739a618d84d2d196a55fb0d8cdf76dd96f21d074650140ce"
+ 
+ [[package]]
+ name = "mozjs_icu_collections"
+ version = "153.6.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "04e3240b3156db0f1b0acda72cd79b53eebbbd032300519b450bc9be51648c2b"
+ dependencies = [
+  "displaydoc",
+  "icu_casemap",
+@@ -5492,8 +5482,6 @@ dependencies = [
+ [[package]]
+ name = "mozjs_icu_normalizer"
+ version = "153.6.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "f4c5c74ab2d167ca63b41b7e8b6fce2ecc047e8342a90208c422c73d6bc9a099"
+ dependencies = [
+  "displaydoc",
+  "icu_properties",
+@@ -5510,14 +5498,10 @@ dependencies = [
+ [[package]]
+ name = "mozjs_icu_normalizer_data"
+ version = "153.6.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "366ea39d07901d23c51a0b149bf332afa8c4dc84ab7619b2d899bfe01b3e3dbc"
+ 
+ [[package]]
+ name = "mozjs_locale_glue"
+ version = "153.6.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "e239a7291a90e08c8d93a02fe54fb904e906d434859f762b7d1634f7f0152ad1"
+ dependencies = [
+  "cbindgen",
+  "icu_locale",
+@@ -5526,8 +5510,6 @@ dependencies = [
+ [[package]]
+ name = "mozjs_normalizer_glue"
+ version = "153.6.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "a692f74e0255a0e0223e29f847ee8fd3a5bd846dbc64c6dd2cdb7b94435bf1eb"
+ dependencies = [
+  "cbindgen",
+  "encoding_rs",
+@@ -5539,8 +5521,6 @@ dependencies = [
+ [[package]]
+ name = "mozjs_properties_glue"
+ version = "153.6.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "e7e0d6dd3ea602e1c749f3c046e68d3cd84dfab0c1a5270bccba014259478d6e"
+ dependencies = [
+  "cbindgen",
+  "icu_casemap",
+@@ -5551,8 +5531,6 @@ dependencies = [
+ [[package]]
+ name = "mozjs_sys"
+ version = "153.6.0-2"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "b0f69b286813322420ea4aeea951abe15fa14e27b23600300da6a2128ad6ef04"
+ dependencies = [
+  "bindgen",
+  "cc",
+@@ -5574,8 +5552,6 @@ dependencies = [
+ [[package]]
+ name = "mozjs_unicode_bidi_ffi"
+ version = "153.6.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "37b4e0d187cf9d048329996116e68172b99702ec6af6ad1e3a067d4cf8a89202"
+ dependencies = [
+  "cbindgen",
+  "icu_properties",
+@@ -5585,8 +5561,6 @@ dependencies = [
+ [[package]]
+ name = "mozjs_utf16_iter"
+ version = "153.6.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "c0f5cccbc6429d442b3b7be04093b49509f188e514780a34ef3704f601e731be"
+ dependencies = [
+  "mozjs_icu_collections",
+ ]
+@@ -5594,8 +5568,6 @@ dependencies = [
+ [[package]]
+ name = "mozjs_utf8_iter"
+ version = "153.6.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "fd4ba02f48ea0cd8e2279a2d66e89dc367b4448561f4c6e44e75f85ac465099f"
+ dependencies = [
+  "mozjs_icu_collections",
+ ]
+diff --git a/Cargo.toml b/Cargo.toml
+index b6be293300b..7d4d14d5e42 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -470,6 +470,9 @@ codegen-units = 1
+ # OpenHarmony fork with FreeType 2.14.3, mmap-backed streams and ABI fixes; see
+ # third_party/patches/freetype-sys/update.sh.
+ freetype-sys = { path = "third_party/freetype-sys" }
++# mozjs at the version required above with the patches of third_party/patches/mozjs applied; see
++# third_party/patches/mozjs/update.sh.
++mozjs = { path = "third_party/mozjs/mozjs" }
+ # Stylo at the version required above with the OpenHarmony patches applied; see
+ # third_party/patches/stylo/update.sh.
+ selectors = { path = "third_party/stylo/selectors" }
+diff --git a/docs/ohos-sync.md b/docs/ohos-sync.md
+index 6340a920856..213a34fd054 100644
+--- a/docs/ohos-sync.md
++++ b/docs/ohos-sync.md
+@@ -168,7 +168,8 @@ For each stop:
+   dependencies only.
+ - Vendored third-party code (`third_party/<name>`): when upstream moves the
+   pin its `third_party/patches/<name>/update.sh` reads (Stylo's version, or
+-  its `rev` on upstream's main branch, in `Cargo.toml`), rebase those patches onto the new pin in a checkout of the
++  its `rev` on upstream's main branch, in `Cargo.toml`; for mozjs, the
++  `mozjs_sys` version in upstream's `Cargo.lock`), rebase those patches onto the new pin in a checkout of the
+   project, re-export them with `update.sh --export-patches <checkout> <rev>`,
+   re-run `update.sh` and regenerate `Cargo.lock`; `update.sh --check` must
+   pass. A stale copy still builds: for a git pin, `[patch]` resolves to
+diff --git a/docs/ohos-sync/stacklib.py b/docs/ohos-sync/stacklib.py
+index d0f48ffe9fa..c12692957c8 100644
+--- a/docs/ohos-sync/stacklib.py
++++ b/docs/ohos-sync/stacklib.py
+@@ -14,7 +14,7 @@ REPO = Path(__file__).resolve().parents[2]
+ # Vendored third-party code that third_party/patches/<name>/update.sh writes. It is kept out of the
+ # patch files, which would otherwise carry megabytes of generated sources; the scripts check it
+ # instead.
+-GENERATED_DIRS = ["third_party/freetype-sys", "third_party/stylo"]
++GENERATED_DIRS = ["third_party/freetype-sys", "third_party/mozjs", "third_party/stylo"]
+ ENTRY = re.compile(r"^(\d+)\. `([^`]+)` — (\S+) · (\S+)(?: · watch: (.*))?$")
+ 
+ 
+diff --git a/third_party/patches/mozjs/0001-Build-without-warnings-as-a-path-dependency.patch b/third_party/patches/mozjs/0001-Build-without-warnings-as-a-path-dependency.patch
+new file mode 100644
+index 00000000000..531f8888d83
+--- /dev/null
++++ b/third_party/patches/mozjs/0001-Build-without-warnings-as-a-path-dependency.patch
+@@ -0,0 +1,96 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: Jonathan Schwender <schwenderjonathan@gmail.com>
++Date: Sun, 13 Dec 2026 10:30:11 +0000
++Subject: [PATCH] Build without warnings as a path dependency
++
++Cargo caps the lints of registry and git dependencies, but not of path
++dependencies, so a build with `RUSTFLAGS="-D warnings"` that takes
++mozjs from a path fails on:
++
++- an unused import and an unused variable in the build script of
++  mozjs_sys;
++- `unpredictable_function_pointer_comparisons` in the generated
++  bindings, whose structs of function pointers derive `PartialEq`;
++- the deprecated `std::u32::MAX` in mozjs;
++- with the `crown` feature, `crown::jscontext_first_arg` for the
++  wrappers that keep the argument order of the function they wrap.
++
++Remove the import, ignore the error value, use `u32::MAX`, and allow
++the two lints where they fire.
++
++Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
++---
++ mozjs-sys/build.rs    | 3 +--
++ mozjs-sys/src/glue.rs | 1 +
++ mozjs-sys/src/lib.rs  | 1 +
++ mozjs/src/rust.rs     | 5 ++++-
++ 4 files changed, 7 insertions(+), 3 deletions(-)
++
++diff --git a/mozjs-sys/build.rs b/mozjs-sys/build.rs
++index af9176a78a..53f4872dc4 100644
++--- a/mozjs-sys/build.rs
+++++ b/mozjs-sys/build.rs
++@@ -1017,7 +1017,6 @@ mod archive {
++     use std::fs::File;
++     use std::path::{Path, PathBuf};
++     use std::process::Command;
++-    use std::sync::LazyLock;
++     use std::time::Instant;
++     use std::{env, fs};
++     use tar::Archive;
++@@ -1214,7 +1213,7 @@ mod archive {
++ 
++         match attestation_cmd.output() {
++             Ok(output) if output.status.success() => return Ok(()),
++-            Err(error) => {
+++            Err(_) => {
++                 println!(
++                     "cargo:warning=Artifact attestation enabled, but not available. \
++                      Please refer to the documentation for available values for {}",
++diff --git a/mozjs-sys/src/glue.rs b/mozjs-sys/src/glue.rs
++index f27dbc1499..7be3debace 100644
++--- a/mozjs-sys/src/glue.rs
+++++ b/mozjs-sys/src/glue.rs
++@@ -5,6 +5,7 @@ mod generated {
++     #![allow(non_camel_case_types)]
++     #![allow(non_snake_case)]
++     #![allow(unnecessary_transmutes)]
+++    #![allow(unpredictable_function_pointer_comparisons)]
++     include!(concat!(env!("OUT_DIR"), "/build/gluebindings.rs"));
++ }
++ 
++diff --git a/mozjs-sys/src/lib.rs b/mozjs-sys/src/lib.rs
++index 3eedb15f13..20f0966aca 100644
++--- a/mozjs-sys/src/lib.rs
+++++ b/mozjs-sys/src/lib.rs
++@@ -47,6 +47,7 @@ pub use crate::generated::root as jsapi;
++ #[allow(dead_code)]
++ mod generated {
++     #![allow(unnecessary_transmutes)]
+++    #![allow(unpredictable_function_pointer_comparisons)]
++     include!(concat!(env!("OUT_DIR"), "/build/jsapi.rs"));
++ }
++ 
++diff --git a/mozjs/src/rust.rs b/mozjs/src/rust.rs
++index d0c948edd8..b39891518a 100644
++--- a/mozjs/src/rust.rs
+++++ b/mozjs/src/rust.rs
++@@ -1356,7 +1356,7 @@ where
++         cx_: raw_cx,
++         iterator: RootedObject::new_unrooted(ptr::null_mut()),
++         nextMethod: RootedValue::new_unrooted(JSVal { asBits_: 0 }),
++-        index: ::std::u32::MAX, // NOT_ARRAY
+++        index: u32::MAX, // NOT_ARRAY
++         ..zero
++     };
++ 
++@@ -1439,6 +1439,9 @@ where
++ 
++ /// Wrappers for JSAPI/glue methods that accept lifetimed [crate::rust::Handle] and [crate::rust::MutableHandle] arguments and [crate::context::JSContext]
++ pub mod wrappers2 {
+++    // Some wrappers keep the argument order of the function they wrap.
+++    #![cfg_attr(feature = "crown", allow(crown::jscontext_first_arg))]
+++
++     macro_rules! wrap {
++         // The invocation of @inner has the following form:
++         // @inner (input args) <> (arg signture accumulator) <> (arg expr accumulator) <> unparsed tokens
+diff --git a/third_party/patches/mozjs/update.sh b/third_party/patches/mozjs/update.sh
+new file mode 100755
+index 00000000000..6d2b353efec
+--- /dev/null
++++ b/third_party/patches/mozjs/update.sh
+@@ -0,0 +1,126 @@
++#!/usr/bin/env bash
++# Vendors mozjs into third_party/mozjs/: upstream servo/mozjs at the release tag of the
++# `mozjs_sys` version in Cargo.lock (`mozjs-sys-v<version>`, the only tags upstream makes), with
++# the patches in this directory applied.
++#
++#   ./update.sh                                Replace third_party/mozjs/ and stage it.
++#   ./update.sh --check                        Compare third_party/mozjs/ with a fresh
++#                                              vendoring; exit non-zero if they differ.
++#   ./update.sh --export-patches <repo> <rev>  Replace the patches here with the commits from
++#                                              the upstream tag to <rev> in the mozjs
++#                                              checkout <repo>.
++#
++# Cargo.toml keeps the upstream `mozjs` dependency exactly as upstream Servo writes it and
++# redirects `mozjs` to third_party/mozjs/ with `[patch.crates-io]`; `mozjs_sys` and the crates
++# under mozjs-extracted-crates/ follow as its path dependencies. Only `mozjs` is patched, so that
++# `./mach build --js-engine quickjs`, which replaces `mozjs`, leaves no unused patch. An upstream
++# bump only needs upstream's Cargo.lock and a re-run of this script. The script fails if the
++# tag's `mozjs` is not the version Cargo.toml requires, since Cargo would leave the patch unused.
++#
++# SpiderMonkey's prebuilt archive, which the build script of `mozjs_sys` downloads by version,
++# holds the compiled glue (mozjs-sys/src/) and its bindings. A patch that changes what is in the
++# archive only takes effect in builds with MOZJS_FROM_SOURCE=1.
++#
++# UNUSED_PYTHON lists the packages under mozjs-sys/mozjs/third_party/python/ that are left out:
++# SpiderMonkey bundles them for Firefox tooling, and no file of them is read when building it from
++# source for Linux or OpenHarmony. If a build fails to import a Python module after a bump,
++# take its package off the list; the script fails on a name that upstream no longer has.
++set -euo pipefail
++
++UPSTREAM=https://github.com/servo/mozjs.git
++PYTHON_DIR=mozjs-sys/mozjs/third_party/python
++UNUSED_PYTHON=(
++    _venv aiohappyeyeballs aiosignal ansicon appdirs async_timeout build cbor2 certifi
++    charset_normalizer click colorama compare_locales cookies diskarzhan dlmanager ecdsa esprima
++    fluent.migrate fluent.syntax frozenlist gitignorant giturlparse iniparse jinxed json_e mako
++    markdown_it_py mdurl mohawk moz_l10n mozilla_repo_urls mozilla_version multidict pathspec
++    pip_tools ply polib propcache pyasn1 pyasn1_modules pygments pylru pyproject_hooks
++    python_dateutil pyyaml redo requests requests_unixsocket responses rich rsa sentry_sdk
++    setuptools slugid taskcluster taskcluster_urls tqdm urllib3 voluptuous vsdownload wheel
++    yamllint yarl
++)
++
++cd "$(dirname "$0")"
++repo_root=$(git rev-parse --show-toplevel)
++vendored_dir=$repo_root/third_party/mozjs
++
++usage() {
++    sed -n '2,11s/^# \{0,1\}//p' "$0" >&2
++    exit 2
++}
++
++sys_version=$(sed -n '/^name = "mozjs_sys"$/{n;s/^version = "\(.*\)"$/\1/p;}' "$repo_root/Cargo.lock")
++if [ -z "$sys_version" ]; then
++    echo "Could not find the mozjs_sys version in $repo_root/Cargo.lock" >&2
++    exit 1
++fi
++upstream_commit=refs/tags/mozjs-sys-v$sys_version
++
++if [ "${1-}" = --export-patches ]; then
++    [ $# -eq 3 ] || usage
++    repo=$2
++    rev=$3
++    rm -f ./*.patch
++    git -C "$repo" format-patch --quiet --zero-commit --no-signature -o "$PWD" "$upstream_commit..$rev"
++    echo "Exported $(ls ./*.patch 2>/dev/null | wc -l) patches to $PWD."
++    exit 0
++fi
++
++check=false
++if [ "${1-}" = --check ]; then
++    check=true
++    shift
++fi
++[ $# -eq 0 ] || usage
++
++work=$(mktemp -d)
++trap 'rm -rf "${work:?}"' EXIT
++
++crate="$work/mozjs"
++git init -q "$crate"
++git -C "$crate" fetch -q --depth 1 "$UPSTREAM" "$upstream_commit"
++git -C "$crate" checkout -q FETCH_HEAD
++if ls ./*.patch > /dev/null 2>&1; then
++    git -C "$crate" -c user.name=update.sh -c user.email=update.sh@invalid am -q --whitespace=nowarn "$PWD"/*.patch
++fi
++
++required=$(sed -n 's/^js = { package = "mozjs", version = "=\([^"]*\)".*/\1/p' "$repo_root/Cargo.toml")
++vendored_version=$(sed -n '/^\[package\]$/,/^\[/s/^version = "\(.*\)"$/\1/p' "$crate/mozjs/Cargo.toml")
++if [ -z "$required" ] || [ "$required" != "$vendored_version" ]; then
++    echo "Cargo.toml requires mozjs '=$required', but mozjs-sys-v$sys_version has mozjs $vendored_version." >&2
++    exit 1
++fi
++
++for package in "${UNUSED_PYTHON[@]}"; do
++    if [ ! -d "$crate/$PYTHON_DIR/$package" ]; then
++        echo "UNUSED_PYTHON lists $package, which is not in $PYTHON_DIR." >&2
++        exit 1
++    fi
++done
++unused_python="^$PYTHON_DIR/\\($(IFS='|'; echo "${UNUSED_PYTHON[*]}" | sed 's/\./\\./g; s/|/\\|/g')\\)/"
++
++# Everything upstream tracks except its CI, its git configuration and the unused Python packages.
++vendored="$work/vendored"
++git -C "$crate" ls-files -z | grep -zv '^\.github/\|^\.gitignore$\|^\.gitattributes$' |
++    grep -zv "$unused_python" | (cd "$crate" && cpio --quiet -0 -pdm "$vendored")
++
++if $check; then
++    # A build leaves the lock file of the vendored workspace behind, as the build scripts of the
++    # glue crates run cbindgen, which runs `cargo metadata` there. It is ignored, as upstream does.
++    [ ! -e "$vendored_dir/Cargo.lock" ] || cp "$vendored_dir/Cargo.lock" "$vendored/Cargo.lock"
++    # Compare from outside the repository: its .gitattributes would otherwise normalize the line
++    # endings of the fresh copy, which is not under third_party/mozjs/.
++    cd "$work"
++    if git diff --no-index --quiet "$vendored_dir" "$vendored"; then
++        echo "third_party/mozjs/ is up to date."
++        exit 0
++    fi
++    { git diff --no-index --stat "$vendored_dir" "$vendored" || true; } | sed "s#$vendored#(fresh)#"
++    echo "third_party/mozjs/ differs from a fresh vendoring."
++    exit 1
++fi
++
++rm -rf "$vendored_dir"
++mv "$vendored" "$vendored_dir"
++git -C "$repo_root" add --all --force third_party/mozjs
++echo "Vendored and staged mozjs in third_party/mozjs/."

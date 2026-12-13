@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jonathan Schwender <schwenderjonathan@gmail.com>
+Date: Sun, 13 Dec 2026 11:31:43 +0000
+Subject: [PATCH] docs: record patches 166 to 167 in the stack manifest
+
+The mozjs vendoring (166), tier B with CI coverage: it redirects a shared
+dependency to third_party/mozjs and adds no code of its own. It watches
+Cargo.toml for the `mozjs` requirement its update script checks against
+the vendored version. This bookkeeping entry is B, like the earlier ones.
+
+Validation: `uv run docs/ohos-sync/check_stack.py base/2026-11-09` passes. Builds and tests: see 166.
+AI-assisted: Yes (agent session; written by the agent)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ docs/ohos-sync/STACK.md | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/docs/ohos-sync/STACK.md b/docs/ohos-sync/STACK.md
+index f1afd31123d..f92f225f928 100644
+--- a/docs/ohos-sync/STACK.md
++++ b/docs/ohos-sync/STACK.md
+@@ -189,6 +189,8 @@ those scripts (they need network access). `check_stack.py` runs each with
+ 163. `docs: Archive the rebased lazy-binding patch stack` — B · tooling · watch: docs/ohos-sync/check_stack.py docs/ohos-sync/gen_patches.py
+ 164. `script: Append the element first in the event handler scope chain` — B · CI · watch: components/script_bindings/reflector.rs
+ 165. `docs: record patches 164 to 165 in the stack manifest` — B · none · watch: -
++166. `third_party: vendor mozjs` — B · CI · watch: Cargo.toml
++167. `docs: record patches 166 to 167 in the stack manifest` — B · none · watch: -
+ 
+ ## Sync log
+ 
