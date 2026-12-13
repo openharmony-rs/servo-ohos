@@ -168,7 +168,8 @@ For each stop:
   dependencies only.
 - Vendored third-party code (`third_party/<name>`): when upstream moves the
   pin its `third_party/patches/<name>/update.sh` reads (Stylo's version, or
-  its `rev` on upstream's main branch, in `Cargo.toml`), rebase those patches onto the new pin in a checkout of the
+  its `rev` on upstream's main branch, in `Cargo.toml`; for mozjs, the
+  `mozjs_sys` version in upstream's `Cargo.lock`), rebase those patches onto the new pin in a checkout of the
   project, re-export them with `update.sh --export-patches <checkout> <rev>`,
   re-run `update.sh` and regenerate `Cargo.lock`; `update.sh --check` must
   pass. A stale copy still builds: for a git pin, `[patch]` resolves to

@@ -14,7 +14,7 @@ REPO = Path(__file__).resolve().parents[2]
 # Vendored third-party code that third_party/patches/<name>/update.sh writes. It is kept out of the
 # patch files, which would otherwise carry megabytes of generated sources; the scripts check it
 # instead.
-GENERATED_DIRS = ["third_party/freetype-sys", "third_party/stylo"]
+GENERATED_DIRS = ["third_party/freetype-sys", "third_party/mozjs", "third_party/stylo"]
 ENTRY = re.compile(r"^(\d+)\. `([^`]+)` — (\S+) · (\S+)(?: · watch: (.*))?$")
 
 

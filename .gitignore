@@ -29,6 +29,7 @@ servo.pftrace
 webrender-captures/
 /screenshots
 /etc/notarization/
+/third_party/mozjs/Cargo.lock
 
 # Python setuptools
 /servo.egg-info

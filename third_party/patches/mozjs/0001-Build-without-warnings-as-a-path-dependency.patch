@@ -1,0 +1,96 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jonathan Schwender <schwenderjonathan@gmail.com>
+Date: Sun, 13 Dec 2026 10:30:11 +0000
+Subject: [PATCH] Build without warnings as a path dependency
+
+Cargo caps the lints of registry and git dependencies, but not of path
+dependencies, so a build with `RUSTFLAGS="-D warnings"` that takes
+mozjs from a path fails on:
+
+- an unused import and an unused variable in the build script of
+  mozjs_sys;
+- `unpredictable_function_pointer_comparisons` in the generated
+  bindings, whose structs of function pointers derive `PartialEq`;
+- the deprecated `std::u32::MAX` in mozjs;
+- with the `crown` feature, `crown::jscontext_first_arg` for the
+  wrappers that keep the argument order of the function they wrap.
+
+Remove the import, ignore the error value, use `u32::MAX`, and allow
+the two lints where they fire.
+
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ mozjs-sys/build.rs    | 3 +--
+ mozjs-sys/src/glue.rs | 1 +
+ mozjs-sys/src/lib.rs  | 1 +
+ mozjs/src/rust.rs     | 5 ++++-
+ 4 files changed, 7 insertions(+), 3 deletions(-)
+
+diff --git a/mozjs-sys/build.rs b/mozjs-sys/build.rs
+index af9176a78a..53f4872dc4 100644
+--- a/mozjs-sys/build.rs
++++ b/mozjs-sys/build.rs
+@@ -1017,7 +1017,6 @@ mod archive {
+     use std::fs::File;
+     use std::path::{Path, PathBuf};
+     use std::process::Command;
+-    use std::sync::LazyLock;
+     use std::time::Instant;
+     use std::{env, fs};
+     use tar::Archive;
+@@ -1214,7 +1213,7 @@ mod archive {
+ 
+         match attestation_cmd.output() {
+             Ok(output) if output.status.success() => return Ok(()),
+-            Err(error) => {
++            Err(_) => {
+                 println!(
+                     "cargo:warning=Artifact attestation enabled, but not available. \
+                      Please refer to the documentation for available values for {}",
+diff --git a/mozjs-sys/src/glue.rs b/mozjs-sys/src/glue.rs
+index f27dbc1499..7be3debace 100644
+--- a/mozjs-sys/src/glue.rs
++++ b/mozjs-sys/src/glue.rs
+@@ -5,6 +5,7 @@ mod generated {
+     #![allow(non_camel_case_types)]
+     #![allow(non_snake_case)]
+     #![allow(unnecessary_transmutes)]
++    #![allow(unpredictable_function_pointer_comparisons)]
+     include!(concat!(env!("OUT_DIR"), "/build/gluebindings.rs"));
+ }
+ 
+diff --git a/mozjs-sys/src/lib.rs b/mozjs-sys/src/lib.rs
+index 3eedb15f13..20f0966aca 100644
+--- a/mozjs-sys/src/lib.rs
++++ b/mozjs-sys/src/lib.rs
+@@ -47,6 +47,7 @@ pub use crate::generated::root as jsapi;
+ #[allow(dead_code)]
+ mod generated {
+     #![allow(unnecessary_transmutes)]
++    #![allow(unpredictable_function_pointer_comparisons)]
+     include!(concat!(env!("OUT_DIR"), "/build/jsapi.rs"));
+ }
+ 
+diff --git a/mozjs/src/rust.rs b/mozjs/src/rust.rs
+index d0c948edd8..b39891518a 100644
+--- a/mozjs/src/rust.rs
++++ b/mozjs/src/rust.rs
+@@ -1356,7 +1356,7 @@ where
+         cx_: raw_cx,
+         iterator: RootedObject::new_unrooted(ptr::null_mut()),
+         nextMethod: RootedValue::new_unrooted(JSVal { asBits_: 0 }),
+-        index: ::std::u32::MAX, // NOT_ARRAY
++        index: u32::MAX, // NOT_ARRAY
+         ..zero
+     };
+ 
+@@ -1439,6 +1439,9 @@ where
+ 
+ /// Wrappers for JSAPI/glue methods that accept lifetimed [crate::rust::Handle] and [crate::rust::MutableHandle] arguments and [crate::context::JSContext]
+ pub mod wrappers2 {
++    // Some wrappers keep the argument order of the function they wrap.
++    #![cfg_attr(feature = "crown", allow(crown::jscontext_first_arg))]
++
+     macro_rules! wrap {
+         // The invocation of @inner has the following form:
+         // @inner (input args) <> (arg signture accumulator) <> (arg expr accumulator) <> unparsed tokens
