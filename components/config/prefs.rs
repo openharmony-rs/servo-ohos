@@ -283,9 +283,13 @@ pub struct Preferences {
     pub js_code_cache_enabled: bool,
     /// How long after a document's load event its scripts are encoded for the code cache.
     pub js_code_cache_encode_delay_ms: i64,
+    /// Read the code cache's entries on a thread of the cache, in parallel with the script's
+    /// fetch, instead of on the script thread when it asks. With content processes this is always
+    /// the case.
+    pub js_code_cache_reader_thread: bool,
     /// The disk budget of the code cache, in bytes. One entry may take an eighth of it.
     pub js_code_cache_size: i64,
-    /// Delay the code cache's answers to lookups by this long, for tests.
+    /// Delay the answers of the code cache's reader thread by this long, for tests.
     pub js_code_cache_testing_lookup_delay_ms: i64,
     /// Report every code cache decision as a console message, for tests.
     pub js_code_cache_trace: bool,
@@ -588,6 +592,7 @@ impl Preferences {
             js_baseline_jit_unsafe_eager_compilation_enabled: false,
             js_code_cache_enabled: true,
             js_code_cache_encode_delay_ms: 1000,
+            js_code_cache_reader_thread: false,
             js_code_cache_size: 128 * 1024 * 1024,
             js_code_cache_testing_lookup_delay_ms: 0,
             js_code_cache_trace: false,

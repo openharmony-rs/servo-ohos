@@ -5,7 +5,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use net::code_cache::{CodeCacheStore, Limits, WriteStrategy};
+use net::code_cache::{CodeCacheStore, Limits, LookupMode, WriteStrategy};
 use net_traits::code_cache::{
     CodeCacheClient, CodeCacheKey, CodeCacheLookup, CodeCacheLookupReply, CodeCacheRequest,
     CodeCacheValidation, site_key,
@@ -16,7 +16,24 @@ use servo_url::ServoUrl;
 const STAMP: &[u8] = b"build-1";
 
 fn open(dir: &Path, stamp: &[u8], limits: Limits, strategy: WriteStrategy) -> CodeCacheStore {
-    CodeCacheStore::open(dir.to_owned(), stamp.to_vec(), limits, strategy).unwrap()
+    open_with_lookups(dir, stamp, limits, strategy, LookupMode::OnCaller)
+}
+
+fn open_with_lookups(
+    dir: &Path,
+    stamp: &[u8],
+    limits: Limits,
+    strategy: WriteStrategy,
+    lookup_mode: LookupMode,
+) -> CodeCacheStore {
+    CodeCacheStore::open(
+        dir.to_owned(),
+        stamp.to_vec(),
+        limits,
+        strategy,
+        lookup_mode,
+    )
+    .unwrap()
 }
 
 fn open_default(dir: &Path) -> CodeCacheStore {
@@ -240,6 +257,41 @@ fn test_code_cache_scan_drops_entries_with_damaged_lengths() {
     let cache = open_default(dir.path());
     assert_eq!(cache.entries().len(), 1);
     assert_eq!(entry_files(dir.path()), vec![files[2].clone()]);
+}
+
+#[test]
+fn test_code_cache_reader_thread_answers_like_the_caller() {
+    let dir = tempfile::tempdir().unwrap();
+    let limits = Limits::for_budget(1 << 20);
+    let cache = open_with_lookups(
+        dir.path(),
+        STAMP,
+        limits,
+        WriteStrategy::SecondUse,
+        LookupMode::OnReaderThread,
+    );
+    let client = cache.client("example.com".into(), 1).unwrap();
+    let a = key("https://example.com/a.js");
+
+    // Misses, which the reader thread never sees, follow the write strategy.
+    let first = lookup(&client, &a);
+    assert!(matches!(
+        first.lookup,
+        CodeCacheLookup::Miss { produce: false }
+    ));
+    assert_eq!(first.max_size, limits.entry_size);
+    put(&cache, &client, &a, b"stencil");
+    assert_eq!(hit(&client, &a).unwrap().1, b"stencil");
+
+    // An entry that the index names and the reader thread cannot use is a miss, and is removed.
+    let files = entry_files(dir.path());
+    let mut bytes = fs::read(&files[0]).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    fs::write(&files[0], &bytes).unwrap();
+    assert!(hit(&client, &a).is_none());
+    assert!(entry_files(dir.path()).is_empty());
+    assert!(cache.entries().is_empty());
 }
 
 #[test]

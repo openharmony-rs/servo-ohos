@@ -51,6 +51,17 @@ pub enum WriteStrategy {
     SecondUse,
 }
 
+/// Where the cache reads the entry that a lookup finds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LookupMode {
+    /// On the thread the request arrives on, before the request returns. Only for requests from
+    /// this process: they arrive on the script thread that asks.
+    OnCaller,
+    /// On a thread of the cache, while the script's fetch goes on. A lookup that finds no entry
+    /// is still answered on the thread the request arrives on.
+    OnReaderThread,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     /// The total size of all entries on disk.
@@ -75,16 +86,17 @@ impl Limits {
 /// A handle to the cache. Cloning it is cheap.
 ///
 /// A lookup is answered on the thread its request arrives on, which with a single process is the
-/// script thread that asks, so the answer is there before the request returns. Requests from
-/// other processes arrive on the IPC router's thread, which must not do such work, so then
-/// lookups have a thread of their own. Entries are written on the writer thread. The index is
-/// shared between these threads behind a lock, which is never held while an entry's data is read,
-/// hashed or written.
+/// script thread that asks, so the answer is there before the request returns. With
+/// [`LookupMode::OnReaderThread`], that thread only consults the index, and entries are read on
+/// a thread of their own: requests from other processes arrive on the IPC router's thread, which
+/// must not read files. Entries are written on the writer thread. The index is shared between
+/// these threads behind a lock, which is never held while an entry's data is read, hashed or
+/// written.
 #[derive(Clone)]
 pub struct CodeCacheStore {
     shared: Arc<Shared>,
     writes: Sender<WriteJob>,
-    /// Where lookups go if they must not run on the thread that receives them.
+    /// Where the lookups that find an entry go, with [`LookupMode::OnReaderThread`].
     lookups: Option<Sender<LookupJob>>,
 }
 
@@ -120,7 +132,13 @@ impl CodeCacheStore {
             WriteStrategy::FirstUse
         };
         let budget = pref!(js_code_cache_size).max(0) as u64;
-        match CodeCacheStore::open(dir, stamp, Limits::for_budget(budget), strategy) {
+        let lookup_mode = if opts.multiprocess || pref!(js_code_cache_reader_thread) {
+            LookupMode::OnReaderThread
+        } else {
+            LookupMode::OnCaller
+        };
+        let limits = Limits::for_budget(budget);
+        match CodeCacheStore::open(dir, stamp, limits, strategy, lookup_mode) {
             Ok(store) => Some(store),
             Err(error) => {
                 debug!("could not open the JavaScript bytecode cache: {error}");
@@ -135,6 +153,7 @@ impl CodeCacheStore {
         stamp: Vec<u8>,
         limits: Limits,
         strategy: WriteStrategy,
+        lookup_mode: LookupMode,
     ) -> io::Result<CodeCacheStore> {
         let shared = Arc::new(Shared::open(dir, stamp, limits, strategy)?);
         let (writes, receiver) = crossbeam_channel::unbounded();
@@ -142,7 +161,7 @@ impl CodeCacheStore {
         thread::Builder::new()
             .name("CodeCache".to_owned())
             .spawn(move || writer_shared.run_writes(receiver))?;
-        let lookups = if servo_config::opts::get().multiprocess {
+        let lookups = if lookup_mode == LookupMode::OnReaderThread {
             let (lookups, receiver) = crossbeam_channel::unbounded::<LookupJob>();
             let lookup_shared = shared.clone();
             thread::Builder::new()
@@ -175,12 +194,17 @@ impl CodeCacheStore {
         let lookups = self.lookups.clone();
         GenericCallback::new(move |request| match request {
             Ok(CodeCacheRequest::Lookup { key, reply }) => match &lookups {
-                Some(lookups) => {
-                    let _ = lookups.send(LookupJob {
-                        site: site.clone(),
-                        key,
-                        reply,
-                    });
+                Some(lookups) => match shared.lookup_without_entry(&site, &key) {
+                    Some(miss) => {
+                        let _ = reply.send(miss);
+                    },
+                    None => {
+                        let _ = lookups.send(LookupJob {
+                            site: site.clone(),
+                            key,
+                            reply,
+                        });
+                    },
                 },
                 None => {
                     let _ = reply.send(shared.lookup(&site, &key));
@@ -511,6 +535,22 @@ impl Shared {
             max_size: self.limits.entry_size,
             lookup,
         }
+    }
+
+    /// The answer to a lookup if the index has no entry for it, without reading any file.
+    fn lookup_without_entry(&self, site: &str, key: &CodeCacheKey) -> Option<CodeCacheLookupReply> {
+        let name = entry_file_name(site, key);
+        let mut index = self.index.lock();
+        if index.entries.contains_key(&name) {
+            return None;
+        }
+        Some(CodeCacheLookupReply {
+            generation: index.generation,
+            max_size: self.limits.entry_size,
+            lookup: CodeCacheLookup::Miss {
+                produce: self.wants_stencil(&mut index, name),
+            },
+        })
     }
 
     /// Whether the cache asks for the stencil of the entry `name`, which it does not have.

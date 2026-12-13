@@ -181,8 +181,9 @@ struct PhaseOutput {
 
 /// Runs a phase in a child process: loads `url` with the profile in `dir`. `flags` are
 /// `--http-cache` (also keep the HTTP cache in `dir`), `--clear` (clear the caches before the
-/// load), `--multiprocess`, `--hosts` (resolve `a.test` and `b.test` to the loopback address)
-/// `--lookup-delay=<ms>` (delay the cache's answers to lookups) and `--cache-size=<bytes>`.
+/// load), `--multiprocess`, `--hosts` (resolve `a.test` and `b.test` to the loopback address),
+/// `--reader-thread` (read entries on a thread of the cache), `--lookup-delay=<ms>` (delay that
+/// thread's answers to lookups) and `--cache-size=<bytes>`.
 fn run_phase(dir: &Path, url: &str, flags: &[&str]) -> PhaseOutput {
     let output = Command::new(env::current_exe().unwrap())
         .arg(PHASE)
@@ -313,9 +314,32 @@ fn test_warm_start_uses_the_cache_multiprocess() {
     server.server.close();
 }
 
+/// The same with the entries read on a thread of the cache.
+fn test_warm_start_uses_the_cache_with_a_reader_thread() {
+    let server = TestServer::start();
+    let profile = tempfile::tempdir().unwrap();
+    let url = server.url.as_str();
+
+    let cold = run_phase(profile.path(), url, &["--reader-thread"]);
+    assert_stored(&cold, "\"v1:41\"");
+
+    let warm = run_phase(profile.path(), url, &["--reader-thread"]);
+    assert_used(&warm, "\"v1:41\"");
+    server.server.close();
+}
+
 /// A script that the HTTP cache serves on a restart can arrive faster than the bytecode cache
-/// answers, and must still be loaded from it.
+/// answers if a thread of the cache reads the entry, and must still be loaded from it.
 fn test_warm_start_with_the_script_in_the_http_cache() {
+    warm_start_with_the_script_in_the_http_cache(&["--http-cache", "--lookup-delay=10"]);
+    warm_start_with_the_script_in_the_http_cache(&[
+        "--http-cache",
+        "--lookup-delay=10",
+        "--reader-thread",
+    ]);
+}
+
+fn warm_start_with_the_script_in_the_http_cache(warm_flags: &[&str]) {
     let server = TestServer::start();
     server.set_cache_control("max-age=3600");
     let profile = tempfile::tempdir().unwrap();
@@ -325,7 +349,7 @@ fn test_warm_start_with_the_script_in_the_http_cache() {
     assert_stored(&cold, "\"v1:41\"");
     assert_eq!(server.take_script_requests(), 1);
 
-    let warm = run_phase(profile.path(), url, &["--http-cache", "--lookup-delay=10"]);
+    let warm = run_phase(profile.path(), url, warm_flags);
     assert_eq!(
         server.take_script_requests(),
         0,
@@ -336,20 +360,22 @@ fn test_warm_start_with_the_script_in_the_http_cache() {
 }
 
 /// If the cache answers too late, the script is compiled from its source and the entry is left
-/// alone. Only a content process can get a late answer: with a single process, the lookup is
-/// answered on the script thread while it asks.
+/// alone. An answer can only be late if the entry is read on a thread of the cache: otherwise
+/// the lookup is answered on the script thread while it asks.
 fn test_late_answer_compiles_from_source() {
+    for mode in ["--reader-thread", "--multiprocess"] {
+        late_answer_compiles_from_source(mode);
+    }
+}
+
+fn late_answer_compiles_from_source(mode: &str) {
     let server = TestServer::start();
     let profile = tempfile::tempdir().unwrap();
     let url = server.url.as_str();
 
     assert_stored(&run_phase(profile.path(), url, &[]), "\"v1:41\"");
 
-    let late = run_phase(
-        profile.path(),
-        url,
-        &["--multiprocess", "--lookup-delay=500"],
-    );
+    let late = run_phase(profile.path(), url, &[mode, "--lookup-delay=500"]);
     assert_eq!(
         late.events,
         [
@@ -577,6 +603,7 @@ fn phase(dir: PathBuf, url: String, flags: &[String]) {
         preferences.network_https_proxy_uri = String::new();
         preferences.js_code_cache_trace = true;
         preferences.js_code_cache_encode_delay_ms = 0;
+        preferences.js_code_cache_reader_thread = flag("--reader-thread");
         preferences.js_code_cache_testing_lookup_delay_ms = flags
             .iter()
             .find_map(|flag| flag.strip_prefix("--lookup-delay="))
@@ -678,6 +705,10 @@ const TESTS: &[(&str, fn())] = &[
     (
         "test_warm_start_uses_the_cache_multiprocess",
         test_warm_start_uses_the_cache_multiprocess,
+    ),
+    (
+        "test_warm_start_uses_the_cache_with_a_reader_thread",
+        test_warm_start_uses_the_cache_with_a_reader_thread,
     ),
     (
         "test_warm_start_with_the_script_in_the_http_cache",
