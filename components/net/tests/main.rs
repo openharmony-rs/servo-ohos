@@ -6,6 +6,7 @@
 #![expect(dead_code)]
 
 mod cache_store;
+mod code_cache;
 mod cookie;
 mod cookie_http_state;
 mod data_loader;

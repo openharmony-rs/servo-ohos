@@ -279,6 +279,18 @@ pub struct Preferences {
     pub js_disable_jit: bool,
     pub js_baseline_jit_enabled: bool,
     pub js_baseline_jit_unsafe_eager_compilation_enabled: bool,
+    /// Whether compiled classic scripts are cached on disk, in `Opts::code_cache_dir`.
+    pub js_code_cache_enabled: bool,
+    /// How long after a document's load event its scripts are encoded for the code cache.
+    pub js_code_cache_encode_delay_ms: i64,
+    /// The disk budget of the code cache, in bytes. One entry may take an eighth of it.
+    pub js_code_cache_size: i64,
+    /// Delay the code cache's answers to lookups by this long, for tests.
+    pub js_code_cache_testing_lookup_delay_ms: i64,
+    /// Report every code cache decision as a console message, for tests.
+    pub js_code_cache_trace: bool,
+    /// Cache a script only once it was loaded twice in a session, instead of on its first load.
+    pub js_code_cache_write_on_second_use: bool,
     pub js_ion_enabled: bool,
     pub js_ion_unsafe_eager_compilation_enabled: bool,
     pub js_mem_gc_compacting_enabled: bool,
@@ -574,6 +586,12 @@ impl Preferences {
             js_baseline_interpreter_enabled: true,
             js_baseline_jit_enabled: true,
             js_baseline_jit_unsafe_eager_compilation_enabled: false,
+            js_code_cache_enabled: true,
+            js_code_cache_encode_delay_ms: 1000,
+            js_code_cache_size: 128 * 1024 * 1024,
+            js_code_cache_testing_lookup_delay_ms: 0,
+            js_code_cache_trace: false,
+            js_code_cache_write_on_second_use: false,
             js_disable_jit: false,
             js_ion_enabled: true,
             js_ion_unsafe_eager_compilation_enabled: false,

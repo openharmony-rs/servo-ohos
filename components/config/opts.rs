@@ -69,6 +69,10 @@ pub struct Opts {
     /// which is also what `temporary_storage` forces.
     pub http_cache_dir: Option<PathBuf>,
 
+    /// Where the JavaScript bytecode cache may keep its files. `None`, or `temporary_storage`,
+    /// disables it.
+    pub code_cache_dir: Option<PathBuf>,
+
     /// Use temporary storage (data on disk will not persist across restarts).
     pub temporary_storage: bool,
 
@@ -259,6 +263,7 @@ impl Default for Opts {
             debug: Default::default(),
             config_dir: None,
             http_cache_dir: None,
+            code_cache_dir: None,
             temporary_storage: false,
             shaders_path: None,
             certificate_path: None,

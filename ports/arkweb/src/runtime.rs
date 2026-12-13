@@ -598,6 +598,7 @@ impl ServoThread {
             // Without this the store falls back to memory only, which is the opposite
             // of what a webview embedded in someone else's application wants.
             http_cache_dir: Some(http_cache_dir()),
+            code_cache_dir: Some(http_cache_dir().with_file_name("code-cache")),
             config_dir: Some(config_dir),
             ..Default::default()
         };

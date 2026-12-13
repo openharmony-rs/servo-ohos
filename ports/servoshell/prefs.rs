@@ -193,6 +193,11 @@ pub fn default_http_cache_dir() -> Option<PathBuf> {
     ::dirs::cache_dir().map(|dir| dir.join("servo").join("http-cache"))
 }
 
+/// Where the JavaScript bytecode cache keeps its files: next to the HTTP cache.
+pub fn default_code_cache_dir() -> Option<PathBuf> {
+    default_http_cache_dir().map(|dir| dir.with_file_name("code-cache"))
+}
+
 /// Get a Servo [`Preferences`] to use when initializing Servo by first reading the user
 /// preferences file and then overriding these preferences with the ones from the `--prefs-file`
 /// command-line argument, if given.
@@ -787,6 +792,11 @@ fn parse_arguments_helper(args_without_binary: Args) -> ArgumentParsingResult {
             .as_ref()
             .map(|dir| dir.join("http-cache"))
             .or_else(default_http_cache_dir),
+        code_cache_dir: cmd_args
+            .config_dir
+            .as_ref()
+            .map(|dir| dir.join("code-cache"))
+            .or_else(default_code_cache_dir),
         config_dir,
         temporary_storage,
         shaders_path: cmd_args.shaders,
