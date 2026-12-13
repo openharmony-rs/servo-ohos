@@ -27,8 +27,10 @@
 #include "js/RegExp.h"
 #include "js/ScalarType.h"
 #include "js/StructuredClone.h"
+#include "js/Transcoding.h"
 #include "js/Wrapper.h"
 #include "js/experimental/CompileScript.h"
+#include "js/experimental/JSStencil.h"
 #include "js/experimental/JitInfo.h"
 #include "js/experimental/TypedData.h"
 #include "js/friend/DumpFunctions.h"
@@ -814,6 +816,75 @@ void CompileGlobalScriptToStencil_C(
   already_AddRefed<JS::Stencil> stencil =
       JS::CompileGlobalScriptToStencil(fc, options, srcBuf);
   *out_stencil = std::move(stencil);
+}
+
+static JS::TranscodeResult TakeTranscodeBuffer(JS::TranscodeResult result,
+                                               JS::TranscodeBuffer& buffer,
+                                               uint8_t** out_data,
+                                               size_t* out_len) {
+  *out_data = nullptr;
+  *out_len = 0;
+  if (result != JS::TranscodeResult::Ok) {
+    return result;
+  }
+  size_t length = buffer.length();
+  uint8_t* data = buffer.extractOrCopyRawBuffer();
+  if (!data) {
+    return JS::TranscodeResult::Throw;
+  }
+  *out_data = data;
+  *out_len = length;
+  return JS::TranscodeResult::Ok;
+}
+
+// Serializes `stencil`, including the delazifications collected into it. On
+// success, `*out_data` and `*out_len` describe a buffer that the caller must
+// release with `FreeTranscodeBuffer`.
+JS::TranscodeResult EncodeStencil_C(JSContext* cx, JS::Stencil* stencil,
+                                    uint8_t** out_data, size_t* out_len) {
+  JS::TranscodeBuffer buffer;
+  JS::TranscodeResult result = JS::EncodeStencil(cx, stencil, buffer);
+  return TakeTranscodeBuffer(result, buffer, out_data, out_len);
+}
+
+// As `EncodeStencil_C`, for a thread without a JSContext.
+JS::TranscodeResult EncodeStencilOffThread_C(JS::FrontendContext* fc,
+                                             JS::Stencil* stencil,
+                                             uint8_t** out_data,
+                                             size_t* out_len) {
+  JS::TranscodeBuffer buffer;
+  JS::TranscodeResult result = JS::EncodeStencil(fc, stencil, buffer);
+  return TakeTranscodeBuffer(result, buffer, out_data, out_len);
+}
+
+void FreeTranscodeBuffer(uint8_t* data, size_t len) {
+  mozilla::MallocAllocPolicy().free_(data, len);
+}
+
+// Deserializes a stencil from `len` bytes at `data`, which must be 4-byte
+// aligned. The decode options are derived from `options`, as for a compilation,
+// but the stencil never borrows from the buffer, so the buffer may be freed
+// once this returns. On success, `*out_stencil` holds an owned reference.
+JS::TranscodeResult DecodeStencil_C(JSContext* cx,
+                                    const JS::ReadOnlyCompileOptions& options,
+                                    const uint8_t* data, size_t len,
+                                    JS::Stencil** out_stencil) {
+  JS::DecodeOptions decode_options(options);
+  decode_options.borrowBuffer = false;
+  decode_options.usePinnedBytecode = false;
+  JS::TranscodeRange range(data, len);
+  return JS::DecodeStencil(cx, decode_options, range, out_stencil);
+}
+
+// As `DecodeStencil_C`, for a thread without a JSContext.
+JS::TranscodeResult DecodeStencilOffThread_C(
+    JS::FrontendContext* fc, const JS::ReadOnlyCompileOptions& options,
+    const uint8_t* data, size_t len, JS::Stencil** out_stencil) {
+  JS::DecodeOptions decode_options(options);
+  decode_options.borrowBuffer = false;
+  decode_options.usePinnedBytecode = false;
+  JS::TranscodeRange range(data, len);
+  return JS::DecodeStencil(fc, decode_options, range, out_stencil);
 }
 
 JSObject* NewProxyObject(JSContext* aCx, const void* aHandler,
