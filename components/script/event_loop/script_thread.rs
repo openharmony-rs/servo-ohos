@@ -4739,7 +4739,6 @@ impl ScriptThread {
         with_script_thread(|script_thread| script_thread.online.get())
     }
 
-    #[cfg_attr(feature = "js-quickjs", expect(dead_code))]
     pub(crate) fn code_cache_client() -> Option<SiteCodeCacheClient> {
         with_script_thread(|script_thread| script_thread.code_cache.clone())
     }

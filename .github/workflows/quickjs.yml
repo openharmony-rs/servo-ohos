@@ -145,7 +145,6 @@ jobs:
       - name: Devtools tests
         timeout-minutes: 15
         run: ./mach test-devtools --profile "$PROFILE"
-      # The bytecode cache's tests are ignored: QuickJS builds don't cache bytecode.
       - name: Unit tests
         env:
           NEXTEST_RETRIES: 2 # https://github.com/servo/servo/issues/30683
