@@ -13,12 +13,14 @@ import contextlib
 import functools
 import gzip
 import itertools
+import json
 import locale
 import os
 import shutil
 import subprocess
 import sys
 import tarfile
+import unittest
 from tarfile import TarInfo
 import zipfile
 from dataclasses import dataclass
@@ -64,6 +66,40 @@ def may_have_devtools(features: list[str], cargo_args: list[str]) -> bool:
             selected.append(arg.removeprefix("-F"))
     names = " ".join(selected).replace(",", " ").split()
     return any(name.split("/")[-1] in DEVTOOLS_FEATURES for name in names)
+
+
+def selected_packages(cargo_args: list[str]) -> list[str]:
+    """The packages that `-p` or `--package` select in `cargo_args`."""
+    packages = []
+    for i, arg in enumerate(cargo_args):
+        if arg in ("-p", "--package") and i + 1 < len(cargo_args):
+            packages.append(cargo_args[i + 1])
+        elif arg.startswith("--package="):
+            packages.append(arg.removeprefix("--package="))
+    return packages
+
+
+def quickjs_features(selected: list[str], workspace_packages: list[dict[str, Any]]) -> list[str]:
+    """The features that build the `selected` packages on QuickJS, given the workspace packages of
+    `cargo metadata`: a package's own `js-quickjs`, or else the `js-quickjs` of each of its
+    dependencies that has one, which enables it down to script_bindings, as servoshell's does."""
+    by_name = {package["name"]: package for package in workspace_packages}
+    with_feature = {name for name, package in by_name.items() if "js-quickjs" in package["features"]}
+    features: list[str] = []
+    for name in selected:
+        if name in with_feature:
+            candidates = [name]
+        else:
+            # `dependency/feature` would turn an optional dependency on.
+            candidates = [
+                dependency["rename"] or dependency["name"]
+                for dependency in by_name.get(name, {}).get("dependencies", [])
+                if dependency["name"] in with_feature and not dependency["optional"]
+            ]
+        for candidate in candidates:
+            if f"{candidate}/js-quickjs" not in features:
+                features.append(f"{candidate}/js-quickjs")
+    return features
 
 
 @dataclass
@@ -858,6 +894,11 @@ class CommandBase(object):
             if self.config["build"]["dom-backtrace"]:
                 features.append("js_backtrace")
             args += ["--features", " ".join(features)]
+        elif self.js_engine == "quickjs":
+            # Without `js-quickjs`, script runs its SpiderMonkey code on QuickJS.
+            package_features = quickjs_features(selected_packages(cargo_args), self.workspace_packages(env))
+            if package_features:
+                args += ["--features", " ".join(package_features)]
 
         if self.js_engine == "quickjs":
             # servo-quickjs builds its debugger, which devtools need, only when asked: Servo can't
@@ -894,6 +935,24 @@ class CommandBase(object):
                 return sdk_adb
         return "emulator"
 
+    def workspace_packages(self, env: dict[str, str]) -> list[dict[str, Any]]:
+        """The packages of the workspace, as `cargo metadata` describes them."""
+        metadata = subprocess.run(
+            [
+                "cargo",
+                "metadata",
+                "--no-deps",
+                "--format-version=1",
+                "--offline",
+                "--manifest-path",
+                path.join(self.context.topdir, "Cargo.toml"),
+            ],
+            env=env,
+            capture_output=True,
+            check=True,
+        )
+        return json.loads(metadata.stdout)["packages"]
+
     def ensure_bootstrapped(self) -> None:
         if self.context.bootstrapped:
             return
@@ -915,3 +974,60 @@ class CommandBase(object):
             installed_targets = installed_targets.decode("utf-8")
         if self.target.triple() not in installed_targets:
             check_call(["rustup", "target", "add", self.target.triple()], cwd=self.context.topdir)
+
+
+class TestQuickJSFeatures(unittest.TestCase):
+    PACKAGES: list[dict[str, Any]] = [
+        {"name": "servo-script-bindings", "features": {"js-quickjs": []}, "dependencies": []},
+        {
+            "name": "servo-script",
+            "features": {"js-quickjs": ["script_bindings/js-quickjs"]},
+            "dependencies": [{"name": "servo-script-bindings", "rename": "script_bindings", "optional": False}],
+        },
+        {
+            "name": "servo-layout",
+            "features": {},
+            "dependencies": [{"name": "servo-script", "rename": "script", "optional": False}],
+        },
+        {
+            "name": "servo-capi",
+            "features": {},
+            "dependencies": [
+                {"name": "servo", "rename": None, "optional": False},
+                {"name": "servo", "rename": None, "optional": False},
+            ],
+        },
+        {"name": "servo", "features": {"js-quickjs": ["script/js-quickjs"]}, "dependencies": []},
+        {
+            "name": "servo-media-extras",
+            "features": {},
+            "dependencies": [{"name": "servo-script", "rename": "script", "optional": True}],
+        },
+        {"name": "servo-net", "features": {}, "dependencies": []},
+    ]
+
+    def features(self, *cargo_args: str) -> list[str]:
+        return quickjs_features(selected_packages(list(cargo_args)), self.PACKAGES)
+
+    def test_own_feature(self) -> None:
+        self.assertEqual(self.features("-p", "servo", "--test", "code_cache"), ["servo/js-quickjs"])
+
+    def test_dependency_feature(self) -> None:
+        self.assertEqual(self.features("--package=servo-layout"), ["script/js-quickjs"])
+        self.assertEqual(self.features("--package", "servo-capi"), ["servo/js-quickjs"])
+
+    def test_no_feature_for_other_packages(self) -> None:
+        self.assertEqual(self.features("-p", "servo-net", "-p", "unknown"), [])
+        self.assertEqual(self.features("-p", "servo-media-extras"), [])
+
+    def test_several_packages(self) -> None:
+        self.assertEqual(
+            self.features("-p", "servo-net", "-p", "servo-script-bindings", "-p", "servo-layout"),
+            ["servo-script-bindings/js-quickjs", "script/js-quickjs"],
+        )
+        self.assertEqual(self.features("-p", "servo-capi", "-p", "servo"), ["servo/js-quickjs"])
+
+
+def run_tests() -> bool:
+    suite = unittest.TestLoader().loadTestsFromTestCase(TestQuickJSFeatures)
+    return unittest.TextTestRunner().run(suite).wasSuccessful()

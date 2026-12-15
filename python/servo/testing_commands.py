@@ -36,6 +36,7 @@ from mach.decorators import (
 
 import servo.devtools_tests
 import servo.try_parser
+import servo.command_base
 from servo.command_base import JS_ENGINES, BuildType, CommandBase, call, check_call
 from servo.platform.build_target import AndroidTarget, is_android, is_openharmony
 from servo.post_build_commands import ANDROID_APP_NAME, PostBuildCommands, shell_quote
@@ -382,6 +383,9 @@ class MachCommands(CommandBase):
 
         print("Running pr_jobs tests...")
         passed = pr_jobs.run_tests() and passed
+
+        print("Running command_base tests...")
+        passed = servo.command_base.run_tests() and passed
 
         print("Running WPT tests...")
         passed = wpt.run_tests() and passed
