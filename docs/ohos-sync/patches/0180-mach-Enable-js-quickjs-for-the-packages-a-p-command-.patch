@@ -1,0 +1,209 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jonathan Schwender <schwenderjonathan@gmail.com>
+Date: Tue, 15 Dec 2026 16:21:09 +0000
+Subject: [PATCH] mach: Enable js-quickjs for the packages a -p command selects
+
+`--js-engine quickjs` enabled the js-quickjs feature only for commands
+without `-p`, which build servoshell. `./mach test-unit --js-engine
+quickjs`, which always passes `-p`, built script without it: script then
+ran its SpiderMonkey code on QuickJS, never drained the autorelease
+pool, and the restart tests of `components/servo/tests/code_cache.rs`
+aborted in QuickJS's GC (`gc_decref_child`) as soon as a page loaded.
+mach's own `--features` is ignored with `-p`, so it could not be passed
+by hand either.
+
+With `-p`, mach now asks `cargo metadata` which workspace packages have
+the feature, and enables it for each selected package that has it, or
+else for each dependency of the package that has it: `servo/js-quickjs`
+for `-p servo`, `script/js-quickjs` for `-p script_tests` and
+`-p servo-layout`. It enables no optional dependency, and nothing for
+packages that don't depend on script.
+
+Validation: `./mach test-scripts` passes, with new tests of the feature selection. With the shim and Servo changes of the QuickJS bytecode cache, `./mach test-unit -p servo --release --js-engine quickjs --test code_cache` runs its 15 tests, which pass; before this change, all 15 aborted. `cargo check -p arkweb --features servo/js-quickjs` passes on the host, where arkweb does not depend on servo. `./mach test-tidy` reports only the cargo-deny advisories for ecdsa 0.17.0 and p521 0.14.0 that ohos-main already has.
+AI-assisted: Yes (agent session; written and tested by the agent)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ python/servo/command_base.py     | 116 +++++++++++++++++++++++++++++++
+ python/servo/testing_commands.py |   4 ++
+ 2 files changed, 120 insertions(+)
+
+diff --git a/python/servo/command_base.py b/python/servo/command_base.py
+index 9c4deb589ff..54c3d1504f6 100644
+--- a/python/servo/command_base.py
++++ b/python/servo/command_base.py
+@@ -13,12 +13,14 @@ import contextlib
+ import functools
+ import gzip
+ import itertools
++import json
+ import locale
+ import os
+ import shutil
+ import subprocess
+ import sys
+ import tarfile
++import unittest
+ from tarfile import TarInfo
+ import zipfile
+ from dataclasses import dataclass
+@@ -66,6 +68,40 @@ def may_have_devtools(features: list[str], cargo_args: list[str]) -> bool:
+     return any(name.split("/")[-1] in DEVTOOLS_FEATURES for name in names)
+ 
+ 
++def selected_packages(cargo_args: list[str]) -> list[str]:
++    """The packages that `-p` or `--package` select in `cargo_args`."""
++    packages = []
++    for i, arg in enumerate(cargo_args):
++        if arg in ("-p", "--package") and i + 1 < len(cargo_args):
++            packages.append(cargo_args[i + 1])
++        elif arg.startswith("--package="):
++            packages.append(arg.removeprefix("--package="))
++    return packages
++
++
++def quickjs_features(selected: list[str], workspace_packages: list[dict[str, Any]]) -> list[str]:
++    """The features that build the `selected` packages on QuickJS, given the workspace packages of
++    `cargo metadata`: a package's own `js-quickjs`, or else the `js-quickjs` of each of its
++    dependencies that has one, which enables it down to script_bindings, as servoshell's does."""
++    by_name = {package["name"]: package for package in workspace_packages}
++    with_feature = {name for name, package in by_name.items() if "js-quickjs" in package["features"]}
++    features: list[str] = []
++    for name in selected:
++        if name in with_feature:
++            candidates = [name]
++        else:
++            # `dependency/feature` would turn an optional dependency on.
++            candidates = [
++                dependency["rename"] or dependency["name"]
++                for dependency in by_name.get(name, {}).get("dependencies", [])
++                if dependency["name"] in with_feature and not dependency["optional"]
++            ]
++        for candidate in candidates:
++            if f"{candidate}/js-quickjs" not in features:
++                features.append(f"{candidate}/js-quickjs")
++    return features
++
++
+ @dataclass
+ class BuildType:
+     class Kind(Enum):
+@@ -858,6 +894,11 @@ class CommandBase(object):
+             if self.config["build"]["dom-backtrace"]:
+                 features.append("js_backtrace")
+             args += ["--features", " ".join(features)]
++        elif self.js_engine == "quickjs":
++            # Without `js-quickjs`, script runs its SpiderMonkey code on QuickJS.
++            package_features = quickjs_features(selected_packages(cargo_args), self.workspace_packages(env))
++            if package_features:
++                args += ["--features", " ".join(package_features)]
+ 
+         if self.js_engine == "quickjs":
+             # servo-quickjs builds its debugger, which devtools need, only when asked: Servo can't
+@@ -894,6 +935,24 @@ class CommandBase(object):
+                 return sdk_adb
+         return "emulator"
+ 
++    def workspace_packages(self, env: dict[str, str]) -> list[dict[str, Any]]:
++        """The packages of the workspace, as `cargo metadata` describes them."""
++        metadata = subprocess.run(
++            [
++                "cargo",
++                "metadata",
++                "--no-deps",
++                "--format-version=1",
++                "--offline",
++                "--manifest-path",
++                path.join(self.context.topdir, "Cargo.toml"),
++            ],
++            env=env,
++            capture_output=True,
++            check=True,
++        )
++        return json.loads(metadata.stdout)["packages"]
++
+     def ensure_bootstrapped(self) -> None:
+         if self.context.bootstrapped:
+             return
+@@ -915,3 +974,60 @@ class CommandBase(object):
+             installed_targets = installed_targets.decode("utf-8")
+         if self.target.triple() not in installed_targets:
+             check_call(["rustup", "target", "add", self.target.triple()], cwd=self.context.topdir)
++
++
++class TestQuickJSFeatures(unittest.TestCase):
++    PACKAGES: list[dict[str, Any]] = [
++        {"name": "servo-script-bindings", "features": {"js-quickjs": []}, "dependencies": []},
++        {
++            "name": "servo-script",
++            "features": {"js-quickjs": ["script_bindings/js-quickjs"]},
++            "dependencies": [{"name": "servo-script-bindings", "rename": "script_bindings", "optional": False}],
++        },
++        {
++            "name": "servo-layout",
++            "features": {},
++            "dependencies": [{"name": "servo-script", "rename": "script", "optional": False}],
++        },
++        {
++            "name": "servo-capi",
++            "features": {},
++            "dependencies": [
++                {"name": "servo", "rename": None, "optional": False},
++                {"name": "servo", "rename": None, "optional": False},
++            ],
++        },
++        {"name": "servo", "features": {"js-quickjs": ["script/js-quickjs"]}, "dependencies": []},
++        {
++            "name": "servo-media-extras",
++            "features": {},
++            "dependencies": [{"name": "servo-script", "rename": "script", "optional": True}],
++        },
++        {"name": "servo-net", "features": {}, "dependencies": []},
++    ]
++
++    def features(self, *cargo_args: str) -> list[str]:
++        return quickjs_features(selected_packages(list(cargo_args)), self.PACKAGES)
++
++    def test_own_feature(self) -> None:
++        self.assertEqual(self.features("-p", "servo", "--test", "code_cache"), ["servo/js-quickjs"])
++
++    def test_dependency_feature(self) -> None:
++        self.assertEqual(self.features("--package=servo-layout"), ["script/js-quickjs"])
++        self.assertEqual(self.features("--package", "servo-capi"), ["servo/js-quickjs"])
++
++    def test_no_feature_for_other_packages(self) -> None:
++        self.assertEqual(self.features("-p", "servo-net", "-p", "unknown"), [])
++        self.assertEqual(self.features("-p", "servo-media-extras"), [])
++
++    def test_several_packages(self) -> None:
++        self.assertEqual(
++            self.features("-p", "servo-net", "-p", "servo-script-bindings", "-p", "servo-layout"),
++            ["servo-script-bindings/js-quickjs", "script/js-quickjs"],
++        )
++        self.assertEqual(self.features("-p", "servo-capi", "-p", "servo"), ["servo/js-quickjs"])
++
++
++def run_tests() -> bool:
++    suite = unittest.TestLoader().loadTestsFromTestCase(TestQuickJSFeatures)
++    return unittest.TextTestRunner().run(suite).wasSuccessful()
+diff --git a/python/servo/testing_commands.py b/python/servo/testing_commands.py
+index b458eb447e4..9a7cbe6fd8e 100644
+--- a/python/servo/testing_commands.py
++++ b/python/servo/testing_commands.py
+@@ -36,6 +36,7 @@ from mach.decorators import (
+ 
+ import servo.devtools_tests
+ import servo.try_parser
++import servo.command_base
+ from servo.command_base import JS_ENGINES, BuildType, CommandBase, call, check_call
+ from servo.platform.build_target import AndroidTarget, is_android, is_openharmony
+ from servo.post_build_commands import ANDROID_APP_NAME, PostBuildCommands, shell_quote
+@@ -383,6 +384,9 @@ class MachCommands(CommandBase):
+         print("Running pr_jobs tests...")
+         passed = pr_jobs.run_tests() and passed
+ 
++        print("Running command_base tests...")
++        passed = servo.command_base.run_tests() and passed
++
+         print("Running WPT tests...")
+         passed = wpt.run_tests() and passed
+ 

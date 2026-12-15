@@ -203,6 +203,8 @@ those scripts (they need network access). `check_stack.py` runs each with
 177. `script: Use the JavaScript bytecode cache for external module scripts` — B · CI · watch: -
 178. `net: Add a pref to read code cache entries on a reader thread` — B · CI · watch: -
 179. `docs: record patches 168 to 179 in the stack manifest` — B · none · watch: -
+180. `mach: Enable js-quickjs for the packages a -p command selects` — B · CI · watch: -
+181. `docs: record patches 180 to 181 in the stack manifest` — B · none · watch: -
 
 ## Sync log
 
