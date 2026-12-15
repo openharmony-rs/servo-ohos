@@ -92,7 +92,6 @@ impl ClassicScript {
     }
 
     /// A script whose record is `record`, compiled or decoded by the caller.
-    #[cfg_attr(feature = "js-quickjs", expect(dead_code))]
     pub(crate) fn with_record(
         record: *mut JSScript,
         options: ScriptOptions,
@@ -108,7 +107,6 @@ impl ClassicScript {
 
     /// A script that failed to compile, whose error to rethrow is the pending exception. Without
     /// a pending exception, it has neither a record nor an error and runs as aborted.
-    #[cfg_attr(feature = "js-quickjs", expect(dead_code))]
     pub(crate) fn with_pending_exception(
         cx: &mut JSContext,
         options: ScriptOptions,

@@ -5603,7 +5603,6 @@ impl Document {
         Some(top_level_site)
     }
 
-    #[cfg_attr(feature = "js-quickjs", expect(dead_code))]
     pub(crate) fn code_cache_pending_count(&self) -> usize {
         self.code_cache_pending.borrow().len()
     }
@@ -5611,7 +5610,6 @@ impl Document {
     /// Queues a script for the bytecode cache: `add` pushes it, so that it is never unrooted. It
     /// is encoded a moment after the load event, so that the functions the page ran during
     /// loading are included, or after a deadline if the load never completes.
-    #[cfg_attr(feature = "js-quickjs", expect(dead_code))]
     pub(crate) fn add_code_cache_pending(&self, add: impl FnOnce(&mut Vec<PendingEncode>)) {
         let first = self.code_cache_pending.borrow().is_empty();
         add(&mut self.code_cache_pending.borrow_mut());
