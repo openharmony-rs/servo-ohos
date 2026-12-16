@@ -444585,6 +444585,19 @@
         {}
        ]
       ],
+      "text-font-in-several-svgs.html": [
+       "bc4800fb29f7ae00216acb41547a8e2bd1af73af",
+       [
+        null,
+        [
+         [
+          "/svg/text/reftests/text-font-in-several-svgs-ref.html",
+          "=="
+         ]
+        ],
+        {}
+       ]
+      ],
       "text-inline-size-001.svg": [
        "1f8aabc6deba2a5caee5dbdce79a9ee38ffc7ff7",
        [
@@ -602276,6 +602289,10 @@
       ],
       "text-font-face-load-image-svg.svg": [
        "536938290f13d353367b2e98083940cd492766fe",
+       []
+      ],
+      "text-font-in-several-svgs-ref.html": [
+       "7c897ecba74a92d8b3330c3af52df5c00d95fc92",
        []
       ],
       "text-inline-size-001-ref.svg": [
