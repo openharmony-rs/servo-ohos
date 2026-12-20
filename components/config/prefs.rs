@@ -421,6 +421,10 @@ pub struct Preferences {
     /// cache's budget, which is what Chromium does.
     pub network_http_cache_max_entry_size: u64,
     pub network_local_directory_listing_enabled: bool,
+    /// Whether every request is offered to the embedder's `WebViewDelegate::load_web_resource`
+    /// before it is made. Each such request waits until the embedder's event loop has handled
+    /// it, so embedders that do not intercept requests can turn this off.
+    pub network_request_interception_enabled: bool,
     /// Force the use of `rust-webpki` verification for CA roots. If this is false (the
     /// default), then `rustls-platform-verifier` will be used, except on Android where
     /// `rust-webpki` is always used.
@@ -666,6 +670,7 @@ impl Preferences {
             network_http_memory_cache_size: 16 * 1024 * 1024,
             network_http_cache_max_entry_size: 0,
             network_local_directory_listing_enabled: true,
+            network_request_interception_enabled: true,
             network_use_webpki_roots: false,
             network_max_content_length: 5 * 1024 * 1024,
             perf_thread_boost_enabled: true,
