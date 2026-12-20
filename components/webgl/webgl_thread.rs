@@ -44,7 +44,7 @@ use servo_canvas_traits::webgl::{
     WebGLCreateContextResult, WebGLFramebufferBindingRequest, WebGLFramebufferId, WebGLMsg,
     WebGLMsgSender, WebGLProgramId, WebGLQueryId, WebGLRenderbufferId, WebGLSLVersion,
     WebGLSamplerId, WebGLShaderId, WebGLSyncId, WebGLTextureId, WebGLVersion, WebGLVertexArrayId,
-    YAxisTreatment,
+    YAxisTreatment, bytes_per_pixel,
 };
 use surfman::chains::{PreserveBuffer, SwapChains, SwapChainsAPI};
 use surfman::{
@@ -3372,8 +3372,7 @@ fn flip_pixels_y(
     unpacking_alignment: usize,
     pixels: Vec<u8>,
 ) -> Vec<u8> {
-    let cpp = (data_type.element_size() * format.components() / data_type.components_per_element())
-        as usize;
+    let cpp = bytes_per_pixel(format, data_type) as usize;
 
     let stride = (width * cpp + unpacking_alignment - 1) & !(unpacking_alignment - 1);
 
@@ -3552,6 +3551,75 @@ mod tests {
     use servo_canvas_traits::webgl::{TexDataType, TexFormat};
 
     use super::*;
+
+    #[test]
+    fn test_bytes_per_pixel() {
+        // Standard uncompressed formats
+        assert_eq!(
+            bytes_per_pixel(TexFormat::RGBA, TexDataType::UnsignedByte),
+            4
+        );
+        assert_eq!(
+            bytes_per_pixel(TexFormat::RGB, TexDataType::UnsignedByte),
+            3
+        );
+        assert_eq!(bytes_per_pixel(TexFormat::RG, TexDataType::UnsignedByte), 2);
+        assert_eq!(
+            bytes_per_pixel(TexFormat::Red, TexDataType::UnsignedByte),
+            1
+        );
+        assert_eq!(bytes_per_pixel(TexFormat::RGBA, TexDataType::Float), 16);
+        assert_eq!(bytes_per_pixel(TexFormat::RGBA, TexDataType::HalfFloat), 8);
+        assert_eq!(
+            bytes_per_pixel(TexFormat::DepthComponent, TexDataType::UnsignedShort),
+            2
+        );
+        assert_eq!(
+            bytes_per_pixel(TexFormat::DepthComponent, TexDataType::UnsignedInt),
+            4
+        );
+        assert_eq!(
+            bytes_per_pixel(TexFormat::DepthComponent, TexDataType::Float),
+            4
+        );
+
+        // Packed types
+        assert_eq!(
+            bytes_per_pixel(TexFormat::RGB, TexDataType::UnsignedShort565),
+            2
+        );
+        assert_eq!(
+            bytes_per_pixel(TexFormat::RGBA, TexDataType::UnsignedShort4444),
+            2
+        );
+        assert_eq!(
+            bytes_per_pixel(TexFormat::RGBA, TexDataType::UnsignedShort5551),
+            2
+        );
+        assert_eq!(
+            bytes_per_pixel(TexFormat::RGB, TexDataType::UnsignedInt10f11f11fRev),
+            4
+        );
+        assert_eq!(
+            bytes_per_pixel(TexFormat::RGBA, TexDataType::UnsignedInt2101010Rev),
+            4
+        );
+        assert_eq!(
+            bytes_per_pixel(TexFormat::RGB, TexDataType::UnsignedInt5999Rev),
+            4
+        );
+        assert_eq!(
+            bytes_per_pixel(TexFormat::DepthStencil, TexDataType::UnsignedInt248),
+            4
+        );
+        assert_eq!(
+            bytes_per_pixel(
+                TexFormat::DepthStencil,
+                TexDataType::Float32UnsignedInt248Rev
+            ),
+            8
+        );
+    }
 
     #[test]
     fn test_image_to_tex_image_data_float_range() {
