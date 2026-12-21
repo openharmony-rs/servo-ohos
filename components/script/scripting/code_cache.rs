@@ -24,7 +24,9 @@ use embedder_traits::ScriptToEmbedderChan;
 use encoding_rs::{Encoding, UTF_8};
 use js::context::JSContext;
 use js::gc::Handle;
-use js::glue::{DecodeStencil_C, EncodeStencil_C, EncodeStencilOffThread_C, FreeTranscodeBuffer};
+use js::glue::FreeTranscodeBuffer;
+#[cfg(not(feature = "js-quickjs"))]
+use js::glue::{DecodeStencil_C, EncodeStencil_C, EncodeStencilOffThread_C};
 use js::jsapi::JS::{CollectDelazificationsResult, TranscodeResult};
 use js::jsapi::{
     AbortCollectingDelazifications, AbortCollectingDelazifications1, Heap, InstantiateOptions,
@@ -391,7 +393,7 @@ fn obtain_record(
             lookup: CodeCacheLookup::Hit(entry),
         }) => {
             let entry_id = entry.entry_id;
-            let decoded = decode_entry(cx, compile_options, &entry, &validation);
+            let decoded = decode_entry(cx, compile_options, &entry, &validation, source);
             let reason = match decoded {
                 Ok(stencil) => {
                     let options = instantiate_options(compile_options);
@@ -452,10 +454,12 @@ fn obtain_record(
             return Obtained::NotCached;
         },
     };
-    // The stencil contains the source.
-    if produce
-        .as_ref()
-        .is_ok_and(|produce| source.len() as u64 > produce.max_size)
+    // SpiderMonkey's stencil contains the source. QuickJS's entries leave it out, and can be
+    // smaller than the source.
+    if cfg!(not(feature = "js-quickjs")) &&
+        produce
+            .as_ref()
+            .is_ok_and(|produce| source.len() as u64 > produce.max_size)
     {
         trace(global, "diskcache:disabled reason=toolarge", url);
         return Obtained::NotCached;
@@ -531,13 +535,14 @@ fn obtain_record(
     obtained
 }
 
-/// Decodes `entry` if it was stored for exactly this script.
+/// Decodes `entry` if it was stored for exactly this script, whose text is `source`.
 #[expect(unsafe_code)]
 fn decode_entry(
     cx: &mut JSContext,
     compile_options: &CompileOptionsWrapper,
     entry: &CodeCacheEntry,
     validation: &CodeCacheValidation,
+    #[cfg_attr(not(feature = "js-quickjs"), expect(unused_variables))] source: &str,
 ) -> Result<Stencil, &'static str> {
     if entry.validation != *validation {
         return Err("mismatch");
@@ -560,12 +565,24 @@ fn decode_entry(
         .as_ref()
         .map_or(entry.stencil.as_ptr(), |words| words.as_ptr() as *const u8);
     let mut raw_stencil = ptr::null_mut();
+    #[cfg(not(feature = "js-quickjs"))]
     let result = unsafe {
         DecodeStencil_C(
             cx.raw_cx(),
             compile_options.ptr,
             data,
             entry.stencil.len(),
+            &mut raw_stencil,
+        )
+    };
+    #[cfg(feature = "js-quickjs")]
+    let result = unsafe {
+        js::quickjs::decode_stencil_with_source(
+            cx.raw_cx(),
+            compile_options.ptr,
+            data,
+            entry.stencil.len(),
+            source,
             &mut raw_stencil,
         )
     };
@@ -702,11 +719,28 @@ pub(crate) fn encode(global: &GlobalScope, pending: &mut [PendingEncode]) {
 }
 
 #[expect(unsafe_code)]
-fn encode_job(frontend_context: &FrontendContext, job: EncodeJob, tracer: &Tracer) {
+fn encode_job(
+    #[cfg_attr(feature = "js-quickjs", expect(unused_variables))]
+    frontend_context: &FrontendContext,
+    job: EncodeJob,
+    tracer: &Tracer,
+) {
     let mut data = ptr::null_mut();
     let mut length = 0;
+    #[cfg(not(feature = "js-quickjs"))]
     let result = unsafe {
         EncodeStencilOffThread_C(**frontend_context, *job.stencil, &mut data, &mut length)
+    };
+    // QuickJS leaves out the script's text, which the decoder gets from the body: an entry is
+    // only used for a body with the same hash.
+    #[cfg(feature = "js-quickjs")]
+    let result = unsafe {
+        js::quickjs::encode_stencil_without_source(
+            ptr::null_mut(),
+            *job.stencil,
+            &mut data,
+            &mut length,
+        )
     };
     if result != TranscodeResult::Ok {
         tracer.trace("diskcache:failed", &job.key.filename);
@@ -876,9 +910,13 @@ fn prime_script(
     }
     let mut data = ptr::null_mut();
     let mut length = 0;
-    if unsafe { EncodeStencil_C(cx.raw_cx(), *stencil, &mut data, &mut length) } !=
-        TranscodeResult::Ok
-    {
+    #[cfg(not(feature = "js-quickjs"))]
+    let result = unsafe { EncodeStencil_C(cx.raw_cx(), *stencil, &mut data, &mut length) };
+    #[cfg(feature = "js-quickjs")]
+    let result = unsafe {
+        js::quickjs::encode_stencil_without_source(cx.raw_cx(), *stencil, &mut data, &mut length)
+    };
+    if result != TranscodeResult::Ok {
         clear_cache_exception(cx);
         return PrimeOutcome::Failed("encode");
     }

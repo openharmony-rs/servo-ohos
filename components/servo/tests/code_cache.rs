@@ -48,6 +48,9 @@ const FINAL_EVENTS: &[&str] = &[
     "diskcache:disabled reason=uncacheable",
 ];
 
+/// The function of [`script`] that computes its result.
+const ANSWER: &str = "function answer() { return helper20(helper1(21)) - 1; }";
+
 /// A script larger than the cache's minimum, whose result depends on `version`. Versions of
 /// the same length give scripts of the same length.
 fn script(version: &str) -> String {
@@ -55,7 +58,7 @@ fn script(version: &str) -> String {
     for index in 0..64 {
         script += &format!("function helper{index}(value) {{ return value + {index}; }}\n");
     }
-    script += "function answer() { return helper20(helper1(21)) - 1; }\n";
+    script += &format!("{ANSWER}\n");
     script += &format!("window.result = '{version}:' + answer();\n");
     script
 }
@@ -176,6 +179,8 @@ struct Entry {
 struct PhaseOutput {
     events: Vec<String>,
     result: String,
+    /// The text of the script's function `answer`, as `toString` gives it.
+    source: String,
     entries: Vec<Entry>,
     /// What priming the cache did, with `--prime`.
     primed: Vec<String>,
@@ -206,6 +211,7 @@ fn run_phase(dir: &Path, url: &str, flags: &[&str]) -> PhaseOutput {
     let mut phase = PhaseOutput {
         events: Vec::new(),
         result: String::new(),
+        source: String::new(),
         entries: Vec::new(),
         primed: Vec::new(),
     };
@@ -217,6 +223,7 @@ fn run_phase(dir: &Path, url: &str, flags: &[&str]) -> PhaseOutput {
         match fields[..] {
             ["event", event] => phase.events.push(event.to_owned()),
             ["result", result] => phase.result = result.to_owned(),
+            ["source", source] => phase.source = source.to_owned(),
             ["entry", site, top_level_site, size, uses] => phase.entries.push(Entry {
                 site: site.to_owned(),
                 top_level_site: top_level_site.to_owned(),
@@ -261,7 +268,7 @@ fn entry_files(profile: &Path) -> Vec<PathBuf> {
 }
 
 /// The first load stores the script's stencil; a restart loads it from the cache and runs the
-/// script as compiling it would have.
+/// script as compiling it would have, functions' text included.
 fn test_warm_start_uses_the_cache() {
     let server = TestServer::start();
     let profile = tempfile::tempdir().unwrap();
@@ -271,9 +278,11 @@ fn test_warm_start_uses_the_cache() {
     assert_stored(&cold, "\"v1:41\"");
     assert_eq!(cold.entries[0].site, "http://localhost");
     assert_eq!(cold.entries[0].top_level_site, "http://localhost");
+    assert_eq!(cold.source, ANSWER);
 
     let warm = run_phase(profile.path(), url, &[]);
     assert_used(&warm, "\"v1:41\"");
+    assert_eq!(warm.source, ANSWER);
     server.server.close();
 }
 
@@ -313,6 +322,7 @@ fn test_primed_cache_is_used_by_the_first_load() {
     let first = run_phase(profile.path(), &url, &["--prime=file"]);
     assert!(first.primed[0].starts_with("Stored"), "{first:?}");
     assert_used(&first, "\"v1:41\"");
+    assert_eq!(first.source, ANSWER);
 }
 
 /// An entry primed with other bytes than the page gets is replaced by the first load.
@@ -526,32 +536,30 @@ fn test_other_build_empties_the_cache() {
     server.server.close();
 }
 
-/// A stencil larger than the cache's limit for an entry is not sent to it, and a script whose
-/// source alone is larger is not encoded.
+/// A stencil larger than the cache's limit for an entry is not sent to it, and with SpiderMonkey,
+/// whose stencils contain the source, a script whose source alone is larger is not encoded.
 fn test_too_large_script_is_not_stored() {
     let server = TestServer::start();
     let profile = tempfile::tempdir().unwrap();
     let url = server.url.as_str();
     let source_length = script("v1").len() as u64;
+    let encoded_too_large = ["load:source", "diskcache:register", "diskcache:toolarge"];
 
     // Half the budget, between the source and its stencil.
-    let budget = format!("--cache-size={}", 4 * source_length);
+    let budget = format!("--cache-size={}", 2 * source_length + 2);
     let phase = run_phase(profile.path(), url, &[&budget]);
-    assert_eq!(
-        phase.events,
-        ["load:source", "diskcache:register", "diskcache:toolarge"],
-        "{phase:?}"
-    );
+    assert_eq!(phase.events, encoded_too_large, "{phase:?}");
     assert_eq!(phase.result, "\"v1:41\"");
     assert!(phase.entries.is_empty(), "{phase:?}");
 
     let budget = format!("--cache-size={source_length}");
     let phase = run_phase(profile.path(), url, &[&budget]);
-    assert_eq!(
-        phase.events,
-        ["diskcache:disabled reason=toolarge"],
-        "{phase:?}"
-    );
+    let source_too_large: &[&str] = if cfg!(feature = "js-quickjs") {
+        &encoded_too_large
+    } else {
+        &["diskcache:disabled reason=toolarge"]
+    };
+    assert_eq!(phase.events, source_too_large, "{phase:?}");
     assert_eq!(phase.result, "\"v1:41\"");
     assert!(phase.entries.is_empty(), "{phase:?}");
     server.server.close();
@@ -723,6 +731,11 @@ fn phase(dir: PathBuf, url: String, flags: &[String]) {
         other => format!("{other:?}"),
     };
     println!("{OUTPUT}\tresult\t{result}");
+    let source = match evaluate_javascript(&servo_test, webview.clone(), "answer.toString()") {
+        Ok(JSValue::String(source)) => source,
+        other => format!("{other:?}"),
+    };
+    println!("{OUTPUT}\tsource\t{source}");
 
     let events = || -> Vec<String> {
         delegate
