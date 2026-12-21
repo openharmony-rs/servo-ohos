@@ -389,7 +389,7 @@ impl Shared {
         let (header, stencil_start) = entry::decode_header(&prefix)?;
         let expected_size = (stencil_start as u64)
             .checked_add(header.stencil_length)?
-            .checked_add(32)?;
+            .checked_add(entry::CHECKSUM_LENGTH as u64)?;
         if header.stamp != self.stamp ||
             metadata.len() != expected_size ||
             entry_file_name(&header.site, &header.key) != path.file_name()?.to_str()?
