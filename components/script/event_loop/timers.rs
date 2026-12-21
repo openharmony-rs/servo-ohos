@@ -31,7 +31,6 @@ use timers::{BoxedTimerCallback, TimerEventRequest};
 
 use crate::dom::bindings::callback::ExceptionHandling::Report;
 use crate::dom::bindings::codegen::Bindings::FunctionBinding::Function;
-use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::codegen::UnionTypes::TrustedScriptOrString;
 use crate::dom::bindings::error::Fallible;
 use crate::dom::bindings::inheritance::Castable;
@@ -248,7 +247,7 @@ impl OneshotTimerCallback {
                 global.as_window().apply_pending_web_font_loads(cx)
             },
             OneshotTimerCallback::CodeCacheEncodeDue => {
-                global.as_window().Document().encode_for_code_cache()
+                ScriptThread::encode_for_code_cache_when_idle(global.pipeline_id())
             },
             OneshotTimerCallback::GarbageCollectionDue => global.as_window().maybe_gc(cx),
             OneshotTimerCallback::RunStepsAfterTimeout { completion, .. } => {

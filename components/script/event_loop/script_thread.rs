@@ -424,6 +424,12 @@ pub struct ScriptThread {
     /// change that requires a rendering update.
     needs_rendering_update: Arc<AtomicBool>,
 
+    /// The pipelines whose documents are due to encode their scripts for the code cache. That
+    /// waits for a moment when no task is waiting: ending the collection of a script's functions
+    /// writes its bytecode on this thread with QuickJS.
+    #[no_trace]
+    code_cache_encodes_due: RefCell<Vec<PipelineId>>,
+
     #[cfg(feature = "devtools")]
     debugger_global: Option<Dom<DebuggerGlobalScope>>,
 
@@ -1014,6 +1020,7 @@ impl ScriptThread {
                     layout_factory,
                     scheduled_update_the_rendering: Default::default(),
                     needs_rendering_update: Arc::new(AtomicBool::new(false)),
+                    code_cache_encodes_due: Default::default(),
                     #[cfg(feature = "devtools")]
                     debugger_global: debugger_global
                         .map(|debugger_global| debugger_global.as_traced()),
@@ -1392,22 +1399,62 @@ impl ScriptThread {
         }
     }
 
+    /// Encodes the scripts of the documents due to encode them for the code cache, unless a
+    /// message is waiting, which is returned instead, or the rendering needs an update.
+    fn encode_for_code_cache_if_idle(
+        &self,
+        cx: &mut JSContext,
+        fully_active: &FxHashSet<PipelineId>,
+    ) -> Option<MixedMessage> {
+        if self.code_cache_encodes_due.borrow().is_empty() ||
+            self.needs_rendering_update.load(Ordering::Relaxed)
+        {
+            return None;
+        }
+        if let Some(message) = self.receivers.try_recv(&self.task_queue, fully_active) {
+            return Some(message);
+        }
+        for pipeline_id in self.code_cache_encodes_due.take() {
+            let Some(document) = self.documents.borrow().find_document(pipeline_id) else {
+                continue;
+            };
+            let _realm = enter_auto_realm(cx, &*document);
+            document.encode_for_code_cache();
+        }
+        None
+    }
+
+    /// Encodes the scripts that `pipeline_id`'s document collected for the code cache at the
+    /// next moment when no message is waiting.
+    pub(crate) fn encode_for_code_cache_when_idle(pipeline_id: PipelineId) {
+        with_script_thread(|script_thread| {
+            let mut due = script_thread.code_cache_encodes_due.borrow_mut();
+            if !due.contains(&pipeline_id) {
+                due.push(pipeline_id);
+            }
+        })
+    }
+
     /// Handle incoming messages from other tasks and the task queue.
     fn handle_messages(&self, cx: &mut JSContext) -> ControlFlow<()> {
         // Prioritize rendering tasks and others, and gather all other events as `sequential`.
         let mut sequential: SmallVec<[MixedMessage; 10]> = SmallVec::new();
+
+        let fully_active = self.get_fully_active_document_ids();
+        let waiting = self.encode_for_code_cache_if_idle(cx, &fully_active);
 
         // Notify the background-hang-monitor we are waiting for an event.
         self.background_hang_monitor.notify_wait();
 
         // Receive at least one message so we don't spinloop.
         debug!("Waiting for event.");
-        let fully_active = self.get_fully_active_document_ids();
-        let mut event = self.receivers.recv(
-            &self.task_queue,
-            &self.timer_scheduler.borrow(),
-            &fully_active,
-        );
+        let mut event = waiting.unwrap_or_else(|| {
+            self.receivers.recv(
+                &self.task_queue,
+                &self.timer_scheduler.borrow(),
+                &fully_active,
+            )
+        });
 
         loop {
             debug!("Handling event: {event:?}");
