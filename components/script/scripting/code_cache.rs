@@ -69,10 +69,15 @@ use crate::scripting::script_execution::{
 /// Chromium.
 const MIN_SOURCE_LENGTH: usize = 1024;
 
-/// How long the end of a script's body waits for the cache's answer, which is usually there within
-/// a millisecond. Firefox gets the stencil with the response, and Chromium holds the response
-/// until the answer arrives.
+/// How long the end of a script's body waits for the cache's answer at least, which is usually
+/// there within a millisecond. Firefox gets the stencil with the response, and Chromium holds the
+/// response until the answer arrives.
 const LOOKUP_WAIT: Duration = Duration::from_millis(50);
+
+/// How much longer the end of a script's body waits per megabyte of source. Reading an entry from
+/// a cache thread is the late answer to expect, and it takes a few milliseconds per megabyte of
+/// source, where compiling that megabyte instead takes tens.
+const LOOKUP_WAIT_PER_MEGABYTE: Duration = Duration::from_millis(20);
 
 /// How many scripts of one document may wait to be encoded.
 const MAX_PENDING_SCRIPTS: usize = 256;
@@ -375,7 +380,8 @@ fn obtain_record(
     // The lookup started when the response arrived, but a body served by the HTTP cache ends
     // before the answer does.
     let waited = Instant::now();
-    let reply = lookup.try_recv_timeout(LOOKUP_WAIT);
+    let megabytes = (source.len() / 1_000_000) as u32;
+    let reply = lookup.try_recv_timeout(LOOKUP_WAIT + LOOKUP_WAIT_PER_MEGABYTE * megabytes);
     debug!("waited {:?} for the code cache: {url}", waited.elapsed());
     let mut late = false;
     let produce = match reply {
