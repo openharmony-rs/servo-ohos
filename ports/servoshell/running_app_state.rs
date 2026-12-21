@@ -8,6 +8,7 @@ use std::cell::{Cell, Ref, RefCell};
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::rc::Rc;
+use std::time::Instant;
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use euclid::Rect;
@@ -30,12 +31,12 @@ use log::{error, info, warn};
 use servo::GamepadIndex;
 use servo::{
     AllowOrDenyRequest, AuthenticationRequest, BluetoothDeviceSelectionRequest, CSSPixel,
-    ConsoleLogLevel, CreateNewWebViewRequest, DeviceIntPoint, DeviceIntSize, EmbedderControl,
-    EmbedderControlId, EventLoopWaker, GenericSender, InputEvent, InputEventId, InputEventResult,
-    JSValue, LoadStatus, PermissionRequest, PrefValue, Preferences, ScreenshotCaptureError, Servo,
-    ServoDelegate, ServoError, TraversalId, UserContentManager, WebDriverCommandMsg,
-    WebDriverJSResult, WebDriverLoadStatus, WebDriverScriptCommand, WebDriverSenders, WebView,
-    WebViewDelegate, WebViewId,
+    CodeCachePrimeScript, ConsoleLogLevel, CreateNewWebViewRequest, DeviceIntPoint, DeviceIntSize,
+    EmbedderControl, EmbedderControlId, EventLoopWaker, GenericSender, InputEvent, InputEventId,
+    InputEventResult, JSValue, LoadStatus, PermissionRequest, PrefValue, Preferences,
+    ScreenshotCaptureError, Servo, ServoDelegate, ServoError, TraversalId, UserContentManager,
+    WebDriverCommandMsg, WebDriverJSResult, WebDriverLoadStatus, WebDriverScriptCommand,
+    WebDriverSenders, WebView, WebViewDelegate, WebViewId,
 };
 use url::Url;
 
@@ -967,4 +968,37 @@ impl ServoDelegate for ServoShellServoDelegate {
         println!("{message}");
         log::log!(level.into(), "{message}");
     }
+}
+
+/// Compiles the scripts at `urls` (the `--prime-code-cache` arguments) into the JavaScript
+/// bytecode cache in the background, and reports the outcome per script.
+pub(crate) fn prime_code_cache(servo: &Servo, urls: &[String]) {
+    if urls.is_empty() {
+        return;
+    }
+    let report = |message: String| {
+        #[cfg(not(any(target_os = "android", target_env = "ohos")))]
+        println!("{message}");
+        info!("{message}");
+    };
+    let scripts = urls
+        .iter()
+        .filter_map(|url| match Url::parse(url) {
+            Ok(url) => Some(CodeCachePrimeScript { url, body: None }),
+            Err(error) => {
+                report(format!("code cache prime: bad URL {url}: {error}"));
+                None
+            },
+        })
+        .collect();
+    let started = Instant::now();
+    servo.prime_code_cache(scripts, move |outcomes| {
+        for (url, outcome) in outcomes {
+            report(format!("code cache prime: {url} {outcome}"));
+        }
+        report(format!(
+            "code cache prime: done in {:.1} ms",
+            started.elapsed().as_secs_f64() * 1000.
+        ));
+    });
 }

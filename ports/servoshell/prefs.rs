@@ -985,4 +985,11 @@ fn test_servoshell_cmd() {
         let p = test_parse("--zealous-gc").1;
         p.js_mem_gc_zeal_level == 2 && p.js_mem_gc_zeal_frequency == 1
     });
+
+    assert_eq!(
+        test_parse("--prime-code-cache=file:///a.js --prime-code-cache=file:///b.js")
+            .2
+            .prime_code_cache,
+        ["file:///a.js", "file:///b.js"]
+    );
 }

@@ -11,8 +11,7 @@ use std::{env, fs};
 
 use servo::protocol_handler::ProtocolRegistry;
 use servo::{
-    CodeCachePrimeScript, EventLoopWaker, Opts, Preferences, Servo, ServoBuilder, ServoUrl,
-    UserContentManager, UserScript,
+    EventLoopWaker, Opts, Preferences, ServoBuilder, ServoUrl, UserContentManager, UserScript,
 };
 use url::Url;
 use winit::application::ApplicationHandler;
@@ -28,9 +27,9 @@ use crate::desktop::tracing::trace_winit_event;
 use crate::headless_window::HeadlessWindow;
 use crate::parser::get_default_url;
 use crate::prefs::ServoShellPreferences;
-use crate::running_app_state::RunningAppState;
 #[cfg(feature = "gamepad")]
 use crate::running_app_state::ServoshellGamepadDelegate;
+use crate::running_app_state::{RunningAppState, prime_code_cache};
 use crate::window::{PlatformWindow, ServoShellWindowId, TopLevelWebViewCreationRequest};
 
 pub(crate) enum AppState {
@@ -255,33 +254,6 @@ impl ApplicationHandler<AppEvent> for App {
         // Block until the window gets an event
         event_loop.set_control_flow(ControlFlow::Wait);
     }
-}
-
-/// Compiles `urls` into the bytecode cache in the background and prints the outcome per script.
-fn prime_code_cache(servo: &Servo, urls: &[String]) {
-    if urls.is_empty() {
-        return;
-    }
-    let scripts = urls
-        .iter()
-        .filter_map(|url| match Url::parse(url) {
-            Ok(url) => Some(CodeCachePrimeScript { url, body: None }),
-            Err(error) => {
-                eprintln!("code cache prime: bad URL {url}: {error}");
-                None
-            },
-        })
-        .collect();
-    let started = Instant::now();
-    servo.prime_code_cache(scripts, move |outcomes| {
-        for (url, outcome) in outcomes {
-            println!("code cache prime: {url} {outcome}");
-        }
-        println!(
-            "code cache prime: done in {:.1} ms",
-            started.elapsed().as_secs_f64() * 1000.
-        );
-    });
 }
 
 fn load_userscripts(userscripts_directory: Option<&Path>) -> std::io::Result<Vec<UserScript>> {
