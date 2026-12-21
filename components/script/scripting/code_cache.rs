@@ -40,7 +40,7 @@ use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
 use net_traits::Metadata;
 use net_traits::code_cache::{
     CodeCacheClient, CodeCacheEntry, CodeCacheKey, CodeCacheLookup, CodeCacheLookupReply,
-    CodeCacheRequest, CodeCacheValidation, SiteCodeCacheClient, site_key,
+    CodeCacheRequest, CodeCacheValidation, SiteCodeCacheClient, local_site_key, site_key,
 };
 use net_traits::pub_domains::Site;
 use script_bindings::js::JS_IsExceptionPending;
@@ -101,17 +101,26 @@ impl CodeCacheFetch {
             return None;
         }
         let SiteCodeCacheClient { site, client } = ScriptThread::code_cache_client()?;
+        let local_site = || {
+            window
+                .is_top_level()
+                .then(|| local_site_key(&window.get_url(), &pref!(js_code_cache_local_schemes)))
+                .flatten()
+        };
         // A navigation that was redirected to another site stays in its event loop. Its document
         // must not reach that site's entries from a content process.
         if servo_config::opts::get().multiprocess &&
-            site_key(window.origin().immutable()).as_deref() != Some(&site)
+            site_key(window.origin().immutable())
+                .or_else(local_site)
+                .as_deref() !=
+                Some(&site)
         {
             trace(global, "diskcache:disabled reason=site", url);
             return None;
         }
         let top_level_site = match window.Document().determine_the_network_partition_key()? {
             Site::Tuple { scheme, host } => format!("{scheme}://{host}"),
-            Site::Opaque(_) => return None,
+            Site::Opaque(_) => local_site()?,
         };
         let key = CodeCacheKey {
             top_level_site,

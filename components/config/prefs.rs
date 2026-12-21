@@ -287,6 +287,10 @@ pub struct Preferences {
     /// fetch, instead of on the script thread when it asks. With content processes this is always
     /// the case.
     pub js_code_cache_reader_thread: bool,
+    /// Comma-separated URL schemes besides `file` whose top-level documents have an opaque origin
+    /// and still use the code cache, under the site `<scheme>://<host>`: an embedder's own scheme
+    /// for pages it ships.
+    pub js_code_cache_local_schemes: String,
     /// The disk budget of the code cache, in bytes. One entry may take an eighth of it.
     pub js_code_cache_size: i64,
     /// Delay the answers of the code cache's reader thread by this long, for tests.
@@ -600,6 +604,7 @@ impl Preferences {
             js_code_cache_enabled: true,
             js_code_cache_encode_delay_ms: 1000,
             js_code_cache_reader_thread: false,
+            js_code_cache_local_schemes: String::new(),
             js_code_cache_size: 128 * 1024 * 1024,
             js_code_cache_testing_lookup_delay_ms: 0,
             js_code_cache_trace: false,

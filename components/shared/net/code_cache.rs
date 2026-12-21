@@ -19,7 +19,7 @@
 
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{GenericCallback, GenericSender, GenericSharedMemory};
-use servo_url::ImmutableOrigin;
+use servo_url::{ImmutableOrigin, ServoUrl};
 
 use crate::pub_domains::Site;
 
@@ -113,6 +113,18 @@ pub fn site_key(origin: &ImmutableOrigin) -> Option<String> {
         Site::Tuple { scheme, host } => Some(format!("{scheme}://{host}")),
         Site::Opaque(_) => None,
     }
+}
+
+/// The site the cache files a top-level document of `url` under when its origin is opaque because
+/// of its scheme, if that scheme is `file` or one of the comma-separated `schemes`:
+/// `<scheme>://<host>`. Such documents (local files, an embedder's pages) have no site, but their
+/// scripts' entries are checked against the script's body like all others.
+pub fn local_site_key(url: &ServoUrl, schemes: &str) -> Option<String> {
+    (url.scheme() == "file" ||
+        schemes
+            .split(',')
+            .any(|scheme| scheme.trim() == url.scheme()))
+    .then(|| format!("{}://{}", url.scheme(), url.host_str().unwrap_or_default()))
 }
 
 /// The side of the cache that the constellation uses.

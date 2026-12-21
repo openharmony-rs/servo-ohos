@@ -271,6 +271,27 @@ fn test_warm_start_uses_the_cache() {
     server.server.close();
 }
 
+/// A page of a local file uses the cache too, under the site `file://`.
+fn test_warm_start_uses_the_cache_for_local_files() {
+    let pages = tempfile::tempdir().unwrap();
+    fs::write(pages.path().join("lib.js"), script("v1")).unwrap();
+    fs::write(
+        pages.path().join("index.html"),
+        "<!doctype html><script src='lib.js'></script>",
+    )
+    .unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    let url = format!("file://{}", pages.path().join("index.html").display());
+
+    let cold = run_phase(profile.path(), &url, &[]);
+    assert_stored(&cold, "\"v1:41\"");
+    assert_eq!(cold.entries[0].site, "file://");
+    assert_eq!(cold.entries[0].top_level_site, "file://");
+
+    let warm = run_phase(profile.path(), &url, &[]);
+    assert_used(&warm, "\"v1:41\"");
+}
+
 /// A module script is cached like a classic script.
 fn test_warm_start_uses_the_cache_for_modules() {
     let server = TestServer::start();
@@ -697,6 +718,10 @@ const TESTS: &[(&str, fn())] = &[
     (
         "test_warm_start_uses_the_cache",
         test_warm_start_uses_the_cache,
+    ),
+    (
+        "test_warm_start_uses_the_cache_for_local_files",
+        test_warm_start_uses_the_cache_for_local_files,
     ),
     (
         "test_warm_start_uses_the_cache_for_modules",
