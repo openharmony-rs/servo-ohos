@@ -424,11 +424,11 @@ pub struct ScriptThread {
     /// change that requires a rendering update.
     needs_rendering_update: Arc<AtomicBool>,
 
-    /// The pipelines whose documents are due to encode their scripts for the code cache. That
-    /// waits for a moment when no task is waiting: ending the collection of a script's functions
-    /// writes its bytecode on this thread with QuickJS.
+    /// The pipelines whose documents are due to encode their scripts for the code cache, and
+    /// since when. That waits for a moment when no task is waiting, for a while at most: ending
+    /// the collection of a script's functions writes its bytecode on this thread with QuickJS.
     #[no_trace]
-    code_cache_encodes_due: RefCell<Vec<PipelineId>>,
+    code_cache_encodes_due: RefCell<Vec<(PipelineId, Instant)>>,
 
     #[cfg(feature = "devtools")]
     debugger_global: Option<Dom<DebuggerGlobalScope>>,
@@ -1400,21 +1400,32 @@ impl ScriptThread {
     }
 
     /// Encodes the scripts of the documents due to encode them for the code cache, unless a
-    /// message is waiting, which is returned instead, or the rendering needs an update.
+    /// message is waiting, which is returned instead, or the rendering needs an update. Once one
+    /// of them has waited for `js_code_cache_encode_idle_wait_ms`, they are encoded regardless.
     fn encode_for_code_cache_if_idle(
         &self,
         cx: &mut JSContext,
         fully_active: &FxHashSet<PipelineId>,
     ) -> Option<MixedMessage> {
-        if self.code_cache_encodes_due.borrow().is_empty() ||
-            self.needs_rendering_update.load(Ordering::Relaxed)
-        {
+        let first_due = self
+            .code_cache_encodes_due
+            .borrow()
+            .iter()
+            .map(|(_, due)| *due)
+            .min()?;
+        let max_wait =
+            Duration::from_millis(pref!(js_code_cache_encode_idle_wait_ms).max(0) as u64);
+        let waiting = if first_due.elapsed() >= max_wait {
+            None
+        } else if self.needs_rendering_update.load(Ordering::Relaxed) {
             return None;
+        } else {
+            self.receivers.try_recv(&self.task_queue, fully_active)
+        };
+        if waiting.is_some() {
+            return waiting;
         }
-        if let Some(message) = self.receivers.try_recv(&self.task_queue, fully_active) {
-            return Some(message);
-        }
-        for pipeline_id in self.code_cache_encodes_due.take() {
+        for (pipeline_id, _) in self.code_cache_encodes_due.take() {
             let Some(document) = self.documents.borrow().find_document(pipeline_id) else {
                 continue;
             };
@@ -1425,12 +1436,12 @@ impl ScriptThread {
     }
 
     /// Encodes the scripts that `pipeline_id`'s document collected for the code cache at the
-    /// next moment when no message is waiting.
+    /// next moment when no message is waiting, or after `js_code_cache_encode_idle_wait_ms`.
     pub(crate) fn encode_for_code_cache_when_idle(pipeline_id: PipelineId) {
         with_script_thread(|script_thread| {
             let mut due = script_thread.code_cache_encodes_due.borrow_mut();
-            if !due.contains(&pipeline_id) {
-                due.push(pipeline_id);
+            if !due.iter().any(|(id, _)| *id == pipeline_id) {
+                due.push((pipeline_id, Instant::now()));
             }
         })
     }

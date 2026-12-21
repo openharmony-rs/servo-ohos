@@ -130,6 +130,15 @@ impl TestServer {
                         "text/html",
                         "<!doctype html><script src='/module/lib.js'></script>".to_owned(),
                     ),
+                    // A message to itself on every message: its event loop always has a task.
+                    "/busy" => (
+                        "text/html",
+                        "<!doctype html><script src='lib.js'></script><script>
+                            addEventListener('message', () => postMessage('', '*'));
+                            postMessage('', '*');
+                        </script>"
+                            .to_owned(),
+                    ),
                     _ => (
                         "text/html",
                         "<!doctype html><script src='lib.js'></script>".to_owned(),
@@ -190,9 +199,11 @@ struct PhaseOutput {
 /// `--http-cache` (also keep the HTTP cache in `dir`), `--clear` (clear the caches before the
 /// load), `--multiprocess`, `--hosts` (resolve `a.test` and `b.test` to the loopback address),
 /// `--reader-thread` (read entries on a thread of the cache), `--lookup-delay=<ms>` (delay that
-/// thread's answers to lookups), `--cache-size=<bytes>` and `--prime=<version>` (prime the cache
+/// thread's answers to lookups), `--cache-size=<bytes>`, `--prime=<version>` (prime the cache
 /// with `lib.js` next to `url` before the load, with the body of that version of the script, or
-/// read from disk for `file`).
+/// read from disk for `file`), `--idle-wait=<ms>` (how long encoding waits for the script thread
+/// to be idle at most) and `--wait=<ms>` (how long the phase waits for the cache's decision,
+/// 20 s by default).
 fn run_phase(dir: &Path, url: &str, flags: &[&str]) -> PhaseOutput {
     let output = Command::new(env::current_exe().unwrap())
         .arg(PHASE)
@@ -644,6 +655,28 @@ fn test_no_store_response_removes_the_entry() {
     server.server.close();
 }
 
+/// Encoding waits for the script thread to be idle, but a page that never lets it be idle still
+/// gets its scripts encoded once they have waited for `js_code_cache_encode_idle_wait_ms`.
+fn test_busy_page_is_encoded_after_the_idle_wait() {
+    let server = TestServer::start();
+    let url = server.url_on_host("localhost", "/busy");
+
+    let profile = tempfile::tempdir().unwrap();
+    let waiting = run_phase(profile.path(), &url, &["--idle-wait=60000", "--wait=2000"]);
+    assert_eq!(
+        waiting.events,
+        ["load:source", "diskcache:register"],
+        "{waiting:?}"
+    );
+    assert_eq!(waiting.result, "\"v1:41\"");
+    assert!(waiting.entries.is_empty(), "{waiting:?}");
+
+    let profile = tempfile::tempdir().unwrap();
+    let bounded = run_phase(profile.path(), &url, &["--idle-wait=200"]);
+    assert_stored(&bounded, "\"v1:41\"");
+    server.server.close();
+}
+
 fn test_entries_are_partitioned_by_top_level_site() {
     let server = TestServer::start();
     let profile = tempfile::tempdir().unwrap();
@@ -689,6 +722,12 @@ fn phase(dir: PathBuf, url: String, flags: &[String]) {
             .find_map(|flag| flag.strip_prefix("--cache-size="))
         {
             preferences.js_code_cache_size = size.parse().unwrap();
+        }
+        if let Some(wait) = flags
+            .iter()
+            .find_map(|flag| flag.strip_prefix("--idle-wait="))
+        {
+            preferences.js_code_cache_encode_idle_wait_ms = wait.parse().unwrap();
         }
         builder.opts(opts).preferences(preferences)
     });
@@ -748,7 +787,11 @@ fn phase(dir: PathBuf, url: String, flags: &[String]) {
             .map(|(event, _)| event.to_owned())
             .collect()
     };
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let wait = flags
+        .iter()
+        .find_map(|flag| flag.strip_prefix("--wait="))
+        .map_or(20_000, |wait| wait.parse().unwrap());
+    let deadline = Instant::now() + Duration::from_millis(wait);
     servo_test.spin(|| {
         Instant::now() < deadline &&
             !events()
@@ -859,6 +902,10 @@ const TESTS: &[(&str, fn())] = &[
     (
         "test_no_store_response_removes_the_entry",
         test_no_store_response_removes_the_entry,
+    ),
+    (
+        "test_busy_page_is_encoded_after_the_idle_wait",
+        test_busy_page_is_encoded_after_the_idle_wait,
     ),
     (
         "test_entries_are_partitioned_by_top_level_site",

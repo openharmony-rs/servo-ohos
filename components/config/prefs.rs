@@ -283,6 +283,9 @@ pub struct Preferences {
     pub js_code_cache_enabled: bool,
     /// How long after a document's load event its scripts are encoded for the code cache.
     pub js_code_cache_encode_delay_ms: i64,
+    /// How long a document's scripts that are due to be encoded for the code cache wait at most
+    /// for a moment when the script thread has nothing else to do.
+    pub js_code_cache_encode_idle_wait_ms: i64,
     /// Read the code cache's entries on a thread of the cache, in parallel with the script's
     /// fetch, instead of on the script thread when it asks. With content processes this is always
     /// the case.
@@ -603,6 +606,7 @@ impl Preferences {
             js_baseline_jit_unsafe_eager_compilation_enabled: false,
             js_code_cache_enabled: true,
             js_code_cache_encode_delay_ms: 1000,
+            js_code_cache_encode_idle_wait_ms: 5000,
             js_code_cache_reader_thread: true,
             js_code_cache_local_schemes: String::new(),
             js_code_cache_size: 128 * 1024 * 1024,
