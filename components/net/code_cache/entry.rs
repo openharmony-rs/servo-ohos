@@ -18,6 +18,8 @@
 //! who can write to the cache directory, so it need not be a cryptographic digest, and a CRC is
 //! checked at memory speed for entries of tens of megabytes.
 
+use std::io::Read;
+
 use net_traits::code_cache::{CodeCacheKey, CodeCacheValidation};
 
 const MAGIC: &[u8; 4] = b"SVJC";
@@ -116,17 +118,37 @@ pub(crate) fn header_length(bytes: &[u8]) -> Option<usize> {
         .map(|end| end.next_multiple_of(4))
 }
 
-/// Checks a complete entry and returns its header and the range of its stencil.
-pub(crate) fn decode(bytes: &[u8]) -> Option<(EntryHeader, std::ops::Range<usize>)> {
-    let (header, stencil_start) = decode_header(bytes)?;
-    let stencil_end = stencil_start.checked_add(usize::try_from(header.stencil_length).ok()?)?;
-    if bytes.len() != stencil_end.checked_add(CHECKSUM_LENGTH)? {
+/// Reads a complete entry of `length` bytes from `file`, checks it, and returns its header and
+/// its stencil, which is read straight into a buffer of its own: stencils are tens of megabytes.
+pub(crate) fn read(file: &mut impl Read, length: u64) -> Option<(EntryHeader, Vec<u8>)> {
+    let mut head = vec![0; PREFIX_LENGTH];
+    file.read_exact(&mut head).ok()?;
+    let header_length = header_length(&head)?;
+    if header_length as u64 > length {
         return None;
     }
-    if crc32fast::hash(&bytes[..stencil_end]).to_le_bytes() != bytes[stencil_end..] {
+    head.resize(header_length, 0);
+    file.read_exact(&mut head[PREFIX_LENGTH..]).ok()?;
+    let (header, stencil_start) = decode_header(&head)?;
+    let stencil_length = usize::try_from(header.stencil_length).ok()?;
+    if length !=
+        (stencil_start as u64)
+            .checked_add(header.stencil_length)?
+            .checked_add(CHECKSUM_LENGTH as u64)?
+    {
         return None;
     }
-    Some((header, stencil_start..stencil_end))
+    let mut stencil = vec![0; stencil_length];
+    file.read_exact(&mut stencil).ok()?;
+    let mut checksum = [0; CHECKSUM_LENGTH];
+    file.read_exact(&mut checksum).ok()?;
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(&head);
+    hasher.update(&stencil);
+    if hasher.finalize().to_le_bytes() != checksum {
+        return None;
+    }
+    Some((header, stencil))
 }
 
 fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {

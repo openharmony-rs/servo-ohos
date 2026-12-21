@@ -578,15 +578,16 @@ impl Shared {
     }
 
     fn read_entry(&self, name: &str, site: &str, key: &CodeCacheKey) -> Option<CodeCacheEntry> {
-        let bytes = fs::read(self.dir.join(name)).ok()?;
-        let (header, stencil) = entry::decode(&bytes)?;
+        let mut file = File::open(self.dir.join(name)).ok()?;
+        let length = file.metadata().ok()?.len();
+        let (header, stencil) = entry::read(&mut file, length)?;
         if header.stamp != self.stamp || header.site != site || header.key != *key {
             return None;
         }
         Some(CodeCacheEntry {
             entry_id: header.entry_id,
             validation: header.validation,
-            stencil: GenericSharedMemory::from_bytes(&bytes[stencil]),
+            stencil: GenericSharedMemory::from_vec(stencil),
         })
     }
 
