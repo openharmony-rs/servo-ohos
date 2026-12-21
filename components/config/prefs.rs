@@ -603,7 +603,7 @@ impl Preferences {
             js_baseline_jit_unsafe_eager_compilation_enabled: false,
             js_code_cache_enabled: true,
             js_code_cache_encode_delay_ms: 1000,
-            js_code_cache_reader_thread: false,
+            js_code_cache_reader_thread: true,
             js_code_cache_local_schemes: String::new(),
             js_code_cache_size: 128 * 1024 * 1024,
             js_code_cache_testing_lookup_delay_ms: 0,
