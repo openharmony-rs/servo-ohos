@@ -2617,6 +2617,7 @@ impl Document {
                 debug!("About to dispatch load for {:?}", document.url());
                 window.dispatch_event_with_target_override(cx, &load_event);
                 document.schedule_code_cache_encode();
+                document.schedule_gc_after_load();
 
                 // Step 9.6. Invoke WebDriver BiDi load complete with the Document's browsing context,
                 // and a new WebDriver BiDi navigation status whose id is the Document object's during-loading navigation ID
@@ -5622,6 +5623,19 @@ impl Document {
         if self.ready_state.get() == DocumentReadyState::Complete {
             self.schedule_code_cache_encode();
         }
+    }
+
+    /// Schedules a hint to the JavaScript engine to collect garbage a while after the load event,
+    /// when the page has built its heap: engines may defer collections while it grows.
+    pub(crate) fn schedule_gc_after_load(&self) {
+        let delay = pref!(js_mem_gc_after_load_delay_ms);
+        if delay < 0 {
+            return;
+        }
+        self.window.as_global_scope().schedule_callback(
+            OneshotTimerCallback::GarbageCollectionDue,
+            Duration::from_millis(delay as u64),
+        );
     }
 
     /// Schedules the encoding of the scripts waiting for the bytecode cache, after the load event.

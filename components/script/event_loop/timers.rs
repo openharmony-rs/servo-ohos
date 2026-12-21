@@ -218,6 +218,8 @@ pub(crate) enum OneshotTimerCallback {
     WebFontLoadsDue,
     /// Encode the scripts waiting for the bytecode cache, see `Document::schedule_code_cache_encode`.
     CodeCacheEncodeDue,
+    /// Hint to the JavaScript engine that the page has loaded, see `Document::schedule_gc_after_load`.
+    GarbageCollectionDue,
     /// <https://html.spec.whatwg.org/multipage/#run-steps-after-a-timeout>
     RunStepsAfterTimeout {
         /// Step 1. timerKey
@@ -248,6 +250,7 @@ impl OneshotTimerCallback {
             OneshotTimerCallback::CodeCacheEncodeDue => {
                 global.as_window().Document().encode_for_code_cache(cx)
             },
+            OneshotTimerCallback::GarbageCollectionDue => global.as_window().maybe_gc(cx),
             OneshotTimerCallback::RunStepsAfterTimeout { completion, .. } => {
                 // <https://html.spec.whatwg.org/multipage/#run-steps-after-a-timeout>
                 // Step 4.4 Perform completionSteps.

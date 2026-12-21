@@ -297,6 +297,9 @@ pub struct Preferences {
     pub js_code_cache_write_on_second_use: bool,
     pub js_ion_enabled: bool,
     pub js_ion_unsafe_eager_compilation_enabled: bool,
+    /// The delay after a document's load event before a hint to the JavaScript engine that now is a
+    /// good time to collect garbage (`JS_MaybeGC`); negative values disable it.
+    pub js_mem_gc_after_load_delay_ms: i64,
     pub js_mem_gc_compacting_enabled: bool,
     pub js_mem_gc_empty_chunk_count_min: i64,
     pub js_mem_gc_high_frequency_heap_growth_max: i64,
@@ -606,6 +609,7 @@ impl Preferences {
             js_ion_unsafe_eager_compilation_enabled: false,
             // The layout system currently does not work with compacting GC, so it is disabled by default.
             // See https://github.com/servo/servo/issues/47577
+            js_mem_gc_after_load_delay_ms: 4000,
             js_mem_gc_compacting_enabled: false,
             js_mem_gc_empty_chunk_count_min: 1,
             js_mem_gc_high_frequency_heap_growth_max: 300,
