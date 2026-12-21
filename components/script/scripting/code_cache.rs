@@ -20,15 +20,17 @@ use std::ptr;
 use std::time::{Duration, Instant};
 
 use aws_lc_rs::digest::{Context, SHA256, digest};
+use embedder_traits::ScriptToEmbedderChan;
 use encoding_rs::{Encoding, UTF_8};
 use js::context::JSContext;
 use js::gc::Handle;
-use js::glue::{DecodeStencil_C, EncodeStencil_C, FreeTranscodeBuffer};
+use js::glue::{DecodeStencil_C, EncodeStencil_C, EncodeStencilOffThread_C, FreeTranscodeBuffer};
 use js::jsapi::JS::{CollectDelazificationsResult, TranscodeResult};
 use js::jsapi::{
     AbortCollectingDelazifications, AbortCollectingDelazifications1, Heap, InstantiateOptions,
     IsStencilCacheable, JSObject, JSScript, JSTracer, SetProcessBuildIdOp, already_AddRefed,
 };
+use js::offthread::FrontendContext;
 use js::rust::wrappers2::{
     CompileGlobalScriptToStencil, CompileModuleScriptToStencil, InstantiateGlobalStencil,
     InstantiateModuleStencil, JS_ClearPendingException, StartCollectingDelazifications,
@@ -46,6 +48,7 @@ use net_traits::pub_domains::Site;
 use script_bindings::js::JS_IsExceptionPending;
 use script_bindings::trace::RootedTraceableBox;
 use servo_base::generic_channel::{self, GenericReceiver, GenericSharedMemory, TryReceiveError};
+use servo_base::id::WebViewId;
 use servo_config::pref;
 use servo_url::ServoUrl;
 
@@ -625,9 +628,22 @@ fn register_for_encoding(
     true
 }
 
-/// Ends the collection of each script's functions and hands the stencils to the cache.
+/// A stencil to encode and store, away from the script thread.
+struct EncodeJob {
+    stencil: Stencil,
+    client: CodeCacheClient,
+    key: CodeCacheKey,
+    validation: CodeCacheValidation,
+    produce: Produce,
+}
+
+/// Ends the collection of each script's functions and hands the stencils to a thread that encodes
+/// them and gives them to the cache: encoding copies stencils of tens of megabytes, which must not
+/// hold up the page.
 #[expect(unsafe_code)]
-pub(crate) fn encode(cx: &mut JSContext, global: &GlobalScope, pending: &[PendingEncode]) {
+pub(crate) fn encode(global: &GlobalScope, pending: &mut [PendingEncode]) {
+    let tracer = Tracer::new(global);
+    let mut jobs = Vec::new();
     for pending in pending {
         match &pending.record {
             CollectedRecord::Script(script) => unsafe {
@@ -650,36 +666,73 @@ pub(crate) fn encode(cx: &mut JSContext, global: &GlobalScope, pending: &[Pendin
                     max_size,
                 },
                 _ => {
-                    trace_filename(global, "diskcache:giveup", &target.key.filename);
+                    tracer.trace("diskcache:giveup", &target.key.filename);
                     continue;
                 },
             },
         };
-        let mut data = ptr::null_mut();
-        let mut length = 0;
-        let result =
-            unsafe { EncodeStencil_C(cx.raw_cx(), *pending.stencil, &mut data, &mut length) };
-        if result != TranscodeResult::Ok {
-            clear_cache_exception(cx);
-            trace_filename(global, "diskcache:failed", &target.key.filename);
-            continue;
-        }
-        if length as u64 > produce.max_size {
-            unsafe { FreeTranscodeBuffer(data, length) };
-            trace_filename(global, "diskcache:toolarge", &target.key.filename);
-            continue;
-        }
-        // SAFETY: on success, `data` points to `length` bytes that we own until freed.
-        let stencil =
-            GenericSharedMemory::from_bytes(unsafe { std::slice::from_raw_parts(data, length) });
-        unsafe { FreeTranscodeBuffer(data, length) };
-        let _ = target.client.send(CodeCacheRequest::Store {
+        jobs.push(EncodeJob {
+            stencil: std::mem::replace(&mut pending.stencil, null_stencil()),
+            client: target.client.clone(),
             key: target.key.clone(),
             validation: target.validation.clone(),
-            stencil,
-            generation: produce.generation,
+            produce,
         });
-        trace_filename(global, "diskcache:encoded", &target.key.filename);
+    }
+    if jobs.is_empty() {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("CodeCacheEncode".to_owned())
+        .spawn(move || {
+            let frontend_context = FrontendContext::new();
+            for job in jobs {
+                encode_job(&frontend_context, job, &tracer);
+            }
+        });
+    if let Err(error) = spawned {
+        debug!("could not start encoding for the code cache: {error}");
+    }
+}
+
+#[expect(unsafe_code)]
+fn encode_job(frontend_context: &FrontendContext, job: EncodeJob, tracer: &Tracer) {
+    let mut data = ptr::null_mut();
+    let mut length = 0;
+    let result = unsafe {
+        EncodeStencilOffThread_C(**frontend_context, *job.stencil, &mut data, &mut length)
+    };
+    if result != TranscodeResult::Ok {
+        tracer.trace("diskcache:failed", &job.key.filename);
+        return;
+    }
+    if length as u64 > job.produce.max_size {
+        unsafe { FreeTranscodeBuffer(data, length) };
+        tracer.trace("diskcache:toolarge", &job.key.filename);
+        return;
+    }
+    // SAFETY: on success, `data` points to `length` bytes that we own until freed.
+    let stencil =
+        GenericSharedMemory::from_bytes(unsafe { std::slice::from_raw_parts(data, length) });
+    unsafe { FreeTranscodeBuffer(data, length) };
+    let filename = job.key.filename.clone();
+    let _ = job.client.send(CodeCacheRequest::Store {
+        key: job.key,
+        validation: job.validation,
+        stencil,
+        generation: job.produce.generation,
+    });
+    tracer.trace("diskcache:encoded", &filename);
+}
+
+/// A stencil that holds nothing, left behind by a stencil that was moved out.
+#[expect(unsafe_code)]
+fn null_stencil() -> Stencil {
+    unsafe {
+        Stencil::from_raw(already_AddRefed {
+            _phantom_0: Default::default(),
+            mRawPtr: ptr::null_mut(),
+        })
     }
 }
 
@@ -876,12 +929,30 @@ fn trace(global: &GlobalScope, event: &str, url: &ServoUrl) {
 /// Reports a cache decision, as a console message if `js_code_cache_trace` is set, for tests. The
 /// message is at info level: release builds of servoshell compile out debug logging.
 fn trace_filename(global: &GlobalScope, event: &str, filename: &str) {
-    debug!("code cache: {event} {filename}");
-    if pref!(js_code_cache_trace) {
-        global.send_to_embedder(embedder_traits::EmbedderMsg::ShowConsoleApiMessage(
-            global.webview_id(),
-            embedder_traits::ConsoleLogLevel::Info,
-            format!("code-cache event:{event} url:{filename}"),
-        ));
+    Tracer::new(global).trace(event, filename);
+}
+
+/// Reports cache decisions as [`trace_filename`] does, from any thread.
+struct Tracer(Option<(ScriptToEmbedderChan, Option<WebViewId>)>);
+
+impl Tracer {
+    fn new(global: &GlobalScope) -> Tracer {
+        Tracer(pref!(js_code_cache_trace).then(|| {
+            (
+                global.script_to_embedder_chan().clone(),
+                global.webview_id(),
+            )
+        }))
+    }
+
+    fn trace(&self, event: &str, filename: &str) {
+        debug!("code cache: {event} {filename}");
+        if let Some((chan, webview_id)) = &self.0 {
+            let _ = chan.send(embedder_traits::EmbedderMsg::ShowConsoleApiMessage(
+                *webview_id,
+                embedder_traits::ConsoleLogLevel::Info,
+                format!("code-cache event:{event} url:{filename}"),
+            ));
+        }
     }
 }

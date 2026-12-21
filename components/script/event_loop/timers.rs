@@ -248,7 +248,7 @@ impl OneshotTimerCallback {
                 global.as_window().apply_pending_web_font_loads(cx)
             },
             OneshotTimerCallback::CodeCacheEncodeDue => {
-                global.as_window().Document().encode_for_code_cache(cx)
+                global.as_window().Document().encode_for_code_cache()
             },
             OneshotTimerCallback::GarbageCollectionDue => global.as_window().maybe_gc(cx),
             OneshotTimerCallback::RunStepsAfterTimeout { completion, .. } => {

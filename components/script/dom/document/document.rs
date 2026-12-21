@@ -2453,7 +2453,7 @@ impl Document {
         }
 
         // The scripts waiting for the bytecode cache would otherwise be lost.
-        self.encode_for_code_cache(cx);
+        self.encode_for_code_cache();
 
         // TODO: Step 1, increase the event loop's termination nesting level by 1.
         // Step 2
@@ -5651,15 +5651,14 @@ impl Document {
     }
 
     /// Encodes the scripts waiting for the bytecode cache and hands them to the cache.
-    pub(crate) fn encode_for_code_cache(&self, cx: &mut JSContext) {
+    pub(crate) fn encode_for_code_cache(&self) {
         self.code_cache_encode_scheduled.set(false);
         if self.code_cache_pending.borrow().is_empty() {
             return;
         }
         code_cache::encode(
-            cx,
             self.window.as_global_scope(),
-            &self.code_cache_pending.borrow(),
+            &mut self.code_cache_pending.borrow_mut(),
         );
         self.code_cache_pending.borrow_mut().clear();
     }
