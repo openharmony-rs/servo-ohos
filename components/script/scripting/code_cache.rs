@@ -16,6 +16,7 @@
 
 use std::borrow::Cow;
 use std::ffi::CStr;
+use std::marker::PhantomData;
 use std::ptr;
 use std::time::{Duration, Instant};
 
@@ -393,20 +394,20 @@ fn obtain_record(
             lookup: CodeCacheLookup::Hit(entry),
         }) => {
             let entry_id = entry.entry_id;
-            let decoded = decode_entry(cx, compile_options, &entry, &validation, source);
-            let reason = match decoded {
-                Ok(stencil) => {
+            let reason = match decode_entry(cx, compile_options, &entry, &validation, source) {
+                Ok(decoded) => {
+                    let stencil = *decoded.stencil;
                     let options = instantiate_options(compile_options);
                     let obtained = match kind {
                         Kind::Classic => {
                             rooted!(&in(cx) let script = unsafe {
-                                InstantiateGlobalStencil(cx, &options, *stencil, ptr::null_mut())
+                                InstantiateGlobalStencil(cx, &options, stencil, ptr::null_mut())
                             });
                             (!script.is_null()).then(|| Obtained::Script(script.get()))
                         },
                         Kind::Module => {
                             rooted!(&in(cx) let module = unsafe {
-                                InstantiateModuleStencil(cx, &options, *stencil, ptr::null_mut())
+                                InstantiateModuleStencil(cx, &options, stencil, ptr::null_mut())
                             });
                             (!module.is_null()).then(|| Obtained::Module(module.get()))
                         },
@@ -535,54 +536,63 @@ fn obtain_record(
     obtained
 }
 
+/// A stencil decoded from a cache entry, which may read the entry's bytes until it is released.
+struct DecodedStencil<'entry> {
+    stencil: Stencil,
+    entry: PhantomData<&'entry CodeCacheEntry>,
+}
+
 /// Decodes `entry` if it was stored for exactly this script, whose text is `source`.
 #[expect(unsafe_code)]
-fn decode_entry(
+fn decode_entry<'entry>(
     cx: &mut JSContext,
     compile_options: &CompileOptionsWrapper,
-    entry: &CodeCacheEntry,
+    entry: &'entry CodeCacheEntry,
     validation: &CodeCacheValidation,
     #[cfg_attr(not(feature = "js-quickjs"), expect(unused_variables))] source: &str,
-) -> Result<Stencil, &'static str> {
+) -> Result<DecodedStencil<'entry>, &'static str> {
     if entry.validation != *validation {
         return Err("mismatch");
     }
-    // The decoder requires 4-byte alignment. Shared memory is page aligned, and allocations of
-    // this size are aligned in practice; anything else is copied.
-    let copy = (entry.stencil.as_ptr().align_offset(4) != 0).then(|| {
-        let mut words = vec![0u32; entry.stencil.len().div_ceil(4)];
-        // SAFETY: `words` has room for the stencil's bytes, and the two do not overlap.
-        unsafe {
-            ptr::copy_nonoverlapping(
-                entry.stencil.as_ptr(),
-                words.as_mut_ptr() as *mut u8,
-                entry.stencil.len(),
-            )
-        };
-        words
-    });
-    let data = copy
-        .as_ref()
-        .map_or(entry.stencil.as_ptr(), |words| words.as_ptr() as *const u8);
     let mut raw_stencil = ptr::null_mut();
     #[cfg(not(feature = "js-quickjs"))]
-    let result = unsafe {
-        DecodeStencil_C(
-            cx.raw_cx(),
-            compile_options.ptr,
-            data,
-            entry.stencil.len(),
-            &mut raw_stencil,
-        )
+    let result = {
+        // The decoder requires 4-byte alignment. Shared memory is page aligned, and allocations
+        // of this size are aligned in practice; anything else is copied.
+        let copy = (entry.stencil.as_ptr().align_offset(4) != 0).then(|| {
+            let mut words = vec![0u32; entry.stencil.len().div_ceil(4)];
+            // SAFETY: `words` has room for the stencil's bytes, and the two do not overlap.
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    entry.stencil.as_ptr(),
+                    words.as_mut_ptr() as *mut u8,
+                    entry.stencil.len(),
+                )
+            };
+            words
+        });
+        let data = copy
+            .as_ref()
+            .map_or(entry.stencil.as_ptr(), |words| words.as_ptr() as *const u8);
+        unsafe {
+            DecodeStencil_C(
+                cx.raw_cx(),
+                compile_options.ptr,
+                data,
+                entry.stencil.len(),
+                &mut raw_stencil,
+            )
+        }
     };
+    // QuickJS reads unaligned bytecode, from the entry itself: the returned stencil borrows it.
     #[cfg(feature = "js-quickjs")]
     let result = unsafe {
-        js::quickjs::decode_stencil_with_source(
+        js::quickjs::decode_stencil_borrowing(
             cx.raw_cx(),
             compile_options.ptr,
-            data,
+            entry.stencil.as_ptr(),
             entry.stencil.len(),
-            source,
+            Some(source),
             &mut raw_stencil,
         )
     };
@@ -594,11 +604,14 @@ fn decode_entry(
             "decode"
         });
     }
-    Ok(unsafe {
-        Stencil::from_raw(already_AddRefed {
-            _phantom_0: Default::default(),
-            mRawPtr: raw_stencil,
-        })
+    Ok(DecodedStencil {
+        stencil: unsafe {
+            Stencil::from_raw(already_AddRefed {
+                _phantom_0: Default::default(),
+                mRawPtr: raw_stencil,
+            })
+        },
+        entry: PhantomData,
     })
 }
 
