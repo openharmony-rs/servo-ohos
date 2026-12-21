@@ -601,6 +601,8 @@ impl Runtime {
         } else {
             RustRuntime::new(current_js_engine_handle())
         };
+        #[cfg(feature = "js-quickjs")]
+        apply_native_kernels_pref(&runtime);
         let cx = runtime.cx();
 
         let have_event_loop_sender = script_event_loop_sender.is_some();
@@ -1041,6 +1043,18 @@ static SPIDERMONKEY_BUILD_ID: LazyLock<String> =
 pub(crate) unsafe extern "C" fn servo_build_id(build_id: *mut BuildIdCharVector) -> bool {
     let servo_id = SPIDERMONKEY_BUILD_ID.as_bytes();
     unsafe { SetBuildId(build_id, servo_id.as_ptr().cast(), servo_id.len()) }
+}
+
+/// Turns on QuickJS's native kernels in `runtime` if `js_native_kernels_enabled` is set. The
+/// engine recognizes their functions when it compiles them, so this must come before any script.
+#[cfg(feature = "js-quickjs")]
+#[expect(unsafe_code)]
+pub(crate) fn apply_native_kernels_pref(runtime: &RustRuntime) {
+    if !pref!(js_native_kernels_enabled) {
+        return;
+    }
+    // SAFETY: `runtime` is this thread's live runtime.
+    unsafe { js::quickjs::set_native_kernels(runtime.cx_no_gc().raw_cx_no_gc(), true) };
 }
 
 #[expect(unsafe_code)]

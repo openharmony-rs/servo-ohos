@@ -829,6 +829,8 @@ pub fn prime_code_cache(
     client_for: impl Fn(&str) -> Option<CodeCacheClient>,
 ) -> Vec<(ServoUrl, PrimeOutcome)> {
     let mut runtime = js::rust::Runtime::new(current_js_engine_handle());
+    #[cfg(feature = "js-quickjs")]
+    crate::runtime::script_runtime::apply_native_kernels_pref(&runtime);
     // Encoding asks for the build id, whose op script threads set when they start.
     unsafe { SetProcessBuildIdOp(Some(servo_build_id)) };
     let cx = runtime.cx();
@@ -975,6 +977,10 @@ fn options_fingerprint(
     input.extend_from_slice(&line_number.to_le_bytes());
     input.extend_from_slice(introduction_type.map_or(&b""[..], CStr::to_bytes));
     input.push(pref!(js_asmjs_enabled) as u8);
+    // QuickJS puts its native kernels into the bytecode when it compiles with them: an entry
+    // compiled without them would never use them.
+    #[cfg(feature = "js-quickjs")]
+    input.push(pref!(js_native_kernels_enabled) as u8);
     let hash = digest(&SHA256, &input);
     u64::from_le_bytes(hash.as_ref()[..8].try_into().unwrap())
 }

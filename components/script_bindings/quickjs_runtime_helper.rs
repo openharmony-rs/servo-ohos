@@ -19,6 +19,7 @@
 //! runtime.obj_size();          // bytes those objects occupy (the JSObject itself, 64B each)
 //! runtime.memory_usage();      // [objCount, objSize, domStubCount, domStubSize] in one heap walk
 //! runtime.memory_stats();      // append JSObject/property/DOM-stub sizes + pool count/size to a CSV
+//! runtime.native_kernel_runs(); // times a native kernel ran instead of the bytecode on this thread
 //! ```
 //!
 //! The materialization functions require the `materialize_stats` Cargo feature.
@@ -155,6 +156,17 @@ unsafe extern "C" fn obj_count(_cx: *mut RawJSContext, argc: u32, vp: *mut JSVal
     let args = unsafe { CallArgs::from_vp(vp, argc) };
     let (count, _) = js::quickjs::obj_usage();
     args.rval().set(count_value(count as u64));
+    true
+}
+
+/// How many times a native kernel ran instead of the bytecode in this script thread's runtime.
+#[expect(unsafe_code)]
+unsafe extern "C" fn native_kernel_runs(cx: *mut RawJSContext, argc: u32, vp: *mut JSVal) -> bool {
+    // SAFETY: We are in a JS hook, and `vp`/`argc` describe its arguments; `cx` is this thread's
+    // live context.
+    let args = unsafe { CallArgs::from_vp(vp, argc) };
+    let runs = unsafe { js::quickjs::native_kernel_runs(cx) };
+    args.rval().set(count_value(runs));
     true
 }
 
@@ -330,6 +342,7 @@ pub fn init_runtime_helper(cx: &mut JSContext, global: HandleObject) {
         define_method(cx, runtime, c"obj_size", obj_size);
         define_method(cx, runtime, c"memory_usage", memory_usage);
         define_method(cx, runtime, c"memory_stats", memory_stats);
+        define_method(cx, runtime, c"native_kernel_runs", native_kernel_runs);
         define_method(cx, runtime, c"materialize_count", materialize_count);
         define_method(cx, runtime, c"materialize_calls", materialize_calls);
         define_method(

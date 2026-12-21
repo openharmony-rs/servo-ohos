@@ -328,6 +328,10 @@ pub struct Preferences {
     pub js_mem_gc_zeal_frequency: i64,
     pub js_mem_gc_zeal_level: i64,
     pub js_mem_max: i64,
+    /// QuickJS only: run native code in place of the few library functions the engine recognizes
+    /// by their bytecode (the SHA-256 block function of `@noble/hashes`). When off, the engine's
+    /// default applies.
+    pub js_native_kernels_enabled: bool,
     pub js_native_regex_enabled: bool,
     pub js_offthread_compilation_enabled: bool,
     pub js_timers_minimum_duration: i64,
@@ -635,6 +639,7 @@ impl Preferences {
             js_mem_gc_zeal_frequency: 100,
             js_mem_gc_zeal_level: 0,
             js_mem_max: -1,
+            js_native_kernels_enabled: false,
             js_native_regex_enabled: true,
             js_offthread_compilation_enabled: true,
             js_timers_minimum_duration: 1000,

@@ -51,6 +51,105 @@ const FINAL_EVENTS: &[&str] = &[
 /// The function of [`script`] that computes its result.
 const ANSWER: &str = "function answer() { return helper20(helper1(21)) - 1; }";
 
+/// SHA-256 of "abc", computed with the block function of `@noble/hashes` (MIT, Paul Miller),
+/// whose shape QuickJS recognizes and can run natively (`js_native_kernels_enabled`). The result
+/// is the digest; four hashers run the function once each.
+const SHA_SCRIPT: &str = "(function () {
+  'use strict';
+  function rotr(word, shift) {
+    return (word << (32 - shift)) | (word >>> shift);
+  }
+  function Chi(a, b, c) {
+    return (a & b) ^ (~a & c);
+  }
+  function Maj(a, b, c) {
+    return (a & b) ^ (a & c) ^ (b & c);
+  }
+  const SHA256_K = Uint32Array.from([
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+  ]);
+  const SHA256_W = new Uint32Array(64);
+  class SHA256 {
+    A = 0x6a09e667 | 0;
+    B = 0xbb67ae85 | 0;
+    C = 0x3c6ef372 | 0;
+    D = 0xa54ff53a | 0;
+    E = 0x510e527f | 0;
+    F = 0x9b05688c | 0;
+    G = 0x1f83d9ab | 0;
+    H = 0x5be0cd19 | 0;
+    get() {
+      const { A, B, C, D, E, F, G, H } = this;
+      return [A, B, C, D, E, F, G, H];
+    }
+    set(A, B, C, D, E, F, G, H) {
+      this.A = A | 0;
+      this.B = B | 0;
+      this.C = C | 0;
+      this.D = D | 0;
+      this.E = E | 0;
+      this.F = F | 0;
+      this.G = G | 0;
+      this.H = H | 0;
+    }
+    process(view, offset) {
+      for (let i = 0; i < 16; i++, offset += 4) SHA256_W[i] = view.getUint32(offset, false);
+      for (let i = 16; i < 64; i++) {
+        const W15 = SHA256_W[i - 15];
+        const W2 = SHA256_W[i - 2];
+        const s0 = rotr(W15, 7) ^ rotr(W15, 18) ^ (W15 >>> 3);
+        const s1 = rotr(W2, 17) ^ rotr(W2, 19) ^ (W2 >>> 10);
+        SHA256_W[i] = (s1 + SHA256_W[i - 7] + s0 + SHA256_W[i - 16]) | 0;
+      }
+      let { A, B, C, D, E, F, G, H } = this;
+      for (let i = 0; i < 64; i++) {
+        const sigma1 = rotr(E, 6) ^ rotr(E, 11) ^ rotr(E, 25);
+        const T1 = (H + sigma1 + Chi(E, F, G) + SHA256_K[i] + SHA256_W[i]) | 0;
+        const sigma0 = rotr(A, 2) ^ rotr(A, 13) ^ rotr(A, 22);
+        const T2 = (sigma0 + Maj(A, B, C)) | 0;
+        H = G;
+        G = F;
+        F = E;
+        E = (D + T1) | 0;
+        D = C;
+        C = B;
+        B = A;
+        A = (T1 + T2) | 0;
+      }
+      A = (A + this.A) | 0;
+      B = (B + this.B) | 0;
+      C = (C + this.C) | 0;
+      D = (D + this.D) | 0;
+      E = (E + this.E) | 0;
+      F = (F + this.F) | 0;
+      G = (G + this.G) | 0;
+      H = (H + this.H) | 0;
+      this.set(A, B, C, D, E, F, G, H);
+    }
+  }
+  const block = new Uint8Array(64);
+  block.set([0x61, 0x62, 0x63, 0x80]);
+  block[63] = 24;
+  const digests = [];
+  for (let i = 0; i < 4; i++) {
+    const hasher = new SHA256();
+    hasher.process(new DataView(block.buffer), 0);
+    digests.push(hasher.get().map((v) => (v >>> 0).toString(16).padStart(8, '0')).join(''));
+  }
+  window.result = digests.every((d) => d === digests[0]) ? digests[0] : digests.join(',');
+})();
+";
+
+/// What [`SHA_SCRIPT`] computes.
+const SHA_ABC: &str = "\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\"";
+
 /// A script larger than the cache's minimum, whose result depends on `version`. Versions of
 /// the same length give scripts of the same length.
 fn script(version: &str) -> String {
@@ -130,6 +229,16 @@ impl TestServer {
                         "text/html",
                         "<!doctype html><script src='/module/lib.js'></script>".to_owned(),
                     ),
+                    "/sha.js" | "/module/sha.js" => ("text/javascript", SHA_SCRIPT.to_owned()),
+                    "/sha" => (
+                        "text/html",
+                        "<!doctype html><script src='/sha.js'></script>".to_owned(),
+                    ),
+                    "/sha-module" => (
+                        "text/html",
+                        "<!doctype html><script type=module src='/module/sha.js'></script>"
+                            .to_owned(),
+                    ),
                     // A message to itself on every message: its event loop always has a task.
                     "/busy" => (
                         "text/html",
@@ -193,6 +302,8 @@ struct PhaseOutput {
     entries: Vec<Entry>,
     /// What priming the cache did, with `--prime`.
     primed: Vec<String>,
+    /// How many times a native kernel ran in the page's runtime, with `--kernel-runs`.
+    kernel_runs: Option<u64>,
 }
 
 /// Runs a phase in a child process: loads `url` with the profile in `dir`. `flags` are
@@ -201,9 +312,11 @@ struct PhaseOutput {
 /// `--reader-thread` (read entries on a thread of the cache), `--lookup-delay=<ms>` (delay that
 /// thread's answers to lookups), `--cache-size=<bytes>`, `--prime=<version>` (prime the cache
 /// with `lib.js` next to `url` before the load, with the body of that version of the script, or
-/// read from disk for `file`), `--idle-wait=<ms>` (how long encoding waits for the script thread
-/// to be idle at most) and `--wait=<ms>` (how long the phase waits for the cache's decision,
-/// 20 s by default).
+/// read from disk for `file`; `sha` primes `sha.js` with [`SHA_SCRIPT`]), `--idle-wait=<ms>` (how
+/// long encoding waits for the script thread to be idle at most), `--wait=<ms>` (how long the
+/// phase waits for the cache's decision, 20 s by default), `--native-kernels` (set
+/// `js_native_kernels_enabled`) and `--kernel-runs` (report how often a native kernel ran, through
+/// the QuickJS test helper).
 fn run_phase(dir: &Path, url: &str, flags: &[&str]) -> PhaseOutput {
     let output = Command::new(env::current_exe().unwrap())
         .arg(PHASE)
@@ -225,6 +338,7 @@ fn run_phase(dir: &Path, url: &str, flags: &[&str]) -> PhaseOutput {
         source: String::new(),
         entries: Vec::new(),
         primed: Vec::new(),
+        kernel_runs: None,
     };
     for line in stdout.lines() {
         let Some(line) = line.strip_prefix(OUTPUT) else {
@@ -242,6 +356,7 @@ fn run_phase(dir: &Path, url: &str, flags: &[&str]) -> PhaseOutput {
                 uses: uses.parse().unwrap(),
             }),
             ["prime", outcome] => phase.primed.push(outcome.to_owned()),
+            ["kernel_runs", runs] => phase.kernel_runs = Some(runs.parse().unwrap()),
             _ => panic!("unexpected phase output {line:?}"),
         }
     }
@@ -655,6 +770,80 @@ fn test_no_store_response_removes_the_entry() {
     server.server.close();
 }
 
+/// QuickJS puts its native kernels into the bytecode when it compiles with them, so an entry
+/// written with `js_native_kernels_enabled` set is not used with it unset, nor the reverse: the
+/// load compiles the script and replaces the entry. Every load runs the script as compiling it
+/// would. SpiderMonkey ignores the pref and uses the entry.
+fn test_native_kernels_pref_replaces_the_entry() {
+    let server = TestServer::start();
+    let profile = tempfile::tempdir().unwrap();
+    let url = server.url.as_str();
+    let replaced = [
+        "load:fallback reason=mismatch",
+        "load:source",
+        "diskcache:register",
+        "diskcache:encoded",
+    ];
+
+    assert_stored(&run_phase(profile.path(), url, &[]), "\"v1:41\"");
+    for flags in [&["--native-kernels"][..], &[]] {
+        let switched = run_phase(profile.path(), url, flags);
+        assert_eq!(switched.result, "\"v1:41\"", "{switched:?}");
+        assert_eq!(switched.source, ANSWER, "{switched:?}");
+        if cfg!(feature = "js-quickjs") {
+            assert_eq!(switched.events, replaced, "{switched:?}");
+            assert_eq!(switched.entries.len(), 1, "{switched:?}");
+            assert_eq!(switched.entries[0].uses, 0, "{switched:?}");
+            assert_used(&run_phase(profile.path(), url, flags), "\"v1:41\"");
+        } else {
+            assert_used(&switched, "\"v1:41\"");
+        }
+    }
+    server.server.close();
+}
+
+/// With `js_native_kernels_enabled`, QuickJS runs the block function of [`SHA_SCRIPT`] natively,
+/// in a classic and in a module script, whether compiled for the page, read from the cache or
+/// primed; without it, never. The digest is the same either way.
+fn test_native_kernels_run_with_the_pref() {
+    if !cfg!(feature = "js-quickjs") {
+        return;
+    }
+    let server = TestServer::start();
+    let classic = server.url_on_host("localhost", "/sha");
+    let module = server.url_on_host("localhost", "/sha-module");
+    let runs = |phase: &PhaseOutput| {
+        assert_eq!(phase.result, SHA_ABC, "{phase:?}");
+        phase.kernel_runs.unwrap()
+    };
+
+    for url in [&classic, &module] {
+        for (flags, kernels) in [
+            (&["--kernel-runs"][..], false),
+            (&["--kernel-runs", "--native-kernels"][..], true),
+        ] {
+            let profile = tempfile::tempdir().unwrap();
+            let cold = run_phase(profile.path(), url, flags);
+            assert_eq!(cold.events, STORED, "{cold:?}");
+            assert_eq!(runs(&cold) > 0, kernels, "{url} {cold:?}");
+            let warm = run_phase(profile.path(), url, flags);
+            assert_eq!(warm.events, USED, "{warm:?}");
+            assert_eq!(runs(&warm) > 0, kernels, "{url} {warm:?}");
+        }
+    }
+
+    let profile = tempfile::tempdir().unwrap();
+    let primed = run_phase(
+        profile.path(),
+        &classic,
+        &["--kernel-runs", "--native-kernels", "--prime=sha"],
+    );
+    assert!(primed.primed[0].starts_with("Stored"), "{primed:?}");
+    assert_eq!(primed.events, USED, "{primed:?}");
+    assert!(runs(&primed) > 0, "{primed:?}");
+    server.server.close();
+}
+
 /// Encoding waits for the script thread to be idle, but a page that never lets it be idle still
 /// gets its scripts encoded once they have waited for `js_code_cache_encode_idle_wait_ms`.
 fn test_busy_page_is_encoded_after_the_idle_wait() {
@@ -729,6 +918,8 @@ fn phase(dir: PathBuf, url: String, flags: &[String]) {
         {
             preferences.js_code_cache_encode_idle_wait_ms = wait.parse().unwrap();
         }
+        preferences.js_native_kernels_enabled = flag("--native-kernels");
+        preferences.dom_testutils_enabled = flag("--kernel-runs");
         builder.opts(opts).preferences(preferences)
     });
     // After Servo is built: the host table reads its options.
@@ -743,9 +934,14 @@ fn phase(dir: PathBuf, url: String, flags: &[String]) {
         servo_test.servo().network_manager().clear_cache();
     }
     if let Some(version) = flags.iter().find_map(|flag| flag.strip_prefix("--prime=")) {
+        let (name, body) = match version {
+            "file" => ("lib.js", None),
+            "sha" => ("sha.js", Some(SHA_SCRIPT.as_bytes().to_vec())),
+            version => ("lib.js", Some(script(version).into_bytes())),
+        };
         let script = CodeCachePrimeScript {
-            url: url::Url::parse(&url).unwrap().join("lib.js").unwrap(),
-            body: (version != "file").then(|| script(version).into_bytes()),
+            url: url::Url::parse(&url).unwrap().join(name).unwrap(),
+            body,
         };
         let primed = Arc::new(Mutex::new(None));
         let primed_clone = primed.clone();
@@ -775,6 +971,12 @@ fn phase(dir: PathBuf, url: String, flags: &[String]) {
         other => format!("{other:?}"),
     };
     println!("{OUTPUT}\tsource\t{source}");
+    if flag("--kernel-runs") {
+        match evaluate_javascript(&servo_test, webview.clone(), "runtime.native_kernel_runs()") {
+            Ok(JSValue::Number(runs)) => println!("{OUTPUT}\tkernel_runs\t{runs}"),
+            other => panic!("no kernel run count: {other:?}"),
+        }
+    }
 
     let events = || -> Vec<String> {
         delegate
@@ -783,7 +985,7 @@ fn phase(dir: PathBuf, url: String, flags: &[String]) {
             .iter()
             .filter_map(|(_, message)| message.strip_prefix("code-cache event:"))
             .filter_map(|message| message.rsplit_once(" url:"))
-            .filter(|(_, url)| url.ends_with("/lib.js"))
+            .filter(|(_, url)| url.ends_with("/lib.js") || url.ends_with("/sha.js"))
             .map(|(event, _)| event.to_owned())
             .collect()
     };
@@ -902,6 +1104,14 @@ const TESTS: &[(&str, fn())] = &[
     (
         "test_no_store_response_removes_the_entry",
         test_no_store_response_removes_the_entry,
+    ),
+    (
+        "test_native_kernels_pref_replaces_the_entry",
+        test_native_kernels_pref_replaces_the_entry,
+    ),
+    (
+        "test_native_kernels_run_with_the_pref",
+        test_native_kernels_run_with_the_pref,
     ),
     (
         "test_busy_page_is_encoded_after_the_idle_wait",
