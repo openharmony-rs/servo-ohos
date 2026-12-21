@@ -72,14 +72,12 @@ pub struct Limits {
 }
 
 impl Limits {
-    /// The limits for a total budget: an entry may take half of it, and the entry count is
-    /// capped because OpenHarmony meters files per app. Chromium's disk cache allows an eighth,
-    /// but a QuickJS entry is about five times its script's size, so that would leave the large
-    /// bundles that gain most from the cache uncached.
+    /// The limits for a total budget: an entry may take an eighth of it, as in Chromium's disk
+    /// cache, and the entry count is capped because OpenHarmony meters files per app.
     pub fn for_budget(budget: u64) -> Self {
         Limits {
             budget,
-            entry_size: budget / 2,
+            entry_size: budget / 8,
             entries: 2000,
         }
     }

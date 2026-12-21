@@ -291,7 +291,7 @@ pub struct Preferences {
     /// and still use the code cache, under the site `<scheme>://<host>`: an embedder's own scheme
     /// for pages it ships.
     pub js_code_cache_local_schemes: String,
-    /// The disk budget of the code cache, in bytes. One entry may take half of it.
+    /// The disk budget of the code cache, in bytes. One entry may take an eighth of it.
     pub js_code_cache_size: i64,
     /// Delay the answers of the code cache's reader thread by this long, for tests.
     pub js_code_cache_testing_lookup_delay_ms: i64,

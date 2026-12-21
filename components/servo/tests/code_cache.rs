@@ -545,14 +545,14 @@ fn test_too_large_script_is_not_stored() {
     let source_length = script("v1").len() as u64;
     let encoded_too_large = ["load:source", "diskcache:register", "diskcache:toolarge"];
 
-    // Half the budget, between the source and its stencil.
-    let budget = format!("--cache-size={}", 2 * source_length + 2);
+    // An eighth of the budget, between the source and its stencil.
+    let budget = format!("--cache-size={}", 8 * source_length + 8);
     let phase = run_phase(profile.path(), url, &[&budget]);
     assert_eq!(phase.events, encoded_too_large, "{phase:?}");
     assert_eq!(phase.result, "\"v1:41\"");
     assert!(phase.entries.is_empty(), "{phase:?}");
 
-    let budget = format!("--cache-size={source_length}");
+    let budget = format!("--cache-size={}", 4 * source_length);
     let phase = run_phase(profile.path(), url, &[&budget]);
     let source_too_large: &[&str] = if cfg!(feature = "js-quickjs") {
         &encoded_too_large
