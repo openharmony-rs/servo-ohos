@@ -230,7 +230,7 @@ impl CodeCacheStore {
     }
 
     /// Waits until the writer thread has handled the requests it has received so far.
-    fn wait_for_writes(&self) {
+    pub fn wait_for_writes(&self) {
         let (sender, receiver) = crossbeam_channel::bounded(1);
         if self.writes.send(WriteJob::Sync(sender)).is_ok() {
             let _ = receiver.recv();

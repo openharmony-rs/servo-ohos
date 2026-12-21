@@ -1038,7 +1038,7 @@ static SPIDERMONKEY_BUILD_ID: LazyLock<String> =
     });
 
 #[expect(unsafe_code)]
-unsafe extern "C" fn servo_build_id(build_id: *mut BuildIdCharVector) -> bool {
+pub(crate) unsafe extern "C" fn servo_build_id(build_id: *mut BuildIdCharVector) -> bool {
     let servo_id = SPIDERMONKEY_BUILD_ID.as_bytes();
     unsafe { SetBuildId(build_id, servo_id.as_ptr().cast(), servo_id.len()) }
 }

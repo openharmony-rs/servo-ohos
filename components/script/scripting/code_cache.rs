@@ -27,7 +27,7 @@ use js::glue::{DecodeStencil_C, EncodeStencil_C, FreeTranscodeBuffer};
 use js::jsapi::JS::{CollectDelazificationsResult, TranscodeResult};
 use js::jsapi::{
     AbortCollectingDelazifications, AbortCollectingDelazifications1, Heap, InstantiateOptions,
-    IsStencilCacheable, JSObject, JSScript, JSTracer, already_AddRefed,
+    IsStencilCacheable, JSObject, JSScript, JSTracer, SetProcessBuildIdOp, already_AddRefed,
 };
 use js::rust::wrappers2::{
     CompileGlobalScriptToStencil, CompileModuleScriptToStencil, InstantiateGlobalStencil,
@@ -54,7 +54,9 @@ use crate::dom::bindings::trace::JSTraceable;
 use crate::dom::document::Document;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::window::Window;
+use crate::engine::handle::current_js_engine_handle;
 use crate::event_loop::script_thread::ScriptThread;
+use crate::runtime::script_runtime::{IntroductionType, servo_build_id};
 use crate::scripting::fetching_options::ScriptFetchOptions;
 use crate::scripting::script_execution::{
     ClassicScript, ScriptOptions, fill_compile_options, maybe_associate_with_script,
@@ -679,6 +681,162 @@ pub(crate) fn encode(cx: &mut JSContext, global: &GlobalScope, pending: &[Pendin
         });
         trace_filename(global, "diskcache:encoded", &target.key.filename);
     }
+}
+
+/// A classic script to compile into the code cache before any document loads it.
+pub struct PrimeScript {
+    pub url: ServoUrl,
+    /// The script's body as fetching `url` returns it, or `None` to read a `file` URL from disk.
+    pub body: Option<Vec<u8>>,
+}
+
+/// What [`prime_code_cache`] did with a script.
+#[derive(Debug)]
+pub enum PrimeOutcome {
+    Stored {
+        length: usize,
+    },
+    AlreadyCached,
+    /// The cache stores a script only once it was used twice.
+    NotWanted,
+    TooLarge {
+        length: usize,
+    },
+    /// The script's URL has no site the cache can file it under.
+    NoSite,
+    TooShort,
+    Unreadable(String),
+    Failed(&'static str),
+}
+
+/// Compiles `scripts` as a `<script src>` without `crossorigin` in a UTF-8 top-level document of
+/// the script's own site compiles them, and hands their stencils to the code cache through the
+/// client `client_for` gives for that site, unless the cache already has them. A document that
+/// later loads the same bytes from the same URL then starts warm. If anything about that load
+/// differs, the entry does not match, and the document compiles and stores the script as it would
+/// without it.
+///
+/// Runs on the calling thread, with a JavaScript runtime of its own.
+#[expect(unsafe_code)]
+pub fn prime_code_cache(
+    scripts: Vec<PrimeScript>,
+    client_for: impl Fn(&str) -> Option<CodeCacheClient>,
+) -> Vec<(ServoUrl, PrimeOutcome)> {
+    let mut runtime = js::rust::Runtime::new(current_js_engine_handle());
+    // Encoding asks for the build id, whose op script threads set when they start.
+    unsafe { SetProcessBuildIdOp(Some(servo_build_id)) };
+    let cx = runtime.cx();
+    scripts
+        .into_iter()
+        .map(|script| (script.url.clone(), prime_script(cx, script, &client_for)))
+        .collect()
+}
+
+#[expect(unsafe_code)]
+fn prime_script(
+    cx: &mut JSContext,
+    script: PrimeScript,
+    client_for: &impl Fn(&str) -> Option<CodeCacheClient>,
+) -> PrimeOutcome {
+    let PrimeScript { url, body } = script;
+    let local_site = local_site_key(&url, &pref!(js_code_cache_local_schemes));
+    let Some(site) = site_key(&url.origin()).or(local_site.clone()) else {
+        return PrimeOutcome::NoSite;
+    };
+    let Some(client) = client_for(&site) else {
+        return PrimeOutcome::NoSite;
+    };
+    let body = match body {
+        Some(body) => body,
+        None => match url
+            .to_file_path()
+            .map_err(|_| "not a file URL".to_owned())
+            .and_then(|path| std::fs::read(path).map_err(|error| error.to_string()))
+        {
+            Ok(body) => body,
+            Err(error) => return PrimeOutcome::Unreadable(error),
+        },
+    };
+    let (source, _, _) = UTF_8.decode(&body);
+    if source.len() < MIN_SOURCE_LENGTH {
+        return PrimeOutcome::TooShort;
+    }
+
+    // A local document's origin is opaque, so the responses of its scripts are CORS-cross-origin.
+    let mut options = ScriptOptions::External;
+    options.set(ScriptOptions::MutedErrors, local_site.is_some());
+    let introduction_type = Some(IntroductionType::SRC_SCRIPT);
+    let validation = CodeCacheValidation {
+        body_hash: digest(&SHA256, &body).as_ref().try_into().unwrap(),
+        body_length: body.len() as u64,
+        encoding: UTF_8.name().to_owned(),
+        options_fingerprint: options_fingerprint(Kind::Classic, options, introduction_type, 1),
+    };
+    let key = CodeCacheKey {
+        top_level_site: site,
+        filename: url.as_str().to_owned(),
+    };
+    let Some((reply, lookup)) = generic_channel::channel() else {
+        return PrimeOutcome::Failed("channel");
+    };
+    if client
+        .send(CodeCacheRequest::Lookup {
+            key: key.clone(),
+            reply,
+        })
+        .is_err()
+    {
+        return PrimeOutcome::Failed("cache");
+    }
+    let Ok(reply) = lookup.recv() else {
+        return PrimeOutcome::Failed("cache");
+    };
+    match reply.lookup {
+        CodeCacheLookup::Hit(entry) if entry.validation == validation => {
+            return PrimeOutcome::AlreadyCached;
+        },
+        CodeCacheLookup::Miss { produce: false } => return PrimeOutcome::NotWanted,
+        _ => {},
+    }
+
+    let compile_options = fill_compile_options(cx, url.as_str(), options, introduction_type, 1);
+    let mut source_text = transform_str_to_source_text(&source);
+    let stencil = unsafe {
+        Stencil::from_raw(CompileGlobalScriptToStencil(
+            cx,
+            compile_options.ptr,
+            &mut source_text,
+        ))
+    };
+    if stencil.is_null() {
+        clear_cache_exception(cx);
+        return PrimeOutcome::Failed("compile");
+    }
+    if !unsafe { IsStencilCacheable(*stencil) } {
+        return PrimeOutcome::Failed("uncacheable");
+    }
+    let mut data = ptr::null_mut();
+    let mut length = 0;
+    if unsafe { EncodeStencil_C(cx.raw_cx(), *stencil, &mut data, &mut length) } !=
+        TranscodeResult::Ok
+    {
+        clear_cache_exception(cx);
+        return PrimeOutcome::Failed("encode");
+    }
+    // SAFETY: on success, `data` points to `length` bytes that we own until freed.
+    let encoded =
+        GenericSharedMemory::from_bytes(unsafe { std::slice::from_raw_parts(data, length) });
+    unsafe { FreeTranscodeBuffer(data, length) };
+    if length as u64 > reply.max_size {
+        return PrimeOutcome::TooLarge { length };
+    }
+    let _ = client.send(CodeCacheRequest::Store {
+        key,
+        validation,
+        stencil: encoded,
+        generation: reply.generation,
+    });
+    PrimeOutcome::Stored { length }
 }
 
 fn instantiate_options(options: &CompileOptionsWrapper) -> InstantiateOptions {

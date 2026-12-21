@@ -25,7 +25,7 @@ use http_body_util::combinators::BoxBody;
 use hyper::body::{Bytes, Incoming};
 use hyper::{Request as HyperRequest, Response as HyperResponse};
 use net::test_util::{Server, make_body, make_server, replace_host_table};
-use servo::{JSValue, Preferences, WebViewBuilder, run_content_process};
+use servo::{CodeCachePrimeScript, JSValue, Preferences, WebViewBuilder, run_content_process};
 use servo_config::opts::Opts;
 use servo_url::ServoUrl;
 
@@ -177,13 +177,17 @@ struct PhaseOutput {
     events: Vec<String>,
     result: String,
     entries: Vec<Entry>,
+    /// What priming the cache did, with `--prime`.
+    primed: Vec<String>,
 }
 
 /// Runs a phase in a child process: loads `url` with the profile in `dir`. `flags` are
 /// `--http-cache` (also keep the HTTP cache in `dir`), `--clear` (clear the caches before the
 /// load), `--multiprocess`, `--hosts` (resolve `a.test` and `b.test` to the loopback address),
 /// `--reader-thread` (read entries on a thread of the cache), `--lookup-delay=<ms>` (delay that
-/// thread's answers to lookups) and `--cache-size=<bytes>`.
+/// thread's answers to lookups), `--cache-size=<bytes>` and `--prime=<version>` (prime the cache
+/// with `lib.js` next to `url` before the load, with the body of that version of the script, or
+/// read from disk for `file`).
 fn run_phase(dir: &Path, url: &str, flags: &[&str]) -> PhaseOutput {
     let output = Command::new(env::current_exe().unwrap())
         .arg(PHASE)
@@ -203,6 +207,7 @@ fn run_phase(dir: &Path, url: &str, flags: &[&str]) -> PhaseOutput {
         events: Vec::new(),
         result: String::new(),
         entries: Vec::new(),
+        primed: Vec::new(),
     };
     for line in stdout.lines() {
         let Some(line) = line.strip_prefix(OUTPUT) else {
@@ -218,6 +223,7 @@ fn run_phase(dir: &Path, url: &str, flags: &[&str]) -> PhaseOutput {
                 size: size.parse().unwrap(),
                 uses: uses.parse().unwrap(),
             }),
+            ["prime", outcome] => phase.primed.push(outcome.to_owned()),
             _ => panic!("unexpected phase output {line:?}"),
         }
     }
@@ -290,6 +296,47 @@ fn test_warm_start_uses_the_cache_for_local_files() {
 
     let warm = run_phase(profile.path(), &url, &[]);
     assert_used(&warm, "\"v1:41\"");
+}
+
+/// A cache primed before any load makes the first load of a local page use it.
+fn test_primed_cache_is_used_by_the_first_load() {
+    let pages = tempfile::tempdir().unwrap();
+    fs::write(pages.path().join("lib.js"), script("v1")).unwrap();
+    fs::write(
+        pages.path().join("index.html"),
+        "<!doctype html><script src='lib.js'></script>",
+    )
+    .unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    let url = format!("file://{}", pages.path().join("index.html").display());
+
+    let first = run_phase(profile.path(), &url, &["--prime=file"]);
+    assert!(first.primed[0].starts_with("Stored"), "{first:?}");
+    assert_used(&first, "\"v1:41\"");
+}
+
+/// An entry primed with other bytes than the page gets is replaced by the first load.
+fn test_primed_entry_for_other_bytes_is_replaced() {
+    let server = TestServer::start();
+    let profile = tempfile::tempdir().unwrap();
+    let url = server.url.as_str();
+
+    let first = run_phase(profile.path(), url, &["--prime=v0"]);
+    assert!(first.primed[0].starts_with("Stored"), "{first:?}");
+    assert_eq!(
+        first.events,
+        [
+            "load:fallback reason=mismatch",
+            "load:source",
+            "diskcache:register",
+            "diskcache:encoded"
+        ],
+        "{first:?}"
+    );
+    assert_eq!(first.result, "\"v1:41\"");
+
+    assert_used(&run_phase(profile.path(), url, &[]), "\"v1:41\"");
+    server.server.close();
 }
 
 /// A module script is cached like a classic script.
@@ -648,6 +695,23 @@ fn phase(dir: PathBuf, url: String, flags: &[String]) {
     if flag("--clear") {
         servo_test.servo().network_manager().clear_cache();
     }
+    if let Some(version) = flags.iter().find_map(|flag| flag.strip_prefix("--prime=")) {
+        let script = CodeCachePrimeScript {
+            url: url::Url::parse(&url).unwrap().join("lib.js").unwrap(),
+            body: (version != "file").then(|| script(version).into_bytes()),
+        };
+        let primed = Arc::new(Mutex::new(None));
+        let primed_clone = primed.clone();
+        servo_test
+            .servo()
+            .prime_code_cache(vec![script], move |outcomes| {
+                *primed_clone.lock().unwrap() = Some(outcomes);
+            });
+        servo_test.spin(|| primed.lock().unwrap().is_none());
+        for (_, outcome) in primed.lock().unwrap().take().unwrap() {
+            println!("{OUTPUT}\tprime\t{outcome}");
+        }
+    }
 
     let delegate = Rc::new(WebViewDelegateImpl::default());
     let webview = WebViewBuilder::new(servo_test.servo(), servo_test.rendering_context.clone())
@@ -722,6 +786,14 @@ const TESTS: &[(&str, fn())] = &[
     (
         "test_warm_start_uses_the_cache_for_local_files",
         test_warm_start_uses_the_cache_for_local_files,
+    ),
+    (
+        "test_primed_cache_is_used_by_the_first_load",
+        test_primed_cache_is_used_by_the_first_load,
+    ),
+    (
+        "test_primed_entry_for_other_bytes_is_replaced",
+        test_primed_entry_for_other_bytes_is_replaced,
     ),
     (
         "test_warm_start_uses_the_cache_for_modules",
