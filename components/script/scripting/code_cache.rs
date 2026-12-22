@@ -275,7 +275,8 @@ pub(crate) fn create_a_classic_script(
     let line_number = 1;
     let compile_options =
         fill_compile_options(cx, url.as_str(), options, introduction_type, line_number);
-    let fingerprint = options_fingerprint(Kind::Classic, options, introduction_type, line_number);
+    let fingerprint =
+        options_fingerprint(cx, Kind::Classic, options, introduction_type, line_number);
     let obtained = obtain_record(
         cx,
         global,
@@ -324,6 +325,7 @@ pub(crate) fn compile_module(
     line_number: u32,
 ) -> Option<*mut JSObject> {
     let fingerprint = options_fingerprint(
+        cx,
         Kind::Module,
         ScriptOptions::empty(),
         introduction_type,
@@ -878,7 +880,7 @@ fn prime_script(
         body_hash: digest(&SHA256, &body).as_ref().try_into().unwrap(),
         body_length: body.len() as u64,
         encoding: UTF_8.name().to_owned(),
-        options_fingerprint: options_fingerprint(Kind::Classic, options, introduction_type, 1),
+        options_fingerprint: options_fingerprint(cx, Kind::Classic, options, introduction_type, 1),
     };
     let key = CodeCacheKey {
         top_level_site: site,
@@ -967,7 +969,9 @@ fn instantiate_options(options: &CompileOptionsWrapper) -> InstantiateOptions {
 /// A hash of what goes into compiling a script besides its source and filename: everything
 /// `fill_compile_options` derives the options from, and the prefs that change parsing. A
 /// change to how Servo builds the options changes the build id, which empties the cache.
+#[cfg_attr(feature = "js-quickjs", expect(unsafe_code))]
 fn options_fingerprint(
+    cx: &JSContext,
     kind: Kind,
     options: ScriptOptions,
     introduction_type: Option<&'static CStr>,
@@ -977,10 +981,17 @@ fn options_fingerprint(
     input.extend_from_slice(&line_number.to_le_bytes());
     input.extend_from_slice(introduction_type.map_or(&b""[..], CStr::to_bytes));
     input.push(pref!(js_asmjs_enabled) as u8);
-    // QuickJS puts its native kernels into the bytecode when it compiles with them: an entry
-    // compiled without them would never use them.
+    // QuickJS compiles inlined calls and its native kernels into the bytecode: an entry compiled
+    // with other switches would run otherwise than the runtime asks.
     #[cfg(feature = "js-quickjs")]
-    input.push(pref!(js_native_kernels_enabled) as u8);
+    {
+        // SAFETY: `cx` is the live context of this thread.
+        let raw_cx = unsafe { cx.raw_cx_no_gc() };
+        input.push(unsafe { js::quickjs::call_inlining(raw_cx) } as u8);
+        input.push(unsafe { js::quickjs::native_kernels(raw_cx) } as u8);
+    }
+    #[cfg(not(feature = "js-quickjs"))]
+    let _ = cx;
     let hash = digest(&SHA256, &input);
     u64::from_le_bytes(hash.as_ref()[..8].try_into().unwrap())
 }
