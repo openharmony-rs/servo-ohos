@@ -424,8 +424,14 @@ pub struct ScriptThread {
     /// change that requires a rendering update.
     needs_rendering_update: Arc<AtomicBool>,
 
+    /// The pipelines whose documents are due to encode their scripts for the code cache, and
+    /// since when. That waits for a moment when no task is waiting, for a while at most: ending
+    /// the collection of a script's functions writes its bytecode on this thread with QuickJS.
+    #[no_trace]
+    code_cache_encodes_due: RefCell<Vec<(PipelineId, Instant)>>,
+
     #[cfg(feature = "devtools")]
-    debugger_global: Dom<DebuggerGlobalScope>,
+    debugger_global: Option<Dom<DebuggerGlobalScope>>,
 
     debugger_paused: Cell<bool>,
 
@@ -865,6 +871,17 @@ impl ScriptThread {
         // This is the first one and the only one
         let mut cx = unsafe { runtime.cx() };
 
+        // QuickJS: no cycle collection below this heap size until the first page of this event
+        // loop has loaded (`Document::schedule_gc_after_load` hints the end), or 10 s.
+        #[cfg(feature = "js-quickjs")]
+        unsafe {
+            js::rust::wrappers2::JS_SetGCParameter(
+                &mut cx,
+                js::jsapi::JSGCParamKey::JSGC_ALLOCATION_THRESHOLD,
+                js::quickjs::GC_STARTUP_FLOOR_MIB,
+            );
+        }
+
         unsafe {
             SetWindowProxyClass(&cx, GetWindowProxyClass());
             JS_AddInterruptCallback(&cx, Some(interrupt_callback));
@@ -935,24 +952,28 @@ impl ScriptThread {
         let gpu_id_hub = Arc::new(IdentityHub::default());
 
         #[cfg(feature = "devtools")]
-        let debugger_global = {
-            let debugger_global = DebuggerGlobalScope::new(
-                PipelineId::new(),
-                senders.devtools_server_sender.clone(),
-                senders.devtools_client_to_script_thread_sender.clone(),
-                senders.memory_profiler_sender.clone(),
-                senders.time_profiler_sender.clone(),
-                senders.pipeline_to_constellation_sender.clone(),
-                senders.pipeline_to_embedder_sender.clone(),
-                state.resource_threads.clone(),
-                state.storage_threads.clone(),
-                #[cfg(feature = "webgpu")]
-                gpu_id_hub.clone(),
-                &mut cx,
-            );
-            debugger_global.execute(&mut cx);
-            debugger_global
-        };
+        let devtools_client_to_script_thread_sender = if pref!(devtools_server_enabled) {
+            Some(&senders.devtools_client_to_script_thread_sender)
+        } else {
+            None
+        }
+        .cloned();
+
+        #[cfg(feature = "devtools")]
+        let debugger_global = DebuggerGlobalScope::new_if_needed(
+            &mut cx,
+            PipelineId::new(),
+            &senders.devtools_server_sender,
+            &devtools_client_to_script_thread_sender,
+            &senders.memory_profiler_sender,
+            &senders.time_profiler_sender,
+            &senders.pipeline_to_constellation_sender,
+            &senders.pipeline_to_embedder_sender,
+            &state.resource_threads,
+            &state.storage_threads,
+            #[cfg(feature = "webgpu")]
+            &gpu_id_hub,
+        );
 
         let shared_style_locks = Default::default();
         let user_contents_for_manager_id =
@@ -1010,8 +1031,10 @@ impl ScriptThread {
                     layout_factory,
                     scheduled_update_the_rendering: Default::default(),
                     needs_rendering_update: Arc::new(AtomicBool::new(false)),
+                    code_cache_encodes_due: Default::default(),
                     #[cfg(feature = "devtools")]
-                    debugger_global: debugger_global.as_traced(),
+                    debugger_global: debugger_global
+                        .map(|debugger_global| debugger_global.as_traced()),
                     debugger_paused: Cell::new(false),
                     privileged_urls: state.privileged_urls,
                     this: weak_script_thread.clone(),
@@ -1387,22 +1410,73 @@ impl ScriptThread {
         }
     }
 
+    /// Encodes the scripts of the documents due to encode them for the code cache, unless a
+    /// message is waiting, which is returned instead, or the rendering needs an update. Once one
+    /// of them has waited for `js_code_cache_encode_idle_wait_ms`, they are encoded regardless.
+    fn encode_for_code_cache_if_idle(
+        &self,
+        cx: &mut JSContext,
+        fully_active: &FxHashSet<PipelineId>,
+    ) -> Option<MixedMessage> {
+        let first_due = self
+            .code_cache_encodes_due
+            .borrow()
+            .iter()
+            .map(|(_, due)| *due)
+            .min()?;
+        let max_wait =
+            Duration::from_millis(pref!(js_code_cache_encode_idle_wait_ms).max(0) as u64);
+        let waiting = if first_due.elapsed() >= max_wait {
+            None
+        } else if self.needs_rendering_update.load(Ordering::Relaxed) {
+            return None;
+        } else {
+            self.receivers.try_recv(&self.task_queue, fully_active)
+        };
+        if waiting.is_some() {
+            return waiting;
+        }
+        for (pipeline_id, _) in self.code_cache_encodes_due.take() {
+            let Some(document) = self.documents.borrow().find_document(pipeline_id) else {
+                continue;
+            };
+            let _realm = enter_auto_realm(cx, &*document);
+            document.encode_for_code_cache();
+        }
+        None
+    }
+
+    /// Encodes the scripts that `pipeline_id`'s document collected for the code cache at the
+    /// next moment when no message is waiting, or after `js_code_cache_encode_idle_wait_ms`.
+    pub(crate) fn encode_for_code_cache_when_idle(pipeline_id: PipelineId) {
+        with_script_thread(|script_thread| {
+            let mut due = script_thread.code_cache_encodes_due.borrow_mut();
+            if !due.iter().any(|(id, _)| *id == pipeline_id) {
+                due.push((pipeline_id, Instant::now()));
+            }
+        })
+    }
+
     /// Handle incoming messages from other tasks and the task queue.
     fn handle_messages(&self, cx: &mut JSContext) -> ControlFlow<()> {
         // Prioritize rendering tasks and others, and gather all other events as `sequential`.
         let mut sequential: SmallVec<[MixedMessage; 10]> = SmallVec::new();
+
+        let fully_active = self.get_fully_active_document_ids();
+        let waiting = self.encode_for_code_cache_if_idle(cx, &fully_active);
 
         // Notify the background-hang-monitor we are waiting for an event.
         self.background_hang_monitor.notify_wait();
 
         // Receive at least one message so we don't spinloop.
         debug!("Waiting for event.");
-        let fully_active = self.get_fully_active_document_ids();
-        let mut event = self.receivers.recv(
-            &self.task_queue,
-            &self.timer_scheduler.borrow(),
-            &fully_active,
-        );
+        let mut event = waiting.unwrap_or_else(|| {
+            self.receivers.recv(
+                &self.task_queue,
+                &self.timer_scheduler.borrow(),
+                &fully_active,
+            )
+        });
 
         loop {
             debug!("Handling event: {event:?}");
@@ -2296,54 +2370,67 @@ impl ScriptThread {
                 )
             },
             DevtoolScriptControlMsg::Eval(code, id, frame_actor_id, eager, reply) => {
-                self.debugger_global.fire_eval(
-                    cx,
-                    code.into(),
-                    id,
-                    None,
-                    frame_actor_id,
-                    eager,
-                    reply,
-                );
+                if let Some(debugger_global) = &self.debugger_global {
+                    debugger_global.fire_eval(
+                        cx,
+                        code.into(),
+                        id,
+                        None,
+                        frame_actor_id,
+                        eager,
+                        reply,
+                    );
+                }
             },
             DevtoolScriptControlMsg::GetPossibleBreakpoints(spidermonkey_id, result_sender) => {
-                self.debugger_global.fire_get_possible_breakpoints(
-                    cx,
-                    spidermonkey_id,
-                    result_sender,
-                );
+                if let Some(debugger_global) = &self.debugger_global {
+                    debugger_global.fire_get_possible_breakpoints(
+                        cx,
+                        spidermonkey_id,
+                        result_sender,
+                    );
+                }
             },
             DevtoolScriptControlMsg::SetBreakpoint(spidermonkey_id, script_id, offset) => {
-                self.debugger_global
-                    .fire_set_breakpoint(cx, spidermonkey_id, script_id, offset);
+                if let Some(debugger_global) = &self.debugger_global {
+                    debugger_global.fire_set_breakpoint(cx, spidermonkey_id, script_id, offset);
+                }
             },
             DevtoolScriptControlMsg::ClearBreakpoint(spidermonkey_id, script_id, offset) => {
-                self.debugger_global
-                    .fire_clear_breakpoint(cx, spidermonkey_id, script_id, offset);
+                if let Some(debugger_global) = &self.debugger_global {
+                    debugger_global.fire_clear_breakpoint(cx, spidermonkey_id, script_id, offset);
+                }
             },
             DevtoolScriptControlMsg::Interrupt => {
-                self.debugger_global.fire_interrupt(cx);
+                if let Some(debugger_global) = &self.debugger_global {
+                    debugger_global.fire_interrupt(cx);
+                }
             },
             DevtoolScriptControlMsg::ListFrames(pipeline_id, start, count, result_sender) => {
-                self.debugger_global
-                    .fire_list_frames(cx, pipeline_id, start, count, result_sender);
+                if let Some(debugger_global) = &self.debugger_global {
+                    debugger_global.fire_list_frames(cx, pipeline_id, start, count, result_sender);
+                }
             },
             DevtoolScriptControlMsg::GetEnvironment(request, result_sender) => {
-                self.debugger_global
-                    .fire_get_environment(cx, request, result_sender);
+                if let Some(debugger_global) = &self.debugger_global {
+                    debugger_global.fire_get_environment(cx, request, result_sender);
+                }
             },
             DevtoolScriptControlMsg::Resume(resume_limit_type, frame_actor_id) => {
-                self.debugger_global
-                    .fire_resume(cx, resume_limit_type, frame_actor_id);
-                self.debugger_paused.set(false);
+                if let Some(debugger_global) = &self.debugger_global {
+                    debugger_global.fire_resume(cx, resume_limit_type, frame_actor_id);
+                    self.debugger_paused.set(false);
+                }
             },
             DevtoolScriptControlMsg::Blackbox(spidermonkey_id, coverage) => {
-                self.debugger_global
-                    .fire_blackbox(cx, spidermonkey_id, coverage);
+                if let Some(debugger_global) = &self.debugger_global {
+                    debugger_global.fire_blackbox(cx, spidermonkey_id, coverage);
+                }
             },
             DevtoolScriptControlMsg::Unblackbox(spidermonkey_id, coverage) => {
-                self.debugger_global
-                    .fire_unblackbox(cx, spidermonkey_id, coverage);
+                if let Some(debugger_global) = &self.debugger_global {
+                    debugger_global.fire_unblackbox(cx, spidermonkey_id, coverage);
+                }
             },
         }
     }
@@ -3630,13 +3717,10 @@ impl ScriptThread {
             },
         };
         #[cfg(feature = "devtools")]
-        if self.senders.devtools_server_sender.is_some() {
-            self.debugger_global.fire_add_debuggee(
-                cx,
-                window.upcast(),
-                incomplete.pipeline_id,
-                None,
-            );
+        if self.senders.devtools_server_sender.is_some() &&
+            let Some(debugger_global) = &self.debugger_global
+        {
+            debugger_global.fire_add_debuggee(cx, window.upcast(), incomplete.pipeline_id, None);
         }
 
         let mut realm = enter_auto_realm(cx, &*window);
@@ -4739,7 +4823,6 @@ impl ScriptThread {
         with_script_thread(|script_thread| script_thread.online.get())
     }
 
-    #[cfg_attr(feature = "js-quickjs", expect(dead_code))]
     pub(crate) fn code_cache_client() -> Option<SiteCodeCacheClient> {
         with_script_thread(|script_thread| script_thread.code_cache.clone())
     }

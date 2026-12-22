@@ -27,9 +27,9 @@ use crate::desktop::tracing::trace_winit_event;
 use crate::headless_window::HeadlessWindow;
 use crate::parser::get_default_url;
 use crate::prefs::ServoShellPreferences;
-use crate::running_app_state::RunningAppState;
 #[cfg(feature = "gamepad")]
 use crate::running_app_state::ServoshellGamepadDelegate;
+use crate::running_app_state::{RunningAppState, prime_code_cache};
 use crate::window::{PlatformWindow, ServoShellWindowId, TopLevelWebViewCreationRequest};
 
 pub(crate) enum AppState {
@@ -111,6 +111,7 @@ impl App {
         ));
 
         servo.setup_logging();
+        prime_code_cache(&servo, &self.servoshell_preferences.prime_code_cache);
 
         let user_content_manager = Rc::new(UserContentManager::new(&servo));
         for script in load_userscripts(self.servoshell_preferences.userscripts_directory.as_deref())

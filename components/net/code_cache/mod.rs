@@ -228,7 +228,7 @@ impl CodeCacheStore {
     }
 
     /// Waits until the writer thread has handled the requests it has received so far.
-    fn wait_for_writes(&self) {
+    pub fn wait_for_writes(&self) {
         let (sender, receiver) = crossbeam_channel::bounded(1);
         if self.writes.send(WriteJob::Sync(sender)).is_ok() {
             let _ = receiver.recv();
@@ -389,7 +389,7 @@ impl Shared {
         let (header, stencil_start) = entry::decode_header(&prefix)?;
         let expected_size = (stencil_start as u64)
             .checked_add(header.stencil_length)?
-            .checked_add(32)?;
+            .checked_add(entry::CHECKSUM_LENGTH as u64)?;
         if header.stamp != self.stamp ||
             metadata.len() != expected_size ||
             entry_file_name(&header.site, &header.key) != path.file_name()?.to_str()?
@@ -576,15 +576,16 @@ impl Shared {
     }
 
     fn read_entry(&self, name: &str, site: &str, key: &CodeCacheKey) -> Option<CodeCacheEntry> {
-        let bytes = fs::read(self.dir.join(name)).ok()?;
-        let (header, stencil) = entry::decode(&bytes)?;
+        let mut file = File::open(self.dir.join(name)).ok()?;
+        let length = file.metadata().ok()?.len();
+        let (header, stencil) = entry::read(&mut file, length)?;
         if header.stamp != self.stamp || header.site != site || header.key != *key {
             return None;
         }
         Some(CodeCacheEntry {
             entry_id: header.entry_id,
             validation: header.validation,
-            stencil: GenericSharedMemory::from_bytes(&bytes[stencil]),
+            stencil: GenericSharedMemory::from_vec(stencil),
         })
     }
 

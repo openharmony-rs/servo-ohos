@@ -10,18 +10,22 @@
 //!         options fingerprint, entry id, stencil length
 //! zero padding up to a multiple of 4
 //! stencil (SpiderMonkey's XDR, which must start 4-byte aligned)
-//! SHA-256 of everything above
+//! CRC-32 of everything above: u32
 //! ```
 //!
 //! SpiderMonkey's decoder trusts its input, so nothing is handed to it unless the whole record,
-//! digest included, checks out.
+//! checksum included, checks out. The checksum guards against damaged files, not against someone
+//! who can write to the cache directory, so it need not be a cryptographic digest, and a CRC is
+//! checked at memory speed for entries of tens of megabytes.
 
-use aws_lc_rs::digest::{SHA256, SHA256_OUTPUT_LEN, digest};
+use std::io::Read;
+
 use net_traits::code_cache::{CodeCacheKey, CodeCacheValidation};
 
 const MAGIC: &[u8; 4] = b"SVJC";
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 2;
 const PREFIX_LENGTH: usize = 12;
+pub(crate) const CHECKSUM_LENGTH: usize = 4;
 
 /// What an entry's header records.
 #[derive(Clone, Debug, PartialEq)]
@@ -49,15 +53,15 @@ pub(crate) fn encode(header: &EntryHeader, stencil: &[u8]) -> Vec<u8> {
     fields.extend_from_slice(&(stencil.len() as u64).to_le_bytes());
 
     let mut bytes =
-        Vec::with_capacity(PREFIX_LENGTH + fields.len() + 3 + stencil.len() + SHA256_OUTPUT_LEN);
+        Vec::with_capacity(PREFIX_LENGTH + fields.len() + 3 + stencil.len() + CHECKSUM_LENGTH);
     bytes.extend_from_slice(MAGIC);
     bytes.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
     bytes.extend_from_slice(&(fields.len() as u32).to_le_bytes());
     bytes.extend_from_slice(&fields);
     bytes.resize(bytes.len().next_multiple_of(4), 0);
     bytes.extend_from_slice(stencil);
-    let checksum = digest(&SHA256, &bytes);
-    bytes.extend_from_slice(checksum.as_ref());
+    let checksum = crc32fast::hash(&bytes);
+    bytes.extend_from_slice(&checksum.to_le_bytes());
     bytes
 }
 
@@ -114,17 +118,37 @@ pub(crate) fn header_length(bytes: &[u8]) -> Option<usize> {
         .map(|end| end.next_multiple_of(4))
 }
 
-/// Checks a complete entry and returns its header and the range of its stencil.
-pub(crate) fn decode(bytes: &[u8]) -> Option<(EntryHeader, std::ops::Range<usize>)> {
-    let (header, stencil_start) = decode_header(bytes)?;
-    let stencil_end = stencil_start.checked_add(usize::try_from(header.stencil_length).ok()?)?;
-    if bytes.len() != stencil_end.checked_add(SHA256_OUTPUT_LEN)? {
+/// Reads a complete entry of `length` bytes from `file`, checks it, and returns its header and
+/// its stencil, which is read straight into a buffer of its own: stencils are tens of megabytes.
+pub(crate) fn read(file: &mut impl Read, length: u64) -> Option<(EntryHeader, Vec<u8>)> {
+    let mut head = vec![0; PREFIX_LENGTH];
+    file.read_exact(&mut head).ok()?;
+    let header_length = header_length(&head)?;
+    if header_length as u64 > length {
         return None;
     }
-    if digest(&SHA256, &bytes[..stencil_end]).as_ref() != &bytes[stencil_end..] {
+    head.resize(header_length, 0);
+    file.read_exact(&mut head[PREFIX_LENGTH..]).ok()?;
+    let (header, stencil_start) = decode_header(&head)?;
+    let stencil_length = usize::try_from(header.stencil_length).ok()?;
+    if length !=
+        (stencil_start as u64)
+            .checked_add(header.stencil_length)?
+            .checked_add(CHECKSUM_LENGTH as u64)?
+    {
         return None;
     }
-    Some((header, stencil_start..stencil_end))
+    let mut stencil = vec![0; stencil_length];
+    file.read_exact(&mut stencil).ok()?;
+    let mut checksum = [0; CHECKSUM_LENGTH];
+    file.read_exact(&mut checksum).ok()?;
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(&head);
+    hasher.update(&stencil);
+    if hasher.finalize().to_le_bytes() != checksum {
+        return None;
+    }
+    Some((header, stencil))
 }
 
 fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {

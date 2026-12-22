@@ -108,6 +108,8 @@ pub(crate) struct ServoShellPreferences {
     /// Enable memory output if tracing is enabled.
     #[allow(unused)]
     pub memory_output: bool,
+    /// Script URLs to compile into the JavaScript bytecode cache at startup.
+    pub prime_code_cache: Vec<String>,
 }
 
 impl Default for ServoShellPreferences {
@@ -135,6 +137,7 @@ impl Default for ServoShellPreferences {
             log_to_file: false,
             experimental_preferences_enabled: false,
             memory_output: false,
+            prime_code_cache: Vec::new(),
         }
     }
 }
@@ -533,6 +536,12 @@ struct CmdArgs {
     prefs_file: Vec<PathBuf>,
 
     ///
+    ///  A classic script (a `file` URL) to compile into the JavaScript bytecode cache at startup,
+    ///  so that the first page that loads it starts warm.
+    #[bpaf(argument("file:///path/to/script.js"), many)]
+    prime_code_cache: Vec<String>,
+
+    ///
     ///  Probability of randomly closing a pipeline (for testing constellation hardening).
     #[bpaf(argument("0.25"))]
     random_pipeline_closure_probability: Option<f32>,
@@ -762,6 +771,7 @@ fn parse_arguments_helper(args_without_binary: Args) -> ArgumentParsingResult {
         #[cfg(target_env = "ohos")]
         log_to_file: cmd_args.log_to_file,
         memory_output: cmd_args.memory_output,
+        prime_code_cache: cmd_args.prime_code_cache,
         ..Default::default()
     };
 
@@ -975,4 +985,11 @@ fn test_servoshell_cmd() {
         let p = test_parse("--zealous-gc").1;
         p.js_mem_gc_zeal_level == 2 && p.js_mem_gc_zeal_frequency == 1
     });
+
+    assert_eq!(
+        test_parse("--prime-code-cache=file:///a.js --prime-code-cache=file:///b.js")
+            .2
+            .prime_code_cache,
+        ["file:///a.js", "file:///b.js"]
+    );
 }

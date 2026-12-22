@@ -62,3 +62,4 @@ pub(crate) use crate::dom::bindings::trace::{CustomTraceable, JSTraceable};
 pub use crate::dom::serviceworker::serviceworker_manager::ServiceWorkerManager;
 pub use crate::engine::handle::JSEngineSetup;
 pub use crate::engine::init::init;
+pub use crate::scripting::code_cache::{PrimeOutcome, PrimeScript, prime_code_cache};

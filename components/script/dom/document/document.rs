@@ -2453,7 +2453,7 @@ impl Document {
         }
 
         // The scripts waiting for the bytecode cache would otherwise be lost.
-        self.encode_for_code_cache(cx);
+        self.encode_for_code_cache();
 
         // TODO: Step 1, increase the event loop's termination nesting level by 1.
         // Step 2
@@ -2617,6 +2617,7 @@ impl Document {
                 debug!("About to dispatch load for {:?}", document.url());
                 window.dispatch_event_with_target_override(cx, &load_event);
                 document.schedule_code_cache_encode();
+                document.schedule_gc_after_load();
 
                 // Step 9.6. Invoke WebDriver BiDi load complete with the Document's browsing context,
                 // and a new WebDriver BiDi navigation status whose id is the Document object's during-loading navigation ID
@@ -5603,15 +5604,13 @@ impl Document {
         Some(top_level_site)
     }
 
-    #[cfg_attr(feature = "js-quickjs", expect(dead_code))]
     pub(crate) fn code_cache_pending_count(&self) -> usize {
         self.code_cache_pending.borrow().len()
     }
 
     /// Queues a script for the bytecode cache: `add` pushes it, so that it is never unrooted. It
-    /// is encoded a moment after the load event, so that the functions the page ran during
-    /// loading are included, or after a deadline if the load never completes.
-    #[cfg_attr(feature = "js-quickjs", expect(dead_code))]
+    /// is encoded at the first idle moment a while after the load event, so that the functions
+    /// the page ran during loading are included, or after a deadline if the load never completes.
     pub(crate) fn add_code_cache_pending(&self, add: impl FnOnce(&mut Vec<PendingEncode>)) {
         let first = self.code_cache_pending.borrow().is_empty();
         add(&mut self.code_cache_pending.borrow_mut());
@@ -5624,6 +5623,19 @@ impl Document {
         if self.ready_state.get() == DocumentReadyState::Complete {
             self.schedule_code_cache_encode();
         }
+    }
+
+    /// Schedules a hint to the JavaScript engine to collect garbage a while after the load event,
+    /// when the page has built its heap: engines may defer collections while it grows.
+    pub(crate) fn schedule_gc_after_load(&self) {
+        let delay = pref!(js_mem_gc_after_load_delay_ms);
+        if delay < 0 {
+            return;
+        }
+        self.window.as_global_scope().schedule_callback(
+            OneshotTimerCallback::GarbageCollectionDue,
+            Duration::from_millis(delay as u64),
+        );
     }
 
     /// Schedules the encoding of the scripts waiting for the bytecode cache, after the load event.
@@ -5639,15 +5651,14 @@ impl Document {
     }
 
     /// Encodes the scripts waiting for the bytecode cache and hands them to the cache.
-    pub(crate) fn encode_for_code_cache(&self, cx: &mut JSContext) {
+    pub(crate) fn encode_for_code_cache(&self) {
         self.code_cache_encode_scheduled.set(false);
         if self.code_cache_pending.borrow().is_empty() {
             return;
         }
         code_cache::encode(
-            cx,
             self.window.as_global_scope(),
-            &self.code_cache_pending.borrow(),
+            &mut self.code_cache_pending.borrow_mut(),
         );
         self.code_cache_pending.borrow_mut().clear();
     }

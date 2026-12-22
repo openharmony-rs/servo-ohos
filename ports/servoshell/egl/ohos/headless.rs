@@ -24,7 +24,7 @@ use super::resources;
 use crate::headless_event_loop::{HeadlessEventLoop, HeadlessEventLoopWaker};
 use crate::headless_window::HeadlessWindow;
 use crate::prefs::{ArgumentParsingResult, parse_command_line_arguments};
-use crate::running_app_state::RunningAppState;
+use crate::running_app_state::{RunningAppState, prime_code_cache};
 use crate::window::{PlatformWindow, TopLevelWebViewCreationRequest};
 
 pub(crate) fn main() {
@@ -69,6 +69,7 @@ pub(crate) fn main() {
         .preferences(preferences.clone())
         .event_loop_waker(event_loop_waker.clone())
         .build();
+    prime_code_cache(&servo, &servoshell_preferences.prime_code_cache);
 
     let user_content_manager = Rc::new(UserContentManager::new(&servo));
     for user_stylesheet in &servoshell_preferences.user_stylesheets {

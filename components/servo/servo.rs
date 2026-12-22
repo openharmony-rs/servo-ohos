@@ -93,11 +93,13 @@ use servo_geometry::{
 };
 use servo_media::ServoMedia;
 use servo_media::player::context::GlContext;
+use servo_url::ServoUrl;
 use servo_wakelock::DefaultWakeLockDelegate;
 use storage::new_storage_threads;
 use storage_traits::StorageThreads;
 #[cfg(feature = "multiprocess")]
 use style::global_style_data::StyleThreadPool;
+use url::Url;
 #[cfg(feature = "webxr")]
 use webxr::WebXrRegistry;
 
@@ -288,6 +290,8 @@ struct ServoInner {
     /// Geolocation watches that have been handed to a GeolocationDelegate grouped by the pipeline
     /// that asked for them.
     geolocation_watches: RefCell<FxHashMap<PipelineId, Vec<GeolocationWatchId>>>,
+    /// The JavaScript bytecode cache, for [`Servo::prime_code_cache`].
+    code_cache: Option<net::code_cache::CodeCacheStore>,
 }
 
 impl ServoInner {
@@ -974,6 +978,17 @@ type DevtoolsMessage = devtools_traits::DevtoolsControlMsg;
 #[cfg(not(feature = "devtools"))]
 type DevtoolsMessage = ();
 
+/// A classic script for [`Servo::prime_code_cache`].
+#[doc(hidden)]
+pub struct CodeCachePrimeScript {
+    pub url: Url,
+    /// The script's body as fetching `url` returns it, or `None` to read a `file` URL from disk.
+    pub body: Option<Vec<u8>>,
+}
+
+/// The writer [`Servo::prime_code_cache`] stores under: no script event loop has this id.
+const CODE_CACHE_PRIME_WRITER: u64 = u64::MAX;
+
 /// An in-process handle to a `Servo` instance. Cloning the handle does not create a new instance
 /// of `Servo`.
 ///
@@ -1105,7 +1120,7 @@ impl Servo {
             protocols,
             public_resource_threads.clone(),
             private_resource_threads.clone(),
-            code_cache,
+            code_cache.clone(),
             async_runtime,
             public_storage_threads.clone(),
             private_storage_threads.clone(),
@@ -1146,6 +1161,7 @@ impl Servo {
             pending_handled_input_events: Default::default(),
             event_loop_waker,
             geolocation_watches: Default::default(),
+            code_cache,
         }))
     }
 
@@ -1209,6 +1225,62 @@ impl Servo {
 
     pub fn site_data_manager(&self) -> &SiteDataManager {
         &self.0.site_data_manager
+    }
+
+    /// Compiles the given classic scripts into the JavaScript bytecode cache on a thread of its
+    /// own, so that the first document that loads one of them with the same bytes from the same
+    /// URL does not compile it: for example the scripts an embedder ships with its pages, right
+    /// after installation. A script is compiled as a `<script src>` without `crossorigin` in a
+    /// UTF-8 top-level document of the script's own site loads it (`file` and the schemes of
+    /// `js_code_cache_local_schemes` included). An entry that does not match a later load is never
+    /// used: the document compiles the script and replaces the entry.
+    ///
+    /// `done` is called on that thread with a description of the outcome for each script, once the
+    /// entries are on disk.
+    #[doc(hidden)]
+    pub fn prime_code_cache(
+        &self,
+        scripts: Vec<CodeCachePrimeScript>,
+        done: impl FnOnce(Vec<(Url, String)>) + Send + 'static,
+    ) {
+        let unavailable = |reason: &str| {
+            scripts
+                .iter()
+                .map(|script| (script.url.clone(), reason.to_owned()))
+                .collect()
+        };
+        let Some(code_cache) = self.0.code_cache.clone() else {
+            done(unavailable("no code cache"));
+            return;
+        };
+        if self.0._js_engine_setup.is_none() {
+            done(unavailable("no JavaScript engine in this process"));
+            return;
+        }
+        let spawned = std::thread::Builder::new()
+            .name("CodeCachePrime".to_owned())
+            .spawn(move || {
+                let scripts = scripts
+                    .into_iter()
+                    .map(|script| script::PrimeScript {
+                        url: ServoUrl::from_url(script.url),
+                        body: script.body,
+                    })
+                    .collect();
+                let outcomes = script::prime_code_cache(scripts, |site| {
+                    code_cache.client(site.to_owned(), CODE_CACHE_PRIME_WRITER)
+                });
+                code_cache.wait_for_writes();
+                done(
+                    outcomes
+                        .into_iter()
+                        .map(|(url, outcome)| (url.into_url(), format!("{outcome:?}")))
+                        .collect(),
+                );
+            });
+        if let Err(error) = spawned {
+            warn!("Could not start priming the code cache: {error}");
+        }
     }
 
     /// When an [`ActionRequest`] is received from AccessKit, forward it to the appropriate document

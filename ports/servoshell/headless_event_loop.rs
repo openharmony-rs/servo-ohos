@@ -25,7 +25,6 @@ impl HeadlessEventLoop {
             if !spin() {
                 break;
             }
-            *self.guard.lock().unwrap() = false;
         }
     }
 
@@ -34,14 +33,17 @@ impl HeadlessEventLoop {
         // * before sleeping, check whether our signalling flag has been set
         // * wait on a condition variable with a maximum timeout, to allow
         //   being woken up by any signals that occur while sleeping.
-        let guard = self.guard.lock().unwrap();
-        if *guard {
-            return;
+        // The flag is cleared before spinning, so that a wake-up that arrives while
+        // spinning makes the next sleep return at once instead of being lost.
+        let mut guard = self.guard.lock().unwrap();
+        if !*guard {
+            guard = self
+                .condvar
+                .wait_timeout(guard, time::Duration::from_millis(5))
+                .unwrap()
+                .0;
         }
-        let _ = self
-            .condvar
-            .wait_timeout(guard, time::Duration::from_millis(5))
-            .unwrap();
+        *guard = false;
     }
 }
 

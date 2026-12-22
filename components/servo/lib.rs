@@ -117,7 +117,7 @@ pub use crate::geolocation_delegate::{GeolocationDelegate, PositionRequest, Posi
 pub use crate::network_manager::{CacheEntry, NetworkManager};
 #[cfg(feature = "multiprocess")]
 pub use crate::servo::run_content_process;
-pub use crate::servo::{Servo, ServoBuilder};
+pub use crate::servo::{CodeCachePrimeScript, Servo, ServoBuilder};
 pub use crate::servo_delegate::{ServoDelegate, ServoError};
 pub use crate::site_data_manager::{SiteData, SiteDataManager, StorageType};
 pub use crate::user_content_manager::UserContentManager;

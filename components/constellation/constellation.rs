@@ -124,7 +124,7 @@ use layout_api::{LayoutFactory, ScriptThreadFactory};
 use log::{debug, error, info, trace, warn};
 use media::WindowGLContext;
 use net::image_cache::ImageCacheFactoryImpl;
-use net_traits::code_cache::{CodeCacheProvider, site_key};
+use net_traits::code_cache::{CodeCacheProvider, local_site_key, site_key};
 use net_traits::pub_domains::registered_domain_name;
 use net_traits::{self, AsyncRuntime, FetchThread, ResourceThreads};
 use paint_api::{
@@ -958,10 +958,10 @@ where
         load_data: &LoadData,
         is_private: bool,
     ) -> Result<Rc<EventLoop>, SendError> {
-        let registered_domain_name = if load_data
+        let sandboxed = load_data
             .creation_sandboxing_flag_set
-            .contains(SandboxingFlagSet::SANDBOXED_ORIGIN_BROWSING_CONTEXT_FLAG)
-        {
+            .contains(SandboxingFlagSet::SANDBOXED_ORIGIN_BROWSING_CONTEXT_FLAG);
+        let registered_domain_name = if sandboxed {
             None
         } else {
             registered_domain_name(&load_data.url)
@@ -976,9 +976,13 @@ where
             return Ok(event_loop);
         }
 
-        let code_cache_site = registered_domain_name
-            .as_ref()
-            .and_then(|_| site_key(&load_data.url.origin()));
+        let code_cache_site = match registered_domain_name {
+            Some(_) => site_key(&load_data.url.origin()),
+            None if !sandboxed && parent_pipeline_id.is_none() => {
+                local_site_key(&load_data.url, &pref!(js_code_cache_local_schemes))
+            },
+            None => None,
+        };
         let event_loop = EventLoop::spawn(self, is_private, code_cache_site)?;
         if let Some(registered_domain_name) = registered_domain_name {
             self.set_event_loop(&event_loop, registered_domain_name, &webview_id);

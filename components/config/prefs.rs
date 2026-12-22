@@ -283,10 +283,17 @@ pub struct Preferences {
     pub js_code_cache_enabled: bool,
     /// How long after a document's load event its scripts are encoded for the code cache.
     pub js_code_cache_encode_delay_ms: i64,
+    /// How long a document's scripts that are due to be encoded for the code cache wait at most
+    /// for a moment when the script thread has nothing else to do.
+    pub js_code_cache_encode_idle_wait_ms: i64,
     /// Read the code cache's entries on a thread of the cache, in parallel with the script's
     /// fetch, instead of on the script thread when it asks. With content processes this is always
     /// the case.
     pub js_code_cache_reader_thread: bool,
+    /// Comma-separated URL schemes besides `file` whose top-level documents have an opaque origin
+    /// and still use the code cache, under the site `<scheme>://<host>`: an embedder's own scheme
+    /// for pages it ships.
+    pub js_code_cache_local_schemes: String,
     /// The disk budget of the code cache, in bytes. One entry may take an eighth of it.
     pub js_code_cache_size: i64,
     /// Delay the answers of the code cache's reader thread by this long, for tests.
@@ -297,6 +304,9 @@ pub struct Preferences {
     pub js_code_cache_write_on_second_use: bool,
     pub js_ion_enabled: bool,
     pub js_ion_unsafe_eager_compilation_enabled: bool,
+    /// The delay after a document's load event before a hint to the JavaScript engine that now is a
+    /// good time to collect garbage (`JS_MaybeGC`); negative values disable it.
+    pub js_mem_gc_after_load_delay_ms: i64,
     pub js_mem_gc_compacting_enabled: bool,
     pub js_mem_gc_empty_chunk_count_min: i64,
     pub js_mem_gc_high_frequency_heap_growth_max: i64,
@@ -318,6 +328,10 @@ pub struct Preferences {
     pub js_mem_gc_zeal_frequency: i64,
     pub js_mem_gc_zeal_level: i64,
     pub js_mem_max: i64,
+    /// QuickJS only: run native code in place of the few library functions the engine recognizes
+    /// by their bytecode (the SHA-256 block function of `@noble/hashes`). When off, the engine's
+    /// default applies.
+    pub js_native_kernels_enabled: bool,
     pub js_native_regex_enabled: bool,
     pub js_offthread_compilation_enabled: bool,
     pub js_timers_minimum_duration: i64,
@@ -421,6 +435,10 @@ pub struct Preferences {
     /// cache's budget, which is what Chromium does.
     pub network_http_cache_max_entry_size: u64,
     pub network_local_directory_listing_enabled: bool,
+    /// Whether every request is offered to the embedder's `WebViewDelegate::load_web_resource`
+    /// before it is made. Each such request waits until the embedder's event loop has handled
+    /// it, so embedders that do not intercept requests can turn this off.
+    pub network_request_interception_enabled: bool,
     /// Force the use of `rust-webpki` verification for CA roots. If this is false (the
     /// default), then `rustls-platform-verifier` will be used, except on Android where
     /// `rust-webpki` is always used.
@@ -592,7 +610,9 @@ impl Preferences {
             js_baseline_jit_unsafe_eager_compilation_enabled: false,
             js_code_cache_enabled: true,
             js_code_cache_encode_delay_ms: 1000,
-            js_code_cache_reader_thread: false,
+            js_code_cache_encode_idle_wait_ms: 5000,
+            js_code_cache_reader_thread: true,
+            js_code_cache_local_schemes: String::new(),
             js_code_cache_size: 128 * 1024 * 1024,
             js_code_cache_testing_lookup_delay_ms: 0,
             js_code_cache_trace: false,
@@ -602,6 +622,7 @@ impl Preferences {
             js_ion_unsafe_eager_compilation_enabled: false,
             // The layout system currently does not work with compacting GC, so it is disabled by default.
             // See https://github.com/servo/servo/issues/47577
+            js_mem_gc_after_load_delay_ms: 4000,
             js_mem_gc_compacting_enabled: false,
             js_mem_gc_empty_chunk_count_min: 1,
             js_mem_gc_high_frequency_heap_growth_max: 300,
@@ -618,6 +639,7 @@ impl Preferences {
             js_mem_gc_zeal_frequency: 100,
             js_mem_gc_zeal_level: 0,
             js_mem_max: -1,
+            js_native_kernels_enabled: false,
             js_native_regex_enabled: true,
             js_offthread_compilation_enabled: true,
             js_timers_minimum_duration: 1000,
@@ -666,6 +688,7 @@ impl Preferences {
             network_http_memory_cache_size: 16 * 1024 * 1024,
             network_http_cache_max_entry_size: 0,
             network_local_directory_listing_enabled: true,
+            network_request_interception_enabled: true,
             network_use_webpki_roots: false,
             network_max_content_length: 5 * 1024 * 1024,
             perf_thread_boost_enabled: true,

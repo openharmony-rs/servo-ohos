@@ -21,7 +21,7 @@ use url::Url;
 
 use crate::egl::host_trait::HostTrait;
 use crate::prefs::ServoShellPreferences;
-use crate::running_app_state::{RunningAppState, UserInterfaceCommand};
+use crate::running_app_state::{RunningAppState, UserInterfaceCommand, prime_code_cache};
 use crate::window::{
     PlatformWindow, ServoShellWindow, ServoShellWindowId, TopLevelWebViewCreationRequest,
 };
@@ -294,6 +294,7 @@ impl App {
         let servo = servo_builder.build();
         #[cfg(feature = "webxr")]
         servo.register_webxr_registry(Box::new(XrDiscoveryWebXrRegistry::new(init.xr_discovery)));
+        prime_code_cache(&servo, &init.servoshell_preferences.prime_code_cache);
 
         let initial_url = init.initial_url.and_then(|string| Url::parse(&string).ok());
         let initial_url = initial_url
