@@ -871,6 +871,17 @@ impl ScriptThread {
         // This is the first one and the only one
         let mut cx = unsafe { runtime.cx() };
 
+        // QuickJS: no cycle collection below this heap size until the first page of this event
+        // loop has loaded (`Document::schedule_gc_after_load` hints the end), or 10 s.
+        #[cfg(feature = "js-quickjs")]
+        unsafe {
+            js::rust::wrappers2::JS_SetGCParameter(
+                &mut cx,
+                js::jsapi::JSGCParamKey::JSGC_ALLOCATION_THRESHOLD,
+                js::quickjs::GC_STARTUP_FLOOR_MIB,
+            );
+        }
+
         unsafe {
             SetWindowProxyClass(&cx, GetWindowProxyClass());
             JS_AddInterruptCallback(&cx, Some(interrupt_callback));
