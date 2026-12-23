@@ -13,6 +13,7 @@ use std::time::{Duration, SystemTime};
 use content_security_policy as csp;
 use crossbeam_channel::{Sender, unbounded};
 use devtools_traits::{HttpRequest as DevtoolsHttpRequest, HttpResponse as DevtoolsHttpResponse};
+use embedder_traits::WebResourceResponseMsg;
 use headers::{
     AccessControlAllowCredentials, AccessControlAllowHeaders, AccessControlAllowMethods,
     AccessControlAllowOrigin, AccessControlMaxAge, CacheControl, ContentLength, ContentType, ETag,
@@ -26,22 +27,26 @@ use hyper::{Request as HyperRequest, Response as HyperResponse};
 use mime::{self, Mime};
 use net::async_runtime::spawn_blocking_task;
 use net::connector::CACertificates;
+use net::embedder::NetToEmbedderMsg;
 use net::fetch::cors_cache::CorsCache;
 use net::fetch::methods::{self, FetchContext};
 use net::filemanager_thread::FileManager;
 use net::hsts::HstsEntry;
 use net::protocols::ProtocolRegistry;
 use net::request_interceptor::RequestInterceptor;
-use net_traits::blob_url_store::{BlobTokenCommunicator, UrlWithBlobClaim};
-use net_traits::filemanager_thread::FileTokenCheck;
+use net_traits::blob_url_store::{BlobResolver, BlobTokenCommunicator, UrlWithBlobClaim};
+use net_traits::filemanager_thread::{FileManagerThreadMsg, FileTokenCheck, GetTokenForFileReply};
 use net_traits::http_status::HttpStatus;
 use net_traits::request::{
-    Destination, RedirectMode, Referrer, Request, RequestBuilder, RequestMode,
+    Destination, InsecureRequestsPolicy, Origin, RedirectMode, Referrer, Request, RequestBuilder,
+    RequestClient, RequestMode,
 };
 use net_traits::response::{CacheState, Response, ResponseType};
 use net_traits::{
-    FetchTaskTarget, IncludeSubdomains, NetworkError, ReferrerPolicy, get_current_locale,
+    CoreResourceMsg, FetchTaskTarget, IncludeSubdomains, NetworkError, ReferrerPolicy,
+    ResourceFetchTiming, ResourceThreads, ResourceTimingType, get_current_locale,
 };
+use servo_base::generic_channel;
 use servo_base::id::{TEST_PIPELINE_ID, TEST_WEBVIEW_ID};
 use servo_url::{ImmutableOrigin, ServoUrl};
 use tokio::sync::Mutex as TokioMutex;
@@ -1721,4 +1726,212 @@ fn test_fetch_request_intercepted() {
         STATUS_MESSAGE,
         "The status_message was not set correctly!"
     );
+}
+
+/// Claims `url` for a global with `origin`, from a stand-in file manager that grants a token for
+/// every UUID.
+fn claim_blob_url(url: ServoUrl, origin: ImmutableOrigin) -> UrlWithBlobClaim {
+    let (sender, receiver) = generic_channel::channel().unwrap();
+    let file_manager = std::thread::spawn(move || {
+        while let Ok(CoreResourceMsg::ToFileManager(FileManagerThreadMsg::GetTokenForFile(
+            _,
+            reply_sender,
+        ))) = receiver.recv()
+        {
+            let (unused_sender, _) = generic_channel::channel().unwrap();
+            let _ = reply_sender.send(GetTokenForFileReply {
+                token: Some(Uuid::new_v4()),
+                revoke_sender: unused_sender.clone(),
+                refresh_sender: unused_sender,
+            });
+        }
+    });
+    let resource_threads = ResourceThreads::new(sender);
+    let token = BlobResolver {
+        origin,
+        resource_threads: &resource_threads,
+    }
+    .acquire_blob_token_for(&url);
+    drop(resource_threads);
+    file_manager.join().unwrap();
+    assert!(token.is_some(), "{url} should have been claimed");
+    UrlWithBlobClaim::new(url, token)
+}
+
+/// A request from a client with `origin`, that of a document loaded from a `file` URL, which
+/// prohibits mixed content.
+fn request_from_file_document(url: UrlWithBlobClaim, origin: &ImmutableOrigin) -> Request {
+    let mut request = RequestBuilder::new(None, url, Referrer::NoReferrer).build();
+    request.client = Some(RequestClient {
+        preloaded_resources: Default::default(),
+        policy_container: Default::default(),
+        origin: Origin::Origin(origin.clone()),
+        is_nested_browsing_context: false,
+        insecure_requests_policy: InsecureRequestsPolicy::DoNotUpgrade,
+        has_trustworthy_ancestor_origin: false,
+        network_partition_key: None,
+    });
+    request
+}
+
+/// Fetches, through main fetch, the `blob:null/` URL of a blob that a document loaded from a
+/// `file` URL stored, with a request of that document that claims the URL.
+fn fetch_own_blob_of_file_document(context: &mut FetchContext) -> Response {
+    let document = ImmutableOrigin::new_opaque_for_file();
+    let id = Uuid::new_v4();
+    let blob = net_traits::blob_url_store::BlobBuf {
+        filename: None,
+        type_string: "text/plain".into(),
+        size: 7,
+        bytes: b"content".to_vec(),
+    };
+    context
+        .filemanager
+        .promote_memory(id, blob, true, document.clone());
+    let url = ServoUrl::parse(&format!("blob:null/{id}")).unwrap();
+    let request = request_from_file_document(claim_blob_url(url, document.clone()), &document);
+    fetch_with_context(request, context)
+}
+
+#[test]
+fn test_file_document_fetches_its_own_blob_null_url() {
+    let response = fetch_own_blob_of_file_document(&mut new_fetch_context(None, None));
+    assert_eq!(response.get_network_error(), None);
+    assert_eq!(body_of(&response), b"content");
+}
+
+/// A response that the request interceptor supplies does not come from the blob URL store, so the
+/// request's claim does not vouch for it.
+#[test]
+fn test_intercepted_response_for_a_claimed_blob_null_url_is_blocked_as_mixed_content() {
+    let (embedder_proxy, embedder_receiver) = create_generic_embedder_proxy_and_receiver();
+    let embedder = std::thread::spawn(move || {
+        let Ok(NetToEmbedderMsg::WebResourceRequested(_, request, response_sender)) =
+            embedder_receiver.recv_timeout(Duration::from_secs(10))
+        else {
+            panic!("The request interceptor did not ask the embedder within ten seconds");
+        };
+        let response = embedder_traits::WebResourceResponse::new(request.url.into_url());
+        let _ = response_sender.send(WebResourceResponseMsg::Start(response));
+        let _ = response_sender.send(WebResourceResponseMsg::SendBodyData(
+            b"intercepted".to_vec(),
+        ));
+        let _ = response_sender.send(WebResourceResponseMsg::FinishLoad);
+    });
+    let mut context = new_fetch_context(None, None);
+    context.request_interceptor =
+        Arc::new(TokioMutex::new(RequestInterceptor::new(embedder_proxy)));
+    let response = fetch_own_blob_of_file_document(&mut context);
+    embedder.join().unwrap();
+    assert_eq!(
+        response.get_network_error(),
+        Some(&NetworkError::MixedContent)
+    );
+}
+
+/// A `blob` URL as Servo serializes it for a global with an opaque origin, `blob:null/` and a
+/// lowercase hyphenated UUID, is judged by the origin of the global that claimed it, if that
+/// origin is opaque, in the request check and in the response check for a response of the blob
+/// handler, whose URL is the request's current URL. Every other URL, and a response that the
+/// request interceptor supplied, is judged by its serialization.
+#[test]
+fn test_mixed_content_checks_judge_blob_null_urls_by_an_opaque_claim() {
+    const UUID: &str = "f4a3e12c-1b3e-4b6c-9d3f-3c2e5b8a7d10";
+    // Whether the request, the blob handler's response and an intercepted response are blocked.
+    const ALLOWED: [bool; 3] = [false, false, false];
+    const ALLOWED_BY_CLAIM: [bool; 3] = [false, false, true];
+    const BLOCKED: [bool; 3] = [true, true, true];
+
+    let document = ImmutableOrigin::new_opaque_for_file();
+    let file = || Some(document.clone());
+    let opaque = || Some(ImmutableOrigin::new_opaque());
+    let data_worker = || Some(ImmutableOrigin::new_opaque_data_url_worker());
+    let https = || Some(ServoUrl::parse("https://example.org/").unwrap().origin());
+    let registry = ProtocolRegistry::with_internal_protocols();
+    let blocked = |url: UrlWithBlobClaim, destination: Destination| {
+        let response = Response::new(
+            url.url(),
+            ResourceFetchTiming::new(ResourceTimingType::Resource),
+        );
+        let mut request = request_from_file_document(url, &document);
+        request.destination = destination;
+        [
+            methods::should_request_be_blocked_as_mixed_content(&request, &registry),
+            methods::should_response_be_blocked_as_mixed_content(
+                &request, &response, false, &registry,
+            ),
+            methods::should_response_be_blocked_as_mixed_content(
+                &request, &response, true, &registry,
+            ),
+        ]
+    };
+
+    let cases = [
+        ("blob:null/{uuid}", file(), ALLOWED_BY_CLAIM),
+        ("blob:null/{uuid}#fragment", file(), ALLOWED_BY_CLAIM),
+        ("blob:null/{uuid}", None, BLOCKED),
+        ("blob:null/{uuid}", opaque(), BLOCKED),
+        ("blob:null/{uuid}", data_worker(), BLOCKED),
+        ("blob:null/{uuid}", https(), BLOCKED),
+        (
+            "blob:null/F4A3E12C-1B3E-4B6C-9D3F-3C2E5B8A7D10",
+            file(),
+            BLOCKED,
+        ),
+        (
+            "blob:null/f4a3e12c1b3e4b6c9d3f3c2e5b8a7d10",
+            file(),
+            BLOCKED,
+        ),
+        (
+            "blob:null/{f4a3e12c-1b3e-4b6c-9d3f-3c2e5b8a7d10}",
+            file(),
+            BLOCKED,
+        ),
+        ("blob:null/urn:uuid:{uuid}", file(), BLOCKED),
+        ("blob:NULL/{uuid}", file(), BLOCKED),
+        ("blob:null/path/{uuid}", file(), BLOCKED),
+        ("blob:http://example.org/{uuid}", file(), BLOCKED),
+        ("blob:https://example.org/{uuid}", file(), ALLOWED),
+        ("blob:https://example.org/{uuid}", opaque(), ALLOWED),
+        ("blob:https://example.org/{uuid}", None, ALLOWED),
+        ("http://example.org/", None, BLOCKED),
+        ("https://example.org/", None, ALLOWED),
+    ];
+    for (url, claimer, expected) in cases {
+        let url = ServoUrl::parse(&url.replace("{uuid}", UUID)).unwrap();
+        let description = format!("{url} claimed by {claimer:?}");
+        let url = match claimer {
+            Some(origin) => claim_blob_url(url, origin),
+            None => UrlWithBlobClaim::new(url, None),
+        };
+        assert_eq!(blocked(url, Destination::None), expected, "{description}");
+    }
+
+    let url = ServoUrl::parse(&format!("blob:null/{UUID}")).unwrap();
+    assert_eq!(
+        blocked(UrlWithBlobClaim::new(url.clone(), None), Destination::Image),
+        BLOCKED,
+        "image request without a claim"
+    );
+
+    // The resolver does not claim a URL with a query, and Servo does not create one.
+    let mut url_with_query = claim_blob_url(url.clone(), document.clone());
+    url_with_query.as_mut_url().set_query(Some("query"));
+    assert_eq!(
+        blocked(url_with_query, Destination::None),
+        BLOCKED,
+        "claimed URL with a query"
+    );
+
+    // A response with a URL other than the request's current URL does not get the request's claim.
+    let request = request_from_file_document(claim_blob_url(url, document.clone()), &document);
+    let other_url = ServoUrl::parse(&format!("blob:null/{}", Uuid::new_v4())).unwrap();
+    let response = Response::new(
+        other_url,
+        ResourceFetchTiming::new(ResourceTimingType::Resource),
+    );
+    assert!(methods::should_response_be_blocked_as_mixed_content(
+        &request, &response, false, &registry
+    ));
 }

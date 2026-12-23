@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use dpi::PhysicalSize;
 use embedder_traits::{RefreshDriver, UrlRequest};
@@ -1264,4 +1265,329 @@ fn test_about_memory_page_loads() {
             value => panic!("unexpected JSValue: {value:?}"),
         }
     });
+}
+const OWN_BLOB_URL: &str = "URL.createObjectURL(new Blob(['blob content']))";
+const MIXED_CONTENT_ERROR: &str = "TypeError: Network error: Blocked as mixed content";
+/// The prefix of the console messages that the pages of the `blob` URL tests log. Other console
+/// messages are ignored.
+const LOG_PREFIX: &str = "blob URL test: ";
+
+/// A JavaScript expression that logs the value of the JavaScript expression `message` with
+/// [`LOG_PREFIX`].
+fn log(message: &str) -> String {
+    format!("console.log('{LOG_PREFIX}' + {message})")
+}
+
+fn load_webview(servo_test: &ServoTest, url: Url) -> (WebView, Rc<WebViewDelegateImpl>) {
+    let delegate = Rc::new(WebViewDelegateImpl::default());
+    let webview = WebViewBuilder::new(servo_test.servo(), servo_test.rendering_context.clone())
+        .delegate(delegate.clone())
+        .url(url)
+        .build();
+    (webview, delegate)
+}
+
+/// Waits until the page has logged `count` console messages with [`LOG_PREFIX`] and returns them
+/// without it. Fails if fewer arrive within ten seconds, or more by then.
+fn wait_for_console_messages(
+    servo_test: &ServoTest,
+    delegate: &WebViewDelegateImpl,
+    count: usize,
+) -> Vec<String> {
+    let messages = || -> Vec<String> {
+        delegate
+            .console_messages
+            .borrow()
+            .iter()
+            .filter_map(|(_, message)| message.strip_prefix(LOG_PREFIX))
+            .map(str::to_owned)
+            .collect()
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    servo_test.spin(|| messages().len() < count && Instant::now() < deadline);
+    let messages = messages();
+    assert_eq!(
+        messages.len(),
+        count,
+        "Expected {count} console messages, got: {messages:?}"
+    );
+    messages
+}
+
+/// Runs `script` in the page, which has to log exactly one console message with [`LOG_PREFIX`],
+/// and returns it.
+fn log_in_page(
+    servo_test: &ServoTest,
+    webview: &WebView,
+    delegate: &WebViewDelegateImpl,
+    script: String,
+) -> String {
+    delegate.console_messages.borrow_mut().clear();
+    assert_eq!(
+        evaluate_javascript(servo_test, webview.clone(), script),
+        Ok(JSValue::Undefined)
+    );
+    wait_for_console_messages(servo_test, delegate, 1).remove(0)
+}
+
+/// A script statement that logs the text of the response that the JavaScript expression
+/// `response` resolves to, or the error that it is rejected with.
+fn log_response_text(response: &str) -> String {
+    format!(
+        "{response}.then(response => response.text()).then(text => {}, error => {});",
+        log("text"),
+        log("String(error)")
+    )
+}
+
+/// A script statement that fetches the URL that the JavaScript expression `url` evaluates to, and
+/// logs the response's text or the error that the fetch was rejected with.
+fn fetch_and_log(url: &str) -> String {
+    log_response_text(&format!("fetch({url})"))
+}
+
+/// Fetches the URL that the JavaScript expression `url` evaluates to in the page, and returns the
+/// response's text or the error that the fetch was rejected with.
+fn fetch_in_page(
+    servo_test: &ServoTest,
+    webview: &WebView,
+    delegate: &WebViewDelegateImpl,
+    url: &str,
+) -> String {
+    let script = format!("void {}", fetch_and_log(url));
+    log_in_page(servo_test, webview, delegate, script)
+}
+
+fn create_blob_url_in_page(servo_test: &ServoTest, webview: &WebView) -> String {
+    match evaluate_javascript(servo_test, webview.clone(), OWN_BLOB_URL) {
+        Ok(JSValue::String(url)) => url,
+        result => panic!("Expected a blob URL, got {result:?}"),
+    }
+}
+
+/// A document loaded from a `file` URL has an opaque origin that is treated as potentially
+/// trustworthy, so it prohibits mixed content. The `blob` URLs it creates serialize that origin as
+/// "null" and load, also with a fragment, as a range, from a frame that inherits the document's
+/// origin, and when revoked after `fetch()` or `XMLHttpRequest.open()` claimed them, the latter
+/// before `send()` starts the load. Other spellings of such a URL are blocked, as is a URL revoked
+/// before the request. Another document loaded from a `file` URL has another opaque origin, so the
+/// blob URL store refuses the first document a blob URL that the other document created.
+///
+/// The `http` URL is a control that pins current behaviour: it is blocked, as the specifications
+/// require of a client with a potentially trustworthy origin. Chromium 161 does not block such
+/// requests: from a page loaded from a `file` URL it loaded a CORS `fetch()` and an image over
+/// `http` from the host name example.test, mapped to 127.0.0.1, and blocked that `fetch()` as mixed
+/// content when the same page was served over `https` from 127.0.0.1.
+#[test]
+fn test_file_document_loads_its_own_blob_urls() {
+    let servo_test = ServoTest::new();
+    let directory = tempfile::tempdir().unwrap();
+    let load = |name: &str| {
+        let path = directory.path().join(name);
+        std::fs::write(&path, "<!doctype html>").unwrap();
+        load_webview(&servo_test, Url::from_file_path(&path).unwrap())
+    };
+    let (webview, delegate) = load("first.html");
+    let (other_webview, other_delegate) = load("second.html");
+    let other_blob_url = format!("'{}'", create_blob_url_in_page(&servo_test, &other_webview));
+
+    let fetch = |url: &str| fetch_in_page(&servo_test, &webview, &delegate, url);
+    let run = |script: String| log_in_page(&servo_test, &webview, &delegate, script);
+    let in_frame = format!(
+        "{{ const url = {OWN_BLOB_URL};\
+            const frame = document.createElement('iframe');\
+            frame.srcdoc = `<script>{}</script>`;\
+            document.body.append(frame); }}",
+        fetch_and_log("'${url}'")
+    );
+    let revoked_before_request = format!(
+        "{{ const url = {OWN_BLOB_URL}; URL.revokeObjectURL(url); void {} }}",
+        fetch_and_log("url")
+    );
+    let revoked_after_request = format!(
+        "{{ const url = {OWN_BLOB_URL}; const response = fetch(url); URL.revokeObjectURL(url);\
+            void {} }}",
+        log_response_text("response")
+    );
+    let revoked_between_open_and_send = format!(
+        "{{ const url = {OWN_BLOB_URL}; const xhr = new XMLHttpRequest(); xhr.open('GET', url);\
+            URL.revokeObjectURL(url);\
+            xhr.onload = () => {}; xhr.onerror = () => {}; xhr.send(); }}",
+        log("xhr.responseText"),
+        log("'xhr: error'")
+    );
+    let range = format!(
+        "void fetch({OWN_BLOB_URL}, {{ headers: {{ Range: 'bytes=5-11' }} }})\
+            .then(response => response.text().then(text => {}), error => {});",
+        log("response.status + ' ' + text"),
+        log("String(error)")
+    );
+    let results = [
+        fetch(OWN_BLOB_URL),
+        fetch(&format!("{OWN_BLOB_URL} + '#fragment'")),
+        fetch(&format!("{OWN_BLOB_URL}.replaceAll('-', '')")),
+        fetch(&format!("{OWN_BLOB_URL} + '?query'")),
+        fetch("'http://example.invalid/'"),
+        run(in_frame),
+        run(revoked_before_request),
+        run(revoked_after_request),
+        run(revoked_between_open_and_send),
+        run(range),
+        fetch_in_page(
+            &servo_test,
+            &other_webview,
+            &other_delegate,
+            &other_blob_url,
+        ),
+        fetch(&other_blob_url),
+    ];
+    assert_eq!(
+        results,
+        [
+            "blob content",
+            "blob content",
+            MIXED_CONTENT_ERROR,
+            MIXED_CONTENT_ERROR,
+            MIXED_CONTENT_ERROR,
+            "blob content",
+            MIXED_CONTENT_ERROR,
+            "blob content",
+            "blob content",
+            "206 content",
+            "blob content",
+            "TypeError: Network error: Blob URL store error: InvalidOrigin",
+        ]
+    );
+    assert!(other_blob_url.starts_with("'blob:null/"));
+}
+
+/// Logs "<request>: loaded" or "<request>: error" once for each kind of request, each of which
+/// loads a `blob` URL that the page creates.
+fn blob_url_requests_page() -> String {
+    format!(
+        r#"<!doctype html><script>
+const log = message => {};
+const blobUrl = (content, type) => URL.createObjectURL(new Blob([content], {{ type }}));
+const script = document.createElement('script');
+script.onerror = () => log('script: error');
+script.src = blobUrl("log('script: loaded')", 'text/javascript');
+document.head.append(script);
+import(blobUrl("log('import: loaded')", 'text/javascript'))
+    .catch(() => log('import: error'));
+const worker = new Worker(blobUrl("postMessage('worker: loaded')", 'text/javascript'));
+worker.onmessage = event => log(event.data);
+worker.onerror = () => log('worker: error');
+const xhr = new XMLHttpRequest();
+xhr.open('GET', blobUrl('xhr: loaded', 'text/plain'));
+xhr.onload = () => log(xhr.responseText);
+xhr.onerror = () => log('xhr: error');
+xhr.send();
+const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGA' +
+    'hKmMIQAAAABJRU5ErkJggg==';
+const image = new Image();
+image.onload = () => log('image: loaded');
+image.onerror = () => log('image: error');
+image.src = blobUrl(Uint8Array.from(atob(png), c => c.charCodeAt(0)), 'image/png');
+</script>"#,
+        log("message")
+    )
+}
+
+/// A document loaded from a `file` URL also loads its own `blob` URLs through script elements,
+/// `import()`, workers and `XMLHttpRequest`, whose requests claim the URL. Image elements do not
+/// claim it; the image line only checks that the image still fails to load.
+#[test]
+fn test_file_document_loads_its_own_blob_urls_through_other_requests() {
+    let servo_test = ServoTest::new();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("requests.html");
+    std::fs::write(&path, blob_url_requests_page()).unwrap();
+    let (_webview, delegate) = load_webview(&servo_test, Url::from_file_path(&path).unwrap());
+
+    let mut messages = wait_for_console_messages(&servo_test, &delegate, 5);
+    messages.sort();
+    assert_eq!(
+        messages,
+        [
+            "image: error",
+            "import: loaded",
+            "script: loaded",
+            "worker: loaded",
+            "xhr: loaded",
+        ]
+    );
+}
+
+/// A page from a loopback address is potentially trustworthy, so it prohibits mixed content. A
+/// `blob` URL that names one of the page's blobs under another origin, "null" included, is judged
+/// by that origin, as is the blob URL of an `http` page. Contexts with an opaque origin that is not
+/// potentially trustworthy have their own blob URLs blocked: a sandboxed frame in the page, as the
+/// specifications require, and a worker started from a `data` URL, which Servo lets prohibit mixed
+/// content when a secure context starts it. These two pin current behaviour. Chromium 161 loads
+/// them: in a sandboxed (`allow-scripts`) `srcdoc` frame of a page served over `https` from
+/// 127.0.0.1 it loaded the frame's own blob URLs through `fetch()`, `XMLHttpRequest`, `import()`,
+/// script and image elements and a worker, and a worker that the page started from a `data` URL
+/// fetched its own blob URL.
+#[test]
+fn test_trustworthy_page_judges_blob_urls_by_their_serialized_origin() {
+    let servo_test = ServoTest::new();
+    let handler =
+        move |_: HyperRequest<Incoming>,
+              response: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>| {
+            *response.body_mut() = make_body(b"<!doctype html>".to_vec());
+        };
+    let (server, url) = make_server(handler);
+    let port = url.port().unwrap();
+    replace_host_table(HashMap::from([(
+        "www.example.com".to_owned(),
+        "127.0.0.1".parse().unwrap(),
+    )]));
+
+    let (webview, delegate) = load_webview(&servo_test, url.as_url().clone());
+    let (http_webview, _http_delegate) = load_webview(
+        &servo_test,
+        Url::parse(&format!("http://www.example.com:{port}/")).unwrap(),
+    );
+    let http_blob_url = format!("'{}'", create_blob_url_in_page(&servo_test, &http_webview));
+
+    let own_uuid = format!("{OWN_BLOB_URL}.split('/').pop()");
+    let in_sandboxed_frame = format!(
+        "{{ const frame = document.createElement('iframe');\
+            frame.setAttribute('sandbox', 'allow-scripts');\
+            frame.srcdoc = `<script>{}</script>`;\
+            document.body.append(frame); }}",
+        fetch_and_log(OWN_BLOB_URL)
+    );
+    let in_data_worker = format!(
+        "{{ const source = \"fetch({OWN_BLOB_URL}).then(response => response.text())\
+                .then(text => postMessage(text), error => postMessage(String(error)));\";\
+            const worker = new Worker('data:text/javascript,' + encodeURIComponent(source));\
+            worker.addEventListener('message', event => {});\
+            worker.addEventListener('error', () => {}); }}",
+        log("event.data"),
+        log("'worker start-up failed'")
+    );
+    let fetch = |url: &str| fetch_in_page(&servo_test, &webview, &delegate, url);
+    let run = |script: String| log_in_page(&servo_test, &webview, &delegate, script);
+    let results = [
+        fetch(OWN_BLOB_URL),
+        fetch(&format!("'blob:http://example.org/' + {own_uuid}")),
+        fetch(&format!("'blob:null/' + {own_uuid}")),
+        fetch(&http_blob_url),
+        run(in_sandboxed_frame),
+        run(in_data_worker),
+    ];
+    assert_eq!(
+        results,
+        [
+            "blob content",
+            MIXED_CONTENT_ERROR,
+            MIXED_CONTENT_ERROR,
+            MIXED_CONTENT_ERROR,
+            MIXED_CONTENT_ERROR,
+            MIXED_CONTENT_ERROR,
+        ]
+    );
+    assert!(http_blob_url.starts_with("'blob:http://www.example.com:"));
+    let _ = server.close();
 }
