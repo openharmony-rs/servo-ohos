@@ -2732,6 +2732,13 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
             .init_once(|| self.get_gl_extensions());
         self.extension_manager
             .get_or_init_extension(cx, &name, self, rval);
+        // An extension such as EXT_color_buffer_float can make the images attached to the bound
+        // framebuffers color-renderable. Other framebuffers update their status when bound.
+        for slot in [&self.bound_draw_framebuffer, &self.bound_read_framebuffer] {
+            if let Some(framebuffer) = slot.get() {
+                framebuffer.update_incomplete_status();
+            }
+        }
     }
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.3>

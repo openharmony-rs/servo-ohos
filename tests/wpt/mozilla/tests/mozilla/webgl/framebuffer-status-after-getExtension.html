@@ -1,0 +1,72 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Enabling a color buffer extension updates the status of an already attached framebuffer</title>
+<link rel="help" href="https://registry.khronos.org/webgl/extensions/EXT_color_buffer_float/">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+function attach(gl, internalFormat) {
+  gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+  gl.texStorage2D(gl.TEXTURE_2D, 1, internalFormat, 1, 1);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer());
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, gl.getParameter(gl.TEXTURE_BINDING_2D), 0);
+}
+
+function contextWithAttachment(extension, internalFormat) {
+  const gl = document.createElement("canvas").getContext("webgl2");
+  assert_true(!!gl, "WebGL 2 context");
+  assert_implements_optional(gl.getSupportedExtensions().includes(extension), extension);
+  attach(gl, gl[internalFormat]);
+  assert_not_equals(gl.checkFramebufferStatus(gl.FRAMEBUFFER), gl.FRAMEBUFFER_COMPLETE, "before getExtension");
+  assert_true(!!gl.getExtension(extension));
+  return gl;
+}
+
+for (const [extension, internalFormat] of [["EXT_color_buffer_float", "RGBA32F"], ["EXT_color_buffer_half_float", "RGBA16F"]]) {
+  test(function() {
+    const gl = contextWithAttachment(extension, internalFormat);
+    assert_equals(gl.checkFramebufferStatus(gl.FRAMEBUFFER), gl.FRAMEBUFFER_COMPLETE, "after getExtension");
+  }, `checkFramebufferStatus: ${internalFormat} attached before ${extension} is enabled`);
+
+  test(function() {
+    const gl = contextWithAttachment(extension, internalFormat);
+    gl.clearColor(0.25, 0.5, 0.75, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    const pixel = new Float32Array(4);
+    gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.FLOAT, pixel);
+    assert_equals(gl.getError(), gl.NO_ERROR, "clear and readPixels after getExtension");
+    assert_array_equals(Array.from(pixel), [0.25, 0.5, 0.75, 1]);
+  }, `Drawing: ${internalFormat} attached before ${extension} is enabled`);
+
+  test(function() {
+    const gl = document.createElement("canvas").getContext("webgl2");
+    assert_true(!!gl, "WebGL 2 context");
+    assert_implements_optional(gl.getSupportedExtensions().includes(extension), extension);
+    attach(gl, gl[internalFormat]);
+    const fb = gl.getParameter(gl.FRAMEBUFFER_BINDING);
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+    assert_equals(gl.getParameter(gl.READ_FRAMEBUFFER_BINDING), fb);
+    assert_not_equals(gl.checkFramebufferStatus(gl.READ_FRAMEBUFFER), gl.FRAMEBUFFER_COMPLETE, "before getExtension");
+    assert_true(!!gl.getExtension(extension));
+    gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.FLOAT, new Float32Array(4));
+    assert_equals(gl.getError(), gl.NO_ERROR, "readPixels after getExtension");
+    assert_equals(gl.checkFramebufferStatus(gl.READ_FRAMEBUFFER), gl.FRAMEBUFFER_COMPLETE, "after getExtension");
+  }, `Reading: ${internalFormat} bound only for reading before ${extension} is enabled`);
+}
+
+test(function() {
+  const gl = document.createElement("canvas").getContext("webgl2");
+  assert_true(!!gl, "WebGL 2 context");
+  assert_implements_optional(gl.getSupportedExtensions().includes("EXT_color_buffer_float"), "EXT_color_buffer_float");
+  const texture = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_3D, texture);
+  gl.texStorage3D(gl.TEXTURE_3D, 1, gl.RGBA8, 1, 1, 1);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer());
+  gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, texture, 0, 0);
+  gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, null, 0, 0);
+  assert_true(!!gl.getExtension("EXT_color_buffer_float"));
+  assert_equals(gl.checkFramebufferStatus(gl.FRAMEBUFFER), gl.FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  assert_equals(gl.getError(), gl.INVALID_FRAMEBUFFER_OPERATION, "clear");
+}, "A texture layer detached before an extension is enabled stays detached");
+</script>

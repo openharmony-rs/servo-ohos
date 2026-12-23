@@ -652,6 +652,14 @@ impl WebGLFramebuffer {
         // https://github.com/immersive-web/layers/issues/196
     }
 
+    /// Computes an incomplete status again, after a change that can make the attached images
+    /// complete without touching the attachments, such as enabling a color buffer extension.
+    pub(crate) fn update_incomplete_status(&self) {
+        if !self.is_in_xr_session() && self.status.get() != constants::FRAMEBUFFER_COMPLETE {
+            self.update_status();
+        }
+    }
+
     pub(crate) fn has_color_attachment(&self) -> bool {
         self.colors
             .iter()
