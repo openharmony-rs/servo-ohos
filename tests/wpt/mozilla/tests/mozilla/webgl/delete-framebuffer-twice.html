@@ -1,0 +1,59 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Deleting a deleted framebuffer again leaves the bound framebuffers alone</title>
+<link rel="help" href="https://registry.khronos.org/webgl/specs/latest/1.0/#5.14.6">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+// GL implementations may give the name of a deleted framebuffer to the next one created, so the
+// framebuffer bound below can have the name the deleted one had.
+function framebuffer(gl) {
+  const texture = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, texture);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  const fb = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+  gl.clearColor(0, 1, 0, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  return fb;
+}
+
+function readPixel(gl) {
+  const pixel = new Uint8Array(4);
+  gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+  return Array.from(pixel);
+}
+
+test(function() {
+  const gl = document.createElement("canvas").getContext("webgl");
+  assert_true(!!gl, "WebGL context");
+  for (let i = 0; i < 3; i++) {
+    const deleted = gl.createFramebuffer();
+    gl.deleteFramebuffer(deleted);
+    const bound = framebuffer(gl);
+    gl.deleteFramebuffer(deleted);
+    assert_equals(gl.getError(), gl.NO_ERROR);
+    assert_equals(gl.getParameter(gl.FRAMEBUFFER_BINDING), bound);
+    assert_array_equals(readPixel(gl), [0, 255, 0, 255]);
+  }
+}, "WebGL 1");
+
+test(function() {
+  const gl = document.createElement("canvas").getContext("webgl2");
+  assert_true(!!gl, "WebGL 2 context");
+  for (let i = 0; i < 3; i++) {
+    const deleted = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, deleted);
+    gl.deleteFramebuffer(deleted);
+    const bound = framebuffer(gl);
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, bound);
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, bound);
+    gl.deleteFramebuffer(deleted);
+    assert_equals(gl.getError(), gl.NO_ERROR);
+    assert_equals(gl.getParameter(gl.READ_FRAMEBUFFER_BINDING), bound);
+    assert_equals(gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING), bound);
+    assert_array_equals(readPixel(gl), [0, 255, 0, 255]);
+  }
+}, "WebGL 2");
+</script>

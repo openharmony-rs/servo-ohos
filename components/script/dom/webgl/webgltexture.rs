@@ -256,13 +256,31 @@ impl WebGLTexture {
         let face_index = self.face_index_for_target(&target);
         self.set_image_infos_at_level_and_face(level, face_index, image_info);
 
-        if let Some(fb) = self.attached_framebuffer.get() {
-            fb.update_status();
-        }
+        self.update_framebuffers();
 
         self.update_size();
 
         Ok(())
+    }
+
+    /// Updates the status of the framebuffers that can have an image of this texture attached
+    /// after its images changed: the framebuffer it was last attached to and the framebuffers
+    /// bound for drawing and for reading. Other framebuffers update their status when bound.
+    fn update_framebuffers(&self) {
+        let bound = self.upcast().context().map(|context| {
+            [
+                context.get_draw_framebuffer_slot().get(),
+                context.get_read_framebuffer_slot().get(),
+            ]
+        });
+        for framebuffer in self
+            .attached_framebuffer
+            .get()
+            .into_iter()
+            .chain(bound.into_iter().flatten().flatten())
+        {
+            framebuffer.invalidate_texture(self);
+        }
     }
 
     pub(crate) fn generate_mipmap(&self) -> WebGLResult<()> {
@@ -297,7 +315,9 @@ impl WebGLTexture {
         }
 
         let last_level = self.base_mipmap_level + base_image_info.get_max_mimap_levels() - 1;
-        self.populate_mip_chain(self.base_mipmap_level, last_level)
+        self.populate_mip_chain(self.base_mipmap_level, last_level)?;
+        self.update_framebuffers();
+        Ok(())
     }
 
     pub(crate) fn delete(&self, operation_fallibility: Operation) {
@@ -463,6 +483,7 @@ impl WebGLTexture {
 
         let mut ref_width = base_image_info.width;
         let mut ref_height = base_image_info.height;
+        let mut ref_depth = base_image_info.depth;
 
         if ref_width == 0 || ref_height == 0 {
             return Err(WebGLError::InvalidOperation);
@@ -475,11 +496,15 @@ impl WebGLTexture {
 
             ref_width = cmp::max(1, ref_width / 2);
             ref_height = cmp::max(1, ref_height / 2);
+            // The layers of an array texture are not reduced.
+            if self.target.get() == Some(constants::TEXTURE_3D) {
+                ref_depth = cmp::max(1, ref_depth / 2);
+            }
 
             let image_info = ImageInfo {
                 width: ref_width,
                 height: ref_height,
-                depth: 0,
+                depth: ref_depth,
                 internal_format: base_image_info.internal_format,
                 data_type: base_image_info.data_type,
             };
@@ -623,14 +648,15 @@ impl WebGLTexture {
 
             width = cmp::max(1, width / 2);
             height = cmp::max(1, height / 2);
-            depth = cmp::max(1, depth / 2);
+            // The layers of an array texture are not reduced.
+            if target != TexImageTarget::Texture2DArray {
+                depth = cmp::max(1, depth / 2);
+            }
         }
 
         self.immutable_levels.set(Some(levels));
 
-        if let Some(fb) = self.attached_framebuffer.get() {
-            fb.update_status();
-        }
+        self.update_framebuffers();
 
         self.update_size();
 
@@ -656,6 +682,11 @@ impl ImageInfo {
 
     pub(crate) fn height(&self) -> u32 {
         self.height
+    }
+
+    /// The depth of a 3D image or the layer count of an array image.
+    pub(crate) fn depth(&self) -> u32 {
+        self.depth
     }
 
     pub(crate) fn internal_format(&self) -> TexFormat {

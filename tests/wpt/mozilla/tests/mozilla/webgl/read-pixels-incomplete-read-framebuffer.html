@@ -1,0 +1,123 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>WebGL 2 reads check the completeness of the READ_FRAMEBUFFER binding, not the draw binding</title>
+<link rel="help" href="https://registry.khronos.org/webgl/specs/latest/2.0/#5.14">
+<link rel="help" href="https://registry.khronos.org/OpenGL/specs/es/3.0/es_spec_3.0.pdf#nameddest=subsection.4.3.2">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+function textureFramebuffer(gl, internalFormat, color) {
+  const texture = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, texture);
+  gl.texStorage2D(gl.TEXTURE_2D, 1, internalFormat, 1, 1);
+  const fb = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+  if (color) {
+    gl.clearColor(...color);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+  }
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  return fb;
+}
+
+function renderbufferFramebuffer(gl, attachment, samples, internalFormat) {
+  const rb = gl.createRenderbuffer();
+  gl.bindRenderbuffer(gl.RENDERBUFFER, rb);
+  gl.renderbufferStorageMultisample(gl.RENDERBUFFER, samples, internalFormat, 1, 1);
+  const fb = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+  gl.framebufferRenderbuffer(gl.FRAMEBUFFER, attachment, gl.RENDERBUFFER, rb);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  return fb;
+}
+
+function readIntoArray(gl, format, type, array) {
+  gl.readPixels(0, 0, 1, 1, format, type, array);
+  return gl.getError();
+}
+
+function readIntoBuffer(gl, format, type, bytes) {
+  const buffer = gl.createBuffer();
+  gl.bindBuffer(gl.PIXEL_PACK_BUFFER, buffer);
+  gl.bufferData(gl.PIXEL_PACK_BUFFER, new Uint8Array(bytes.length).fill(7), gl.STREAM_READ);
+  gl.readPixels(0, 0, 1, 1, format, type, 0);
+  const error = gl.getError();
+  gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, bytes);
+  gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+  return error;
+}
+
+function queryReadPair(gl) {
+  return [gl.IMPLEMENTATION_COLOR_READ_FORMAT, gl.IMPLEMENTATION_COLOR_READ_TYPE].map(pname => {
+    const value = gl.getParameter(pname);
+    return [value, gl.getError()];
+  });
+}
+
+function context() {
+  const gl = document.createElement("canvas").getContext("webgl2");
+  assert_true(!!gl, "WebGL 2 context");
+  return gl;
+}
+
+test(function() {
+  const gl = context();
+  // RGBA32F is not color-renderable without EXT_color_buffer_float.
+  const read = textureFramebuffer(gl, gl.RGBA32F, null);
+  gl.bindFramebuffer(gl.READ_FRAMEBUFFER, read);
+  assert_equals(gl.getError(), gl.NO_ERROR, "setup");
+  assert_equals(gl.checkFramebufferStatus(gl.READ_FRAMEBUFFER), gl.FRAMEBUFFER_INCOMPLETE_ATTACHMENT);
+  assert_equals(gl.checkFramebufferStatus(gl.DRAW_FRAMEBUFFER), gl.FRAMEBUFFER_COMPLETE);
+
+  assert_equals(readIntoArray(gl, gl.RGBA, gl.FLOAT, new Float32Array(4)), gl.INVALID_FRAMEBUFFER_OPERATION, "RGBA/FLOAT into an array");
+  assert_equals(readIntoArray(gl, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4)), gl.INVALID_FRAMEBUFFER_OPERATION, "RGBA/UNSIGNED_BYTE into an array");
+  const bytes = new Uint8Array(16);
+  assert_equals(readIntoBuffer(gl, gl.RGBA, gl.FLOAT, bytes), gl.INVALID_FRAMEBUFFER_OPERATION, "RGBA/FLOAT into a pixel pack buffer");
+  assert_array_equals(Array.from(bytes), new Array(16).fill(7), "pixel pack buffer untouched");
+  assert_array_equals(queryReadPair(gl).flat(), [null, gl.INVALID_OPERATION, null, gl.INVALID_OPERATION], "IMPLEMENTATION_COLOR_READ_FORMAT/TYPE");
+}, "An incomplete READ_FRAMEBUFFER cannot be read while the draw framebuffer is complete");
+
+for (const [name, makeDraw] of [
+  ["an incomplete draw framebuffer", gl => textureFramebuffer(gl, gl.RGBA32F, null)],
+  ["a draw framebuffer with only a depth image", gl => renderbufferFramebuffer(gl, gl.DEPTH_ATTACHMENT, 0, gl.DEPTH_COMPONENT16)],
+]) {
+  test(function() {
+    const gl = context();
+    const read = textureFramebuffer(gl, gl.RGBA8, [0, 1, 0, 1]);
+    const draw = makeDraw(gl);
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, read);
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, draw);
+    assert_equals(gl.getError(), gl.NO_ERROR, "setup");
+    assert_equals(gl.checkFramebufferStatus(gl.READ_FRAMEBUFFER), gl.FRAMEBUFFER_COMPLETE);
+
+    const pixel = new Uint8Array(4);
+    assert_equals(readIntoArray(gl, gl.RGBA, gl.UNSIGNED_BYTE, pixel), gl.NO_ERROR, "into an array");
+    assert_array_equals(Array.from(pixel), [0, 255, 0, 255], "array");
+    const bytes = new Uint8Array(4);
+    assert_equals(readIntoBuffer(gl, gl.RGBA, gl.UNSIGNED_BYTE, bytes), gl.NO_ERROR, "into a pixel pack buffer");
+    assert_array_equals(Array.from(bytes), [0, 255, 0, 255], "pixel pack buffer");
+    const [[format, formatError], [type, typeError]] = queryReadPair(gl);
+    assert_equals(formatError, gl.NO_ERROR, "IMPLEMENTATION_COLOR_READ_FORMAT");
+    assert_equals(typeError, gl.NO_ERROR, "IMPLEMENTATION_COLOR_READ_TYPE");
+    assert_not_equals(format, null);
+    assert_not_equals(type, null);
+    assert_equals(gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING), draw);
+  }, `A complete READ_FRAMEBUFFER can be read with ${name}`);
+}
+
+test(function() {
+  const gl = context();
+  const samples = gl.getInternalformatParameter(gl.RENDERBUFFER, gl.RGBA8, gl.SAMPLES);
+  assert_implements_optional(samples.length > 0, "multisampled RGBA8 renderbuffers");
+  const read = renderbufferFramebuffer(gl, gl.COLOR_ATTACHMENT0, samples[samples.length - 1], gl.RGBA8);
+  gl.bindFramebuffer(gl.READ_FRAMEBUFFER, read);
+  assert_equals(gl.getError(), gl.NO_ERROR, "setup");
+  assert_equals(gl.checkFramebufferStatus(gl.READ_FRAMEBUFFER), gl.FRAMEBUFFER_COMPLETE);
+
+  assert_equals(readIntoArray(gl, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4)), gl.INVALID_OPERATION, "into an array");
+  const bytes = new Uint8Array(4);
+  assert_equals(readIntoBuffer(gl, gl.RGBA, gl.UNSIGNED_BYTE, bytes), gl.INVALID_OPERATION, "into a pixel pack buffer");
+  assert_array_equals(Array.from(bytes), [7, 7, 7, 7], "pixel pack buffer untouched");
+}, "A multisampled READ_FRAMEBUFFER cannot be read directly");
+</script>

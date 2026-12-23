@@ -85,6 +85,8 @@ pub(crate) struct WebGLRenderbuffer {
     ever_bound: Cell<bool>,
     size: Cell<Option<(i32, i32)>>,
     internal_format: Cell<Option<u32>>,
+    /// The sample count of the last storage request; 0 for a single-sampled renderbuffer.
+    samples: Cell<i32>,
     is_initialized: Cell<bool>,
     attached_framebuffer: MutNullableDom<WebGLFramebuffer>,
     droppable: DroppableWebGLRenderbuffer,
@@ -97,6 +99,7 @@ impl WebGLRenderbuffer {
             ever_bound: Cell::new(false),
             internal_format: Cell::new(None),
             size: Cell::new(None),
+            samples: Cell::new(0),
             is_initialized: Cell::new(false),
             attached_framebuffer: Default::default(),
             droppable: DroppableWebGLRenderbuffer {
@@ -143,6 +146,10 @@ impl WebGLRenderbuffer {
 
     pub(crate) fn internal_format(&self) -> u32 {
         self.internal_format.get().unwrap_or(constants::RGBA4)
+    }
+
+    pub(crate) fn samples(&self) -> i32 {
+        self.samples.get()
     }
 
     pub(crate) fn mark_initialized(&self) {
@@ -204,10 +211,21 @@ impl WebGLRenderbuffer {
         }
 
         self.internal_format.set(Some(internal_format));
+        self.samples.set(sample_count);
         self.is_initialized.set(false);
+        self.size.set(Some((width, height)));
 
-        if let Some(fb) = self.attached_framebuffer.get() {
-            fb.update_status();
+        // The framebuffer it was last attached to and the bound ones; other framebuffers update
+        // their status and initialization when bound.
+        for fb in self.attached_framebuffer.get().into_iter().chain(
+            [
+                context.get_draw_framebuffer_slot().get(),
+                context.get_read_framebuffer_slot().get(),
+            ]
+            .into_iter()
+            .flatten(),
+        ) {
+            fb.invalidate_renderbuffer(self);
         }
 
         let command = match sample_count {
@@ -226,8 +244,6 @@ impl WebGLRenderbuffer {
             ),
         };
         self.upcast().send_command(command);
-
-        self.size.set(Some((width, height)));
         Ok(())
     }
 

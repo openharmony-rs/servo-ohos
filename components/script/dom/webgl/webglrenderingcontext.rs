@@ -474,10 +474,6 @@ impl WebGLRenderingContext {
         Ok(Cow::Owned(block))
     }
 
-    pub(crate) fn bound_draw_framebuffer(&self) -> Option<DomRoot<WebGLFramebuffer>> {
-        self.bound_draw_framebuffer.get()
-    }
-
     pub(crate) fn current_vao(&self, cx: &mut JSContext) -> DomRoot<WebGLVertexArrayObjectOES> {
         self.current_vao.or_init(|| {
             DomRoot::from_ref(
@@ -1029,10 +1025,6 @@ impl WebGLRenderingContext {
                 });
             },
         }
-
-        if let Some(fb) = self.bound_draw_framebuffer.get() {
-            fb.invalidate_texture(texture);
-        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1465,17 +1457,6 @@ impl WebGLRenderingContext {
         }
     }
 
-    pub(crate) fn initialize_framebuffer(&self, clear_bits: u32) {
-        if clear_bits == 0 {
-            return;
-        }
-        self.send_command(WebGLCommand::InitializeFramebuffer {
-            color: clear_bits & constants::COLOR_BUFFER_BIT != 0,
-            depth: clear_bits & constants::DEPTH_BUFFER_BIT != 0,
-            stencil: clear_bits & constants::STENCIL_BUFFER_BIT != 0,
-        });
-    }
-
     pub(crate) fn extension_manager(&self) -> &WebGLExtensions {
         &self.extension_manager
     }
@@ -1691,6 +1672,22 @@ impl WebGLRenderingContext {
         &self.bound_read_framebuffer
     }
 
+    /// Returns each framebuffer binding with the target that binds it alone: DRAW_FRAMEBUFFER
+    /// (FRAMEBUFFER in WebGL 1, which has only this binding) and READ_FRAMEBUFFER.
+    fn framebuffer_bindings(&self) -> [(u32, &MutNullableDom<WebGLFramebuffer>); 2] {
+        let draw_target = match self.webgl_version() {
+            WebGLVersion::WebGL1 => constants::FRAMEBUFFER,
+            WebGLVersion::WebGL2 => WebGL2RenderingContextConstants::DRAW_FRAMEBUFFER,
+        };
+        [
+            (draw_target, &self.bound_draw_framebuffer),
+            (
+                WebGL2RenderingContextConstants::READ_FRAMEBUFFER,
+                &self.bound_read_framebuffer,
+            ),
+        ]
+    }
+
     pub(crate) fn validate_new_framebuffer_binding(
         &self,
         framebuffer: Option<&WebGLFramebuffer>,
@@ -1750,10 +1747,11 @@ impl WebGLRenderingContext {
             self.bound_renderbuffer.get().ok_or(InvalidOperation),
             return
         );
-        handle_potential_webgl_error!(self, rb.storage(samples, internal_format, width, height));
-        if let Some(fb) = self.bound_draw_framebuffer.get() {
-            fb.invalidate_renderbuffer(&rb);
-        }
+        handle_potential_webgl_error!(
+            self,
+            rb.storage(samples, internal_format, width, height),
+            return
+        );
 
         // FIXME: https://github.com/servo/servo/issues/13710
     }
@@ -1823,10 +1821,6 @@ impl WebGLRenderingContext {
             size: Size2D::new(width, height),
             data: data.into(),
         });
-
-        if let Some(fb) = self.bound_draw_framebuffer.get() {
-            fb.invalidate_texture(&texture);
-        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2184,12 +2178,14 @@ impl CanvasContext for WebGLRenderingContext {
             ));
         }
 
-        // Bound framebuffer must not change when the canvas is resized.
+        // Bound framebuffers must not change when the canvas is resized.
         // Right now surfman generates a new FBO on resize.
-        // Send a command to re-bind the framebuffer, if any.
-        if let Some(fbo) = self.bound_draw_framebuffer.get() {
-            let id = WebGLFramebufferBindingRequest::Explicit(fbo.id());
-            self.send_command(WebGLCommand::BindFramebuffer(constants::FRAMEBUFFER, id));
+        // Send commands to re-bind the framebuffers, if any, each to its own target.
+        for (target, slot) in self.framebuffer_bindings() {
+            if let Some(fbo) = slot.get() {
+                let id = WebGLFramebufferBindingRequest::Explicit(fbo.id());
+                self.send_command(WebGLCommand::BindFramebuffer(target, id));
+            }
         }
     }
 
@@ -3105,10 +3101,6 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
         );
 
         self.send_command(msg);
-
-        if let Some(framebuffer) = self.bound_draw_framebuffer.get() {
-            framebuffer.invalidate_texture(&texture);
-        }
     }
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.8>
@@ -3383,14 +3375,14 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
             if let Err(error) = self.validate_ownership(framebuffer) {
                 return self.webgl_error(error);
             }
-            if let Some(bound_object) = self.bound_draw_framebuffer.get() &&
-                bound_object.id() == framebuffer.id()
-            {
-                self.bound_draw_framebuffer.set(None);
-                self.send_command(WebGLCommand::BindFramebuffer(
-                    framebuffer.target().unwrap(),
-                    WebGLFramebufferBindingRequest::Default,
-                ));
+            // Deleting it again has no effect; GL may have given its name to a new framebuffer.
+            if framebuffer.is_deleted() {
+                return;
+            }
+            for (target, slot) in self.framebuffer_bindings() {
+                if slot.get().is_some_and(|bound| &*bound == framebuffer) {
+                    self.bind_framebuffer_to(target, None, slot);
+                }
             }
             framebuffer.delete(Operation::Infallible)
         }

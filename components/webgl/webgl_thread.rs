@@ -39,10 +39,10 @@ use servo_canvas_traits::webgl;
 use servo_canvas_traits::webgl::WebXRCommand;
 use servo_canvas_traits::webgl::{
     ActiveAttribInfo, ActiveUniformBlockInfo, ActiveUniformInfo, AlphaTreatment,
-    GLContextAttributes, GLLimits, GlType, InternalFormatIntVec, ProgramLinkInfo, TexDataType,
-    TexFormat, WebGLBufferId, WebGLChan, WebGLCommand, WebGLCommandBacktrace, WebGLContextId,
-    WebGLCreateContextResult, WebGLFramebufferBindingRequest, WebGLFramebufferId, WebGLMsg,
-    WebGLMsgSender, WebGLProgramId, WebGLQueryId, WebGLRenderbufferId, WebGLSLVersion,
+    GLContextAttributes, GLLimits, GlType, InternalFormatIntVec, ProgramLinkInfo, TexComponentType,
+    TexDataType, TexFormat, WebGLBufferId, WebGLChan, WebGLCommand, WebGLCommandBacktrace,
+    WebGLContextId, WebGLCreateContextResult, WebGLFramebufferBindingRequest, WebGLFramebufferId,
+    WebGLMsg, WebGLMsgSender, WebGLProgramId, WebGLQueryId, WebGLRenderbufferId, WebGLSLVersion,
     WebGLSamplerId, WebGLShaderId, WebGLSyncId, WebGLTextureId, WebGLVersion, WebGLVertexArrayId,
     YAxisTreatment, bytes_per_pixel,
 };
@@ -96,6 +96,7 @@ pub struct GLState {
     color_write_mask: [bool; 4],
     clear_color: (f32, f32, f32, f32),
     scissor_test_enabled: bool,
+    rasterizer_discard_enabled: bool,
     // The WebGL view of the stencil write mask (see comment re `color_write_mask`)
     stencil_write_mask: (u32, u32),
     // Kept here rather than read back: glGetIntegerv cannot return a full GLuint.
@@ -209,6 +210,7 @@ impl Default for GLState {
             color_write_mask: [true, true, true, true],
             clear_color: (0., 0., 0., 0.),
             scissor_test_enabled: false,
+            rasterizer_discard_enabled: false,
             // GL's initial stencil writemask is all ones.
             stencil_write_mask: (u32::MAX, u32::MAX),
             stencil_value_mask: (u32::MAX, u32::MAX),
@@ -1203,6 +1205,10 @@ impl WebGLImpl {
                     state.stencil_test_enabled = false;
                     state.restore_stencil_invariant(gl);
                 },
+                gl::RASTERIZER_DISCARD => {
+                    state.rasterizer_discard_enabled = false;
+                    unsafe { gl.disable(cap) };
+                },
                 _ => unsafe { gl.disable(cap) },
             },
             WebGLCommand::Enable(cap) => match cap {
@@ -1217,6 +1223,10 @@ impl WebGLImpl {
                 gl::STENCIL_TEST => {
                     state.stencil_test_enabled = true;
                     state.restore_stencil_invariant(gl);
+                },
+                gl::RASTERIZER_DISCARD => {
+                    state.rasterizer_discard_enabled = true;
+                    unsafe { gl.enable(cap) };
                 },
                 _ => unsafe { gl.enable(cap) },
             },
@@ -2465,10 +2475,18 @@ impl WebGLImpl {
                 gl.uniform_block_binding(program_id.glow(), block_idx, block_binding)
             },
             WebGLCommand::InitializeFramebuffer {
+                ref color,
+                depth,
+                stencil,
+                ref draw_buffers,
+            } => Self::initialize_framebuffer(
+                gl,
+                state,
                 color,
                 depth,
                 stencil,
-            } => Self::initialize_framebuffer(gl, state, color, depth, stencil),
+                draw_buffers.as_deref(),
+            ),
             WebGLCommand::BeginQuery(target, query_id) => {
                 unsafe { gl.begin_query(target, query_id.glow()) };
             },
@@ -2611,9 +2629,15 @@ impl WebGLImpl {
         }
     }
 
-    fn initialize_framebuffer(gl: &Gl, state: &GLState, color: bool, depth: bool, stencil: bool) {
-        let bits = [
-            (color, gl::COLOR_BUFFER_BIT),
+    fn initialize_framebuffer(
+        gl: &Gl,
+        state: &GLState,
+        color: &[(u32, TexComponentType)],
+        depth: bool,
+        stencil: bool,
+        draw_buffers: Option<&[u32]>,
+    ) {
+        let mut bits = [
             (depth, gl::DEPTH_BUFFER_BIT),
             (stencil, gl::STENCIL_BUFFER_BIT),
         ]
@@ -2624,6 +2648,9 @@ impl WebGLImpl {
 
         unsafe {
             gl.disable(gl::SCISSOR_TEST);
+            if state.rasterizer_discard_enabled {
+                gl.disable(gl::RASTERIZER_DISCARD);
+            }
             gl.color_mask(true, true, true, true);
             gl.clear_color(0., 0., 0., 0.);
             gl.depth_mask(true);
@@ -2631,7 +2658,44 @@ impl WebGLImpl {
             gl.stencil_mask_separate(gl::FRONT, 0xFFFFFFFF);
             gl.stencil_mask_separate(gl::BACK, 0xFFFFFFFF);
             gl.clear_stencil(0);
-            gl.clear(bits);
+            match draw_buffers {
+                // Select only the attachments to clear, each at the draw buffer of its index,
+                // so that no other image is cleared, and clear them with their component type.
+                Some(draw_buffers) if !color.is_empty() => {
+                    let count = color.iter().map(|&(index, _)| index + 1).max().unwrap_or(0);
+                    let selected: Vec<u32> = (0..count)
+                        .map(|index| {
+                            if color.iter().any(|&(i, _)| i == index) {
+                                gl::COLOR_ATTACHMENT0 + index
+                            } else {
+                                gl::NONE
+                            }
+                        })
+                        .collect();
+                    gl.draw_buffers(&selected);
+                    for &(index, component_type) in color {
+                        match component_type {
+                            TexComponentType::SignedInt => {
+                                gl.clear_buffer_i32_slice(gl::COLOR, index, &[0; 4])
+                            },
+                            TexComponentType::UnsignedInt => {
+                                gl.clear_buffer_u32_slice(gl::COLOR, index, &[0; 4])
+                            },
+                            _ => gl.clear_buffer_f32_slice(gl::COLOR, index, &[0.; 4]),
+                        }
+                    }
+                    gl.draw_buffers(draw_buffers);
+                },
+                // WebGL 1 has one color attachment, which is its draw buffer.
+                None if !color.is_empty() => bits |= gl::COLOR_BUFFER_BIT,
+                _ => {},
+            }
+            if bits != 0 {
+                gl.clear(bits);
+            }
+            if state.rasterizer_discard_enabled {
+                gl.enable(gl::RASTERIZER_DISCARD);
+            }
         }
 
         state.restore_invariant(gl);

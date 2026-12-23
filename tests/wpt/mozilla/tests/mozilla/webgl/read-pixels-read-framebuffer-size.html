@@ -1,0 +1,195 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>WebGL 2 readPixels clips to the READ_FRAMEBUFFER and prepares it without changing the draw binding</title>
+<link rel="help" href="https://registry.khronos.org/webgl/specs/latest/1.0/#5.14.12">
+<link rel="help" href="https://registry.khronos.org/OpenGL/specs/es/3.0/es_spec_3.0.pdf#nameddest=subsection.4.3.2">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+// A framebuffer of width x 1 RGBA8 texels with the given colors, from left to right.
+function framebuffer(gl, colors) {
+  const texture = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, texture);
+  gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, colors.length, 1);
+  const fb = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+  gl.enable(gl.SCISSOR_TEST);
+  colors.forEach((color, x) => {
+    gl.scissor(x, 0, 1, 1);
+    gl.clearColor(...color);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+  });
+  gl.disable(gl.SCISSOR_TEST);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  return fb;
+}
+
+function readIntoArray(gl, x, width) {
+  const pixels = new Uint8Array(4 * width).fill(7);
+  gl.readPixels(x, 0, width, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+  assert_equals(gl.getError(), gl.NO_ERROR, `readPixels(${x}, 0, ${width}, 1) into an array`);
+  return Array.from(pixels);
+}
+
+function readIntoBuffer(gl, x, width, bytes = 4 * width) {
+  const buffer = gl.createBuffer();
+  gl.bindBuffer(gl.PIXEL_PACK_BUFFER, buffer);
+  gl.bufferData(gl.PIXEL_PACK_BUFFER, new Uint8Array(bytes).fill(7), gl.STREAM_READ);
+  gl.readPixels(x, 0, width, 1, gl.RGBA, gl.UNSIGNED_BYTE, 0);
+  assert_equals(gl.getError(), gl.NO_ERROR, `readPixels(${x}, 0, ${width}, 1) into a pixel pack buffer`);
+  const pixels = new Uint8Array(bytes);
+  gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, pixels);
+  gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+  return Array.from(pixels);
+}
+
+function context() {
+  const gl = document.createElement("canvas").getContext("webgl2");
+  assert_true(!!gl, "WebGL 2 context");
+  return gl;
+}
+
+const RED = [1, 0, 0, 1];
+const GREEN = [0, 1, 0, 1];
+const BLUE = [0, 0, 1, 1];
+
+function checkDrawFramebuffer(gl, draw, expected) {
+  assert_equals(gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING), draw, "DRAW_FRAMEBUFFER_BINDING");
+  const read = gl.getParameter(gl.READ_FRAMEBUFFER_BINDING);
+  gl.bindFramebuffer(gl.READ_FRAMEBUFFER, draw);
+  assert_array_equals(readIntoArray(gl, 0, expected.length / 4), expected, "draw framebuffer contents");
+  gl.bindFramebuffer(gl.READ_FRAMEBUFFER, read);
+}
+
+test(function() {
+  const gl = context();
+  const read = framebuffer(gl, [BLUE, GREEN]);
+  const draw = framebuffer(gl, [RED]);
+  gl.bindFramebuffer(gl.READ_FRAMEBUFFER, read);
+  gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, draw);
+  assert_array_equals(readIntoArray(gl, 1, 1), [0, 255, 0, 255]);
+  assert_array_equals(readIntoArray(gl, 0, 2), [0, 0, 255, 255, 0, 255, 0, 255]);
+  assert_array_equals(readIntoBuffer(gl, 1, 1), [0, 255, 0, 255]);
+  checkDrawFramebuffer(gl, draw, [255, 0, 0, 255]);
+}, "readPixels from a READ_FRAMEBUFFER wider than the draw framebuffer");
+
+test(function() {
+  const gl = context();
+  const read = framebuffer(gl, [GREEN]);
+  const draw = framebuffer(gl, [RED, RED]);
+  gl.bindFramebuffer(gl.READ_FRAMEBUFFER, read);
+  gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, draw);
+  // Pixels outside the read framebuffer leave the destination untouched.
+  assert_array_equals(readIntoArray(gl, 0, 2), [0, 255, 0, 255, 7, 7, 7, 7]);
+  assert_array_equals(readIntoArray(gl, 1, 1), [7, 7, 7, 7]);
+  assert_array_equals(readIntoBuffer(gl, 1, 1), [7, 7, 7, 7]);
+  checkDrawFramebuffer(gl, draw, [255, 0, 0, 255, 255, 0, 0, 255]);
+}, "readPixels from a READ_FRAMEBUFFER narrower than the draw framebuffer");
+
+test(function() {
+  const gl = context();
+  const read = framebuffer(gl, [BLUE, GREEN]);
+  const draw = framebuffer(gl, [RED]);
+  gl.bindFramebuffer(gl.READ_FRAMEBUFFER, read);
+  gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, draw);
+  const blue = [0, 0, 255, 255];
+  const green = [0, 255, 0, 255];
+  const outside = [7, 7, 7, 7];
+  assert_array_equals(readIntoBuffer(gl, 1, 2), [...green, ...outside]);
+  assert_array_equals(readIntoBuffer(gl, -1, 2), [...outside, ...blue]);
+  assert_array_equals(readIntoBuffer(gl, -1, 4), [...outside, ...blue, ...green, ...outside]);
+  checkDrawFramebuffer(gl, draw, [255, 0, 0, 255]);
+  // Skipped pixels keep their place in the buffer.
+  gl.pixelStorei(gl.PACK_ROW_LENGTH, 5);
+  gl.pixelStorei(gl.PACK_SKIP_PIXELS, 1);
+  assert_array_equals(readIntoBuffer(gl, -1, 4, 20), [...outside, ...outside, ...blue, ...green, ...outside]);
+}, "readPixels into a pixel pack buffer partly outside the READ_FRAMEBUFFER");
+
+test(function() {
+  const gl = context();
+  const draw = framebuffer(gl, [BLUE]);
+  const rb = gl.createRenderbuffer();
+  gl.bindRenderbuffer(gl.RENDERBUFFER, rb);
+  gl.renderbufferStorage(gl.RENDERBUFFER, gl.RGBA8, 1, 1);
+  const read = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.READ_FRAMEBUFFER, read);
+  gl.framebufferRenderbuffer(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, rb);
+  gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, draw);
+  assert_array_equals(readIntoArray(gl, 0, 1), [0, 0, 0, 0], "a new renderbuffer reads as zero");
+  checkDrawFramebuffer(gl, draw, [0, 0, 255, 255]);
+  gl.clearColor(...GREEN);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  checkDrawFramebuffer(gl, draw, [0, 255, 0, 255]);
+}, "readPixels from a new renderbuffer bound only to READ_FRAMEBUFFER keeps the draw binding");
+
+test(function() {
+  const gl = context();
+  gl.clearColor(...BLUE);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  const read = readOnlyRenderbuffer(gl, 1, 1);
+  assert_array_equals(readIntoArray(gl, 0, 1), [0, 0, 0, 0], "a new renderbuffer reads as zero");
+  checkDrawFramebuffer(gl, null, [0, 0, 255, 255]);
+  gl.clearColor(...GREEN);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  checkDrawFramebuffer(gl, null, [0, 255, 0, 255]);
+  assert_array_equals(readIntoArray(gl, 0, 1), [0, 0, 0, 0], "the renderbuffer was not drawn to");
+}, "readPixels from a new renderbuffer bound only to READ_FRAMEBUFFER keeps drawing to the canvas");
+
+// A framebuffer bound only to READ_FRAMEBUFFER with a renderbuffer of width x height, or one
+// without storage when width is null.
+function readOnlyRenderbuffer(gl, width, height) {
+  const rb = gl.createRenderbuffer();
+  gl.bindRenderbuffer(gl.RENDERBUFFER, rb);
+  const read = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.READ_FRAMEBUFFER, read);
+  gl.framebufferRenderbuffer(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, rb);
+  if (width !== null) {
+    gl.renderbufferStorage(gl.RENDERBUFFER, gl.RGBA8, width, height);
+  }
+  return read;
+}
+
+function fill(gl, fb, color) {
+  gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, fb);
+  gl.clearColor(...color);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+}
+
+test(function() {
+  const gl = context();
+  readOnlyRenderbuffer(gl, null);
+  gl.renderbufferStorage(gl.RENDERBUFFER, gl.RGBA8, 2, 1);
+  assert_equals(gl.checkFramebufferStatus(gl.READ_FRAMEBUFFER), gl.FRAMEBUFFER_COMPLETE);
+  assert_array_equals(readIntoArray(gl, 0, 2), [0, 0, 0, 0, 0, 0, 0, 0]);
+}, "renderbufferStorage after attaching to a framebuffer bound only to READ_FRAMEBUFFER");
+
+test(function() {
+  const gl = context();
+  const read = readOnlyRenderbuffer(gl, 1, 1);
+  fill(gl, read, RED);
+  assert_array_equals(readIntoArray(gl, 0, 1), [255, 0, 0, 255]);
+  gl.renderbufferStorage(gl.RENDERBUFFER, gl.RGBA8, 2, 1);
+  assert_array_equals(readIntoArray(gl, 0, 2), [0, 0, 0, 0, 0, 0, 0, 0], "new storage reads as zero");
+  assert_array_equals(readIntoBuffer(gl, 1, 1), [0, 0, 0, 0], "pixel pack buffer");
+}, "renderbufferStorage with a larger size on a framebuffer bound only to READ_FRAMEBUFFER");
+
+test(function() {
+  const gl = context();
+  const read = readOnlyRenderbuffer(gl, 2, 1);
+  fill(gl, read, RED);
+  gl.renderbufferStorage(gl.RENDERBUFFER, gl.RGBA8, 1, 1);
+  assert_array_equals(readIntoArray(gl, 0, 2), [0, 0, 0, 0, 7, 7, 7, 7]);
+  assert_array_equals(readIntoArray(gl, 1, 1), [7, 7, 7, 7]);
+}, "renderbufferStorage with a smaller size on a framebuffer bound only to READ_FRAMEBUFFER");
+
+test(function() {
+  const gl = context();
+  readOnlyRenderbuffer(gl, 1, 1);
+  gl.renderbufferStorage(gl.RENDERBUFFER, gl.RGBA8, 0, 0);
+  assert_equals(gl.checkFramebufferStatus(gl.READ_FRAMEBUFFER), gl.FRAMEBUFFER_INCOMPLETE_ATTACHMENT);
+  gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
+  assert_equals(gl.getError(), gl.INVALID_FRAMEBUFFER_OPERATION);
+}, "renderbufferStorage with a size of zero on a framebuffer bound only to READ_FRAMEBUFFER");
+</script>

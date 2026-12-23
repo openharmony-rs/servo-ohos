@@ -1,0 +1,150 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Framebuffer completeness and reads use the attached image: its storage, face and layer</title>
+<link rel="help" href="https://registry.khronos.org/OpenGL/specs/es/3.0/es_spec_3.0.pdf#nameddest=subsubsection.4.4.4.1">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+function context(version = "webgl2") {
+  const gl = document.createElement("canvas").getContext(version);
+  assert_true(!!gl, `${version} context`);
+  return gl;
+}
+
+function texture2d(gl, internalFormat) {
+  const texture = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, texture);
+  gl.texStorage2D(gl.TEXTURE_2D, 1, internalFormat, 1, 1);
+  return texture;
+}
+
+for (const [name, allocate] of [
+  ["without storage", () => {}],
+  ["of size zero", gl => gl.renderbufferStorage(gl.RENDERBUFFER, gl.RGBA8, 0, 0)],
+]) {
+  test(function() {
+    const gl = context();
+    gl.bindRenderbuffer(gl.RENDERBUFFER, gl.createRenderbuffer());
+    allocate(gl);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer());
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, gl.getParameter(gl.RENDERBUFFER_BINDING));
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, texture2d(gl, gl.RGBA8), 0);
+    assert_not_equals(gl.checkFramebufferStatus(gl.FRAMEBUFFER), gl.FRAMEBUFFER_COMPLETE);
+    gl.readBuffer(gl.COLOR_ATTACHMENT1);
+    gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
+    assert_equals(gl.getError(), gl.INVALID_FRAMEBUFFER_OPERATION, "readPixels");
+  }, `A renderbuffer ${name} next to a complete attachment`);
+}
+
+test(function() {
+  const gl = context();
+  gl.bindRenderbuffer(gl.RENDERBUFFER, gl.createRenderbuffer());
+  gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer());
+  gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, gl.getParameter(gl.RENDERBUFFER_BINDING));
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, texture2d(gl, gl.RGBA16F), 0);
+  assert_implements_optional(!!gl.getExtension("EXT_color_buffer_half_float"), "EXT_color_buffer_half_float");
+  assert_equals(gl.checkFramebufferStatus(gl.FRAMEBUFFER), gl.FRAMEBUFFER_INCOMPLETE_ATTACHMENT);
+}, "A renderbuffer without storage keeps a framebuffer incomplete when an extension makes the other attachment renderable");
+
+test(function() {
+  const gl = context("webgl");
+  gl.bindRenderbuffer(gl.RENDERBUFFER, gl.createRenderbuffer());
+  const color = gl.getParameter(gl.RENDERBUFFER_BINDING);
+  const depth = gl.createRenderbuffer();
+  gl.bindRenderbuffer(gl.RENDERBUFFER, depth);
+  gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT16, 1, 1);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer());
+  gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, color);
+  gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depth);
+  assert_equals(gl.checkFramebufferStatus(gl.FRAMEBUFFER), gl.FRAMEBUFFER_INCOMPLETE_ATTACHMENT);
+}, "WebGL 1: a color renderbuffer without storage next to a depth renderbuffer");
+
+for (const [name, target, depth, level, layer, complete] of [
+  ["layer 1 of a one-layer array texture", "TEXTURE_2D_ARRAY", 1, 0, 1, false],
+  ["layer 0 of a one-layer array texture", "TEXTURE_2D_ARRAY", 1, 0, 0, true],
+  ["layer 2 of level 1 of a three-layer array texture", "TEXTURE_2D_ARRAY", 3, 1, 2, true],
+  ["layer 2 of a 3D texture of depth 2", "TEXTURE_3D", 2, 0, 2, false],
+  ["layer 1 of level 1 of a 3D texture of depth 4", "TEXTURE_3D", 4, 1, 1, true],
+  ["layer 2 of level 1 of a 3D texture of depth 4", "TEXTURE_3D", 4, 1, 2, false],
+]) {
+  test(function() {
+    const gl = context();
+    const texture = gl.createTexture();
+    gl.bindTexture(gl[target], texture);
+    gl.texStorage3D(gl[target], 2, gl.RGBA8, 4, 4, depth);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer());
+    gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, texture, level, layer);
+    assert_equals(gl.getError(), gl.NO_ERROR, "framebufferTextureLayer");
+    const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+    if (complete) {
+      assert_equals(status, gl.FRAMEBUFFER_COMPLETE);
+    } else {
+      assert_equals(status, gl.FRAMEBUFFER_INCOMPLETE_ATTACHMENT);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      assert_equals(gl.getError(), gl.INVALID_FRAMEBUFFER_OPERATION, "clear");
+    }
+  }, `${name}`);
+}
+
+test(function() {
+  const gl = context();
+  const texture = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_3D, texture);
+  gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGBA8, 4, 4, 4, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  gl.generateMipmap(gl.TEXTURE_3D);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer());
+  gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, texture, 1, 1);
+  assert_equals(gl.checkFramebufferStatus(gl.FRAMEBUFFER), gl.FRAMEBUFFER_COMPLETE, "layer 1 of level 1");
+  gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, texture, 1, 2);
+  assert_equals(gl.checkFramebufferStatus(gl.FRAMEBUFFER), gl.FRAMEBUFFER_INCOMPLETE_ATTACHMENT, "layer 2 of level 1");
+}, "Layers of a generated level of a 3D texture");
+
+for (const version of ["webgl", "webgl2"]) {
+  test(function() {
+    const gl = context(version);
+    const texture = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_CUBE_MAP, texture);
+    gl.texImage2D(gl.TEXTURE_CUBE_MAP_NEGATIVE_X, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer());
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_CUBE_MAP_NEGATIVE_X, texture, 0);
+    assert_equals(gl.checkFramebufferStatus(gl.FRAMEBUFFER), gl.FRAMEBUFFER_COMPLETE);
+  }, `${version}: a cube face defined without the positive X face`);
+
+  test(function() {
+    const gl = context(version);
+    const texture = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_CUBE_MAP, texture);
+    gl.texImage2D(gl.TEXTURE_CUBE_MAP_POSITIVE_X, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.texImage2D(gl.TEXTURE_CUBE_MAP_NEGATIVE_Z, 0, gl.RGBA, 2, 2, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer());
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_CUBE_MAP_NEGATIVE_Z, texture, 0);
+    assert_equals(gl.checkFramebufferStatus(gl.FRAMEBUFFER), gl.FRAMEBUFFER_COMPLETE);
+    gl.clearColor(0, 1, 0, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    const pixel = new Uint8Array(4);
+    gl.readPixels(1, 1, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+    assert_equals(gl.getError(), gl.NO_ERROR, "clear and readPixels");
+    assert_array_equals(Array.from(pixel), [0, 255, 0, 255]);
+  }, `${version}: a larger negative Z face than the positive X face`);
+}
+
+test(function() {
+  const gl = context();
+  assert_implements_optional(!!gl.getExtension("EXT_color_buffer_float"), "EXT_color_buffer_float");
+  const texture = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_CUBE_MAP, texture);
+  gl.texImage2D(gl.TEXTURE_CUBE_MAP_POSITIVE_X, 0, gl.RGBA8, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  gl.texImage2D(gl.TEXTURE_CUBE_MAP_NEGATIVE_Y, 0, gl.RGBA32F, 1, 1, 0, gl.RGBA, gl.FLOAT, null);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer());
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_CUBE_MAP_NEGATIVE_Y, texture, 0);
+  assert_equals(gl.getParameter(gl.IMPLEMENTATION_COLOR_READ_TYPE), gl.FLOAT, "IMPLEMENTATION_COLOR_READ_TYPE");
+  gl.clearColor(0.25, 0.5, 0.75, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  const pixel = new Float32Array(4);
+  gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.FLOAT, pixel);
+  assert_equals(gl.getError(), gl.NO_ERROR, "clear and readPixels");
+  assert_array_equals(Array.from(pixel), [0.25, 0.5, 0.75, 1]);
+  gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
+  assert_equals(gl.getError(), gl.INVALID_OPERATION, "RGBA/UNSIGNED_BYTE");
+}, "The read pair of an RGBA32F negative Y face next to an RGBA8 positive X face");
+</script>

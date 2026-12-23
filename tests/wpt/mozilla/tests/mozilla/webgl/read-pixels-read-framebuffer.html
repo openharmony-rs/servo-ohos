@@ -1,0 +1,239 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>WebGL 2 readPixels takes its format and type from the READ_FRAMEBUFFER binding</title>
+<link rel="help" href="https://registry.khronos.org/OpenGL/specs/es/3.0/es_spec_3.0.pdf#nameddest=subsection.4.3.2">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+function texture(gl, internalFormat) {
+  const texture = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, texture);
+  gl.texStorage2D(gl.TEXTURE_2D, 1, internalFormat, 1, 1);
+  return texture;
+}
+
+function framebuffer(gl, internalFormat, color = [0.25, 0.5, 0.75, 1]) {
+  const fb = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture(gl, internalFormat), 0);
+  if (color) {
+    gl.clearColor(...color);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+  }
+  return fb;
+}
+
+function clearCanvas(gl, color) {
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.clearColor(...color);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+}
+
+function readPixel(gl) {
+  const bytes = new Uint8Array(4);
+  gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, bytes);
+  assert_equals(gl.getError(), gl.NO_ERROR, "readPixels");
+  return Array.from(bytes);
+}
+
+function implementationPair(gl) {
+  const pair = [gl.getParameter(gl.IMPLEMENTATION_COLOR_READ_FORMAT), gl.getParameter(gl.IMPLEMENTATION_COLOR_READ_TYPE)];
+  assert_equals(gl.getError(), gl.NO_ERROR, "IMPLEMENTATION_COLOR_READ_FORMAT/TYPE");
+  return pair;
+}
+
+function arrayFor(gl, type, length) {
+  switch (type) {
+    case gl.UNSIGNED_BYTE: return new Uint8Array(length);
+    case gl.BYTE: return new Int8Array(length);
+    case gl.UNSIGNED_SHORT: case gl.UNSIGNED_SHORT_5_6_5: case gl.UNSIGNED_SHORT_4_4_4_4:
+    case gl.UNSIGNED_SHORT_5_5_5_1: case gl.HALF_FLOAT: return new Uint16Array(length);
+    case gl.SHORT: return new Int16Array(length);
+    case gl.UNSIGNED_INT: case gl.UNSIGNED_INT_2_10_10_10_REV: case gl.UNSIGNED_INT_10F_11F_11F_REV:
+    case gl.UNSIGNED_INT_5_9_9_9_REV: return new Uint32Array(length);
+    case gl.INT: return new Int32Array(length);
+    case gl.FLOAT: return new Float32Array(length);
+  }
+  assert_unreached("unexpected IMPLEMENTATION_COLOR_READ_TYPE " + type);
+}
+
+const INTEGER_FORMATS = ["RED_INTEGER", "RG_INTEGER", "RGB_INTEGER", "RGBA_INTEGER"];
+
+test(function() {
+  const gl = document.createElement("canvas").getContext("webgl2");
+  assert_true(!!gl, "WebGL 2 context");
+  assert_implements_optional(!!gl.getExtension("EXT_color_buffer_float"), "EXT_color_buffer_float");
+  const normalized = framebuffer(gl, gl.RGBA8, [0.25, 0.5, 0.75, 1]);
+  const float = framebuffer(gl, gl.RGBA32F, [0.5, 0.25, 1, 0.75]);
+  const integer = framebuffer(gl, gl.RGBA8UI, null);
+  gl.clearBufferuiv(gl.COLOR, 0, [1, 2, 3, 4]);
+  const multiple = framebuffer(gl, gl.RGBA8, [1, 0, 0, 1]);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, texture(gl, gl.RGBA16UI), 0);
+  gl.drawBuffers([gl.NONE, gl.COLOR_ATTACHMENT1]);
+  gl.clearBufferuiv(gl.COLOR, 1, [500, 600, 700, 800]);
+  gl.readBuffer(gl.COLOR_ATTACHMENT1);
+  assert_equals(gl.getError(), gl.NO_ERROR, "setup");
+
+  const cases = [
+    [normalized, gl.UNSIGNED_BYTE, [64, 128, 191, 255], 1],
+    [float, gl.FLOAT, [0.5, 0.25, 1, 0.75], 0],
+    [integer, gl.UNSIGNED_INT, [1, 2, 3, 4], 0],
+    [multiple, gl.UNSIGNED_INT, [500, 600, 700, 800], 0],
+  ];
+  const pairs = cases.map(([fb]) => {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+    return implementationPair(gl);
+  });
+  assert_false(INTEGER_FORMATS.some(name => pairs[0][0] == gl[name]), "RGBA8 implementation format");
+  for (const i of [2, 3]) {
+    assert_true(INTEGER_FORMATS.some(name => pairs[i][0] == gl[name]), `integer implementation format ${i}`);
+  }
+
+  cases.forEach(([read, type, expected, tolerance], i) => {
+    for (const [draw] of cases) {
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, read);
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, draw);
+      assert_array_equals(implementationPair(gl), pairs[i], `implementation pair of ${i} with draw ${cases.findIndex(c => c[0] == draw)}`);
+      const format = type == gl.UNSIGNED_INT ? gl.RGBA_INTEGER : gl.RGBA;
+      const pixel = arrayFor(gl, type, 4);
+      gl.readPixels(0, 0, 1, 1, format, type, pixel);
+      assert_equals(gl.getError(), gl.NO_ERROR, `mandatory pair from ${i}`);
+      expected.forEach((value, c) => assert_approx_equals(pixel[c], value, tolerance, `${i} component ${c}`));
+      gl.readPixels(0, 0, 1, 1, ...pairs[i], arrayFor(gl, pairs[i][1], 16));
+      assert_equals(gl.getError(), gl.NO_ERROR, `implementation pair from ${i}`);
+      const other = type == gl.UNSIGNED_BYTE ? [gl.RGBA_INTEGER, gl.UNSIGNED_INT] : [gl.RGBA, gl.UNSIGNED_BYTE];
+      if (other[0] != pairs[i][0] || other[1] != pairs[i][1]) {
+        gl.readPixels(0, 0, 1, 1, ...other, arrayFor(gl, other[1], 4));
+        assert_equals(gl.getError(), gl.INVALID_OPERATION, `pair of another component type from ${i}`);
+      }
+    }
+  });
+}, "readPixels and IMPLEMENTATION_COLOR_READ_FORMAT/TYPE follow the READ_FRAMEBUFFER binding");
+
+test(function() {
+  const gl = document.createElement("canvas").getContext("webgl2");
+  assert_true(!!gl, "WebGL 2 context");
+  // clear() is INVALID_OPERATION with an integer color buffer; clearBuffer fills it.
+  const fb = framebuffer(gl, gl.RGBA8UI, null);
+  gl.clearBufferuiv(gl.COLOR, 0, [1, 2, 3, 4]);
+  assert_equals(gl.getError(), gl.NO_ERROR, "setup");
+  gl.deleteFramebuffer(fb);
+  assert_equals(gl.getParameter(gl.READ_FRAMEBUFFER_BINDING), null);
+  assert_equals(gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING), null);
+
+  gl.clearColor(1, 0, 0, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  const bytes = new Uint8Array(4);
+  gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, bytes);
+  assert_equals(gl.getError(), gl.NO_ERROR, "RGBA/UNSIGNED_BYTE from the default framebuffer");
+  assert_array_equals(Array.from(bytes), [255, 0, 0, 255]);
+}, "Deleting the bound framebuffer resets the READ_FRAMEBUFFER binding");
+
+test(function() {
+  const gl = document.createElement("canvas").getContext("webgl2");
+  assert_true(!!gl, "WebGL 2 context");
+  const drawn = framebuffer(gl, gl.RGBA8, [0, 0, 1, 1]);
+  const read = framebuffer(gl, gl.RGBA8, [0, 1, 0, 1]);
+  clearCanvas(gl, [1, 0, 0, 1]);
+
+  gl.bindFramebuffer(gl.FRAMEBUFFER, drawn);
+  gl.bindFramebuffer(gl.READ_FRAMEBUFFER, read);
+  gl.deleteFramebuffer(drawn);
+  assert_array_equals(readPixel(gl), [0, 255, 0, 255]);
+}, "Deleting the framebuffer bound for drawing keeps a separately bound READ_FRAMEBUFFER");
+
+test(function() {
+  const gl = document.createElement("canvas").getContext("webgl2");
+  assert_true(!!gl, "WebGL 2 context");
+  const drawn = framebuffer(gl, gl.RGBA8, [0, 0, 1, 1]);
+  const read = framebuffer(gl, gl.RGBA8, [1, 1, 0, 1]);
+  clearCanvas(gl, [1, 0, 0, 1]);
+
+  gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, drawn);
+  gl.bindFramebuffer(gl.READ_FRAMEBUFFER, read);
+  gl.deleteFramebuffer(read);
+  assert_equals(gl.getParameter(gl.READ_FRAMEBUFFER_BINDING), null);
+  assert_equals(gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING), drawn);
+  assert_equals(gl.getParameter(gl.DRAW_BUFFER0), gl.COLOR_ATTACHMENT0);
+  assert_equals(gl.getParameter(gl.READ_BUFFER), gl.BACK);
+
+  gl.clearColor(0, 1, 0, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  assert_array_equals(readPixel(gl), [255, 0, 0, 255], "the canvas keeps its color");
+  gl.bindFramebuffer(gl.READ_FRAMEBUFFER, drawn);
+  assert_array_equals(readPixel(gl), [0, 255, 0, 255], "the draw framebuffer was cleared");
+}, "Deleting the framebuffer bound for reading keeps a separately bound DRAW_FRAMEBUFFER");
+
+test(function() {
+  const gl = document.createElement("canvas").getContext("webgl2");
+  assert_true(!!gl, "WebGL 2 context");
+  gl.readBuffer(gl.NONE);
+  assert_equals(gl.getParameter(gl.READ_BUFFER), gl.NONE);
+  assert_equals(gl.getParameter(gl.DRAW_BUFFER0), gl.BACK);
+  gl.readBuffer(gl.BACK);
+  gl.drawBuffers([gl.NONE]);
+  assert_equals(gl.getParameter(gl.READ_BUFFER), gl.BACK);
+  assert_equals(gl.getParameter(gl.DRAW_BUFFER0), gl.NONE);
+  gl.drawBuffers([gl.BACK]);
+  assert_equals(gl.getParameter(gl.DRAW_BUFFER0), gl.BACK);
+  assert_equals(gl.getError(), gl.NO_ERROR);
+}, "The default framebuffer's READ_BUFFER and DRAW_BUFFER0 are independent");
+
+test(function() {
+  const gl = document.createElement("canvas").getContext("webgl2");
+  assert_true(!!gl, "WebGL 2 context");
+  gl.readBuffer(gl.NONE);
+  const pixel = new Uint8Array(4).fill(7);
+  gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+  assert_equals(gl.getError(), gl.INVALID_OPERATION, "readPixels");
+  assert_array_equals(Array.from(pixel), [7, 7, 7, 7]);
+  for (const pname of ["IMPLEMENTATION_COLOR_READ_FORMAT", "IMPLEMENTATION_COLOR_READ_TYPE"]) {
+    assert_equals(gl.getParameter(gl[pname]), null, pname);
+    assert_equals(gl.getError(), gl.INVALID_OPERATION, pname + " error");
+  }
+  gl.readBuffer(gl.BACK);
+  assert_array_equals(readPixel(gl), [0, 0, 0, 0], "readPixels after readBuffer(BACK)");
+}, "The default framebuffer with readBuffer(NONE) cannot be read");
+
+for (const [name, drawColor, readColor] of [
+  ["two framebuffers", [0, 0, 1, 1], [0, 1, 0, 1]],
+  ["the canvas bound for reading", [0, 0, 1, 1], null],
+  ["the canvas bound for drawing", null, [0, 1, 0, 1]],
+]) {
+  test(function() {
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 2;
+    const gl = canvas.getContext("webgl2");
+    assert_true(!!gl, "WebGL 2 context");
+    const drawn = drawColor && framebuffer(gl, gl.RGBA8, drawColor);
+    const read = readColor && framebuffer(gl, gl.RGBA8, readColor);
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, drawn);
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, read);
+    canvas.width = 3;
+    assert_equals(gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING), drawn);
+    assert_equals(gl.getParameter(gl.READ_FRAMEBUFFER_BINDING), read);
+    // A resized canvas is cleared to transparent black.
+    const expected = read ? readColor.map(c => c * 255) : [0, 0, 0, 0];
+    assert_array_equals(readPixel(gl), expected, "read after the resize");
+    gl.clearColor(1, 1, 0, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, drawn);
+    assert_array_equals(readPixel(gl), [255, 255, 0, 255], "the draw binding was cleared");
+  }, `Resizing the canvas keeps the read and draw bindings with ${name}`);
+}
+
+test(function() {
+  // Without alpha, drawing to the canvas must also keep its alpha channel at one.
+  const gl = document.createElement("canvas").getContext("webgl2", { alpha: false });
+  assert_true(!!gl, "WebGL 2 context");
+  const fb = framebuffer(gl, gl.RGBA8, [0, 0, 1, 1]);
+  clearCanvas(gl, [1, 0, 0, 1]);
+
+  gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, fb);
+  gl.bindFramebuffer(gl.READ_FRAMEBUFFER, fb);
+  gl.deleteFramebuffer(fb);
+  gl.clearColor(0, 1, 0, 0);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  assert_array_equals(readPixel(gl), [0, 255, 0, 255]);
+}, "Deleting a framebuffer bound to DRAW_FRAMEBUFFER and READ_FRAMEBUFFER restores drawing to the canvas");
+</script>

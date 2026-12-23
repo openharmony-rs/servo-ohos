@@ -15654,6 +15654,20 @@
        {}
       ]
      ],
+     "delete-framebuffer-twice.html": [
+      "32cb60dd26f44aedc12b8c6094bdc9a13e1d903d",
+      [
+       null,
+       {}
+      ]
+     ],
+     "framebuffer-attached-image.html": [
+      "6f6e3a39ace2a450564e491c52d75980e215498b",
+      [
+       null,
+       {}
+      ]
+     ],
      "get-supported-extensions.html": [
       "691535db4766536d66769408212cb13f3f64bef6",
       [
@@ -15677,6 +15691,34 @@
      ],
      "invalid-vertex-attributes.html": [
       "ed132004abf5b1154606a5844c275f2e03bdc50c",
+      [
+       null,
+       {}
+      ]
+     ],
+     "read-framebuffer-initialization.html": [
+      "b5204d26dbd3b3f52f89a2618a0e9928d467cadd",
+      [
+       null,
+       {}
+      ]
+     ],
+     "read-pixels-incomplete-read-framebuffer.html": [
+      "1c44426906f3713645850cacffd1d499bb5b198e",
+      [
+       null,
+       {}
+      ]
+     ],
+     "read-pixels-read-framebuffer-size.html": [
+      "0b1333a58ea5b873706840f1921322c4305224c7",
+      [
+       null,
+       {}
+      ]
+     ],
+     "read-pixels-read-framebuffer.html": [
+      "f3220661497c4cbd9b88dc35b8ddb93e125ed05a",
       [
        null,
        {}

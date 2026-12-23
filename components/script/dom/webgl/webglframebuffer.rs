@@ -26,10 +26,11 @@ use crate::dom::bindings::reflector::DomGlobal;
 #[cfg(feature = "webxr")]
 use crate::dom::bindings::root::MutNullableDom;
 use crate::dom::bindings::root::{Dom, DomRoot};
+use crate::dom::webgl::validations::types::TexImageTarget;
 use crate::dom::webgl::webglobject::WebGLObject;
 use crate::dom::webgl::webglrenderbuffer::WebGLRenderbuffer;
 use crate::dom::webgl::webglrenderingcontext::{Operation, WebGLRenderingContext};
-use crate::dom::webgl::webgltexture::WebGLTexture;
+use crate::dom::webgl::webgltexture::{ImageInfo, WebGLTexture};
 #[cfg(feature = "webxr")]
 use crate::dom::xrsession::XRSession;
 
@@ -64,6 +65,38 @@ impl WebGLFramebufferAttachment {
         match *self {
             WebGLFramebufferAttachment::Renderbuffer(ref r) => r.mark_initialized(),
             WebGLFramebufferAttachment::Texture { .. } => (),
+        }
+    }
+
+    /// Returns the attached image of a texture: the attached level of the cube face or texture
+    /// target it was attached with; `None` for a renderbuffer or an undefined image.
+    fn texture_image(&self) -> Option<ImageInfo> {
+        match self {
+            WebGLFramebufferAttachment::Renderbuffer(_) => None,
+            WebGLFramebufferAttachment::Texture {
+                texture,
+                level,
+                target,
+                ..
+            } => texture
+                .image_info_for_target(&TexImageTarget::from_gl_constant(*target)?, *level as u32),
+        }
+    }
+
+    /// Returns the effective internal format of the attached image: the sized format it was
+    /// created with, or the sized format of its unsized format and type.
+    fn effective_format(&self) -> Option<TexFormat> {
+        match self {
+            WebGLFramebufferAttachment::Renderbuffer(rb) => {
+                TexFormat::from_gl_constant(rb.internal_format())
+            },
+            WebGLFramebufferAttachment::Texture { .. } => {
+                let info = self.texture_image()?;
+                Some(match info.data_type() {
+                    Some(data_type) => info.internal_format().effective_internal_format(data_type),
+                    None => info.internal_format(),
+                })
+            },
         }
     }
 
@@ -287,6 +320,9 @@ impl WebGLFramebuffer {
             // changed if its attachments were resized or deleted while
             // we've been unbound.
             self.update_status();
+            // An attached renderbuffer can also have been allocated again while unbound, through
+            // another framebuffer it is attached to.
+            self.is_initialized.set(false);
         }
 
         self.target.set(Some(target));
@@ -349,21 +385,22 @@ impl WebGLFramebuffer {
         mut constraints: impl Iterator<Item = &'a u32>,
         fb_size: &mut Option<(i32, i32)>,
     ) -> Result<(), u32> {
-        // Get the size of this attachment.
+        // Get the size of this attachment. Every attachment needs an image (OpenGL ES 3.0.6
+        // section 4.4.4.1): storage for a renderbuffer, and for a texture the attached level of
+        // its face, with the attached layer inside it.
         let (format, size) = match attachment {
-            Some(WebGLFramebufferAttachment::Renderbuffer(att_rb)) => {
-                (Some(att_rb.internal_format()), att_rb.size())
-            },
-            Some(WebGLFramebufferAttachment::Texture {
-                texture: att_tex,
-                level,
-                ..
-            }) => match att_tex.image_info_at_face(0, *level as u32) {
-                Some(info) => (
-                    Some(info.internal_format().as_gl_constant()),
-                    Some((info.width() as i32, info.height() as i32)),
-                ),
+            Some(WebGLFramebufferAttachment::Renderbuffer(att_rb)) => match att_rb.size() {
+                Some(size) => (Some(att_rb.internal_format()), Some(size)),
                 None => return Err(constants::FRAMEBUFFER_INCOMPLETE_ATTACHMENT),
+            },
+            Some(att @ WebGLFramebufferAttachment::Texture { layer, .. }) => {
+                match att.texture_image() {
+                    Some(info) if layer.is_none_or(|layer| (layer as u32) < info.depth()) => (
+                        Some(info.internal_format().as_gl_constant()),
+                        Some((info.width() as i32, info.height() as i32)),
+                    ),
+                    _ => return Err(constants::FRAMEBUFFER_INCOMPLETE_ATTACHMENT),
+                }
             },
             None => (None, None),
         };
@@ -589,6 +626,17 @@ impl WebGLFramebuffer {
             .any(|attachment| attachment.borrow().is_some())
     }
 
+    /// Whether a renderbuffer with samples is attached.
+    pub(crate) fn is_multisampled(&self) -> bool {
+        self.colors
+            .iter()
+            .chain([&self.depth, &self.stencil, &self.depthstencil])
+            .any(|attachment| match &*attachment.borrow() {
+                Some(WebGLFramebufferAttachment::Renderbuffer(rb)) => rb.samples() > 0,
+                _ => false,
+            })
+    }
+
     pub(crate) fn check_status_for_rendering(&self) -> CompleteForRendering {
         let result = self.check_status();
         if result != constants::FRAMEBUFFER_COMPLETE {
@@ -603,37 +651,9 @@ impl WebGLFramebuffer {
         }
 
         if !self.is_initialized.get() {
-            let attachments = [
-                (&self.depth, constants::DEPTH_BUFFER_BIT),
-                (&self.stencil, constants::STENCIL_BUFFER_BIT),
-                (
-                    &self.depthstencil,
-                    constants::DEPTH_BUFFER_BIT | constants::STENCIL_BUFFER_BIT,
-                ),
-            ];
-            let colors = self
-                .colors
-                .iter()
-                .map(|attachment| (attachment, constants::COLOR_BUFFER_BIT));
-            // Collect every bit before marking: in WebGL 2 one image can fill two slots.
-            let mut clear_bits = 0;
-            for (attachment, bits) in attachments.into_iter().chain(colors.clone()) {
-                if let Some(ref att) = *attachment.borrow() &&
-                    att.needs_initialization()
-                {
-                    clear_bits |= bits;
-                }
-            }
-            for (attachment, _) in attachments.into_iter().chain(colors) {
-                if let Some(ref att) = *attachment.borrow() {
-                    att.mark_initialized();
-                }
-            }
-
             if let Some(context) = self.upcast().context() {
-                context.initialize_framebuffer(clear_bits);
+                self.initialize(&context);
             }
-
             self.is_initialized.set(true);
         }
 
@@ -642,6 +662,65 @@ impl WebGLFramebuffer {
         // https://github.com/immersive-web/layers/issues/196
 
         CompleteForRendering::Complete
+    }
+
+    /// Clears the attached images that are not initialized, while this framebuffer is bound for
+    /// drawing: each color image through its own attachment point, whatever the draw buffers
+    /// select, and none of the images that are already initialized. Marks the cleared images.
+    fn initialize(&self, context: &WebGLRenderingContext) {
+        let needs_initialization = |slot: &DomRefCell<Option<WebGLFramebufferAttachment>>| {
+            slot.borrow()
+                .as_ref()
+                .is_some_and(WebGLFramebufferAttachment::needs_initialization)
+        };
+        // Collect before marking: in WebGL 2 one image can fill the depth and the stencil slot.
+        let depth_slots = [&self.depth, &self.stencil, &self.depthstencil];
+        let depth = needs_initialization(&self.depth) || needs_initialization(&self.depthstencil);
+        let stencil =
+            needs_initialization(&self.stencil) || needs_initialization(&self.depthstencil);
+        let depth_slots: Vec<_> = depth_slots
+            .into_iter()
+            .filter(|slot| needs_initialization(slot))
+            .collect();
+        // ClearBuffer* reaches a color attachment through the draw buffer of the same index.
+        let color_slots: Vec<_> = self
+            .colors
+            .iter()
+            .enumerate()
+            .take(context.limits().max_draw_buffers as usize)
+            .filter(|(_, slot)| needs_initialization(slot))
+            .collect();
+        if !depth && !stencil && color_slots.is_empty() {
+            return;
+        }
+        let color = color_slots
+            .iter()
+            .map(|(index, slot)| {
+                let component_type = slot
+                    .borrow()
+                    .as_ref()
+                    .and_then(WebGLFramebufferAttachment::effective_format)
+                    .and_then(TexFormat::component_type)
+                    .unwrap_or(TexComponentType::UnsignedNormalized);
+                (*index as u32, component_type)
+            })
+            .collect();
+        for slot in depth_slots
+            .into_iter()
+            .chain(color_slots.into_iter().map(|(_, slot)| slot))
+        {
+            if let Some(att) = &*slot.borrow() {
+                att.mark_initialized();
+            }
+        }
+        let draw_buffers = (self.webgl_version == WebGLVersion::WebGL2)
+            .then(|| self.color_draw_buffers.borrow().clone());
+        context.send_command(WebGLCommand::InitializeFramebuffer {
+            color,
+            depth,
+            stencil,
+            draw_buffers,
+        });
     }
 
     /// Clears the uninitialized attachments of this framebuffer, which is bound for reading only.
@@ -836,18 +915,10 @@ impl WebGLFramebuffer {
     /// format it was created with, or the sized format corresponding to its unsized format
     /// and type; `None` if no image is bound or script does not track its format.
     pub(crate) fn attachment_effective_format(&self, attachment: u32) -> Option<TexFormat> {
-        match self.attachment_binding(attachment)?.borrow().as_ref()? {
-            WebGLFramebufferAttachment::Renderbuffer(rb) => {
-                TexFormat::from_gl_constant(rb.internal_format())
-            },
-            WebGLFramebufferAttachment::Texture { texture, level, .. } => {
-                let info = texture.image_info_at_face(0, *level as u32)?;
-                Some(match info.data_type() {
-                    Some(data_type) => info.internal_format().effective_internal_format(data_type),
-                    None => info.internal_format(),
-                })
-            },
-        }
+        self.attachment_binding(attachment)?
+            .borrow()
+            .as_ref()?
+            .effective_format()
     }
 
     pub(crate) fn texture2d(

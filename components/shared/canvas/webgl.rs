@@ -567,10 +567,17 @@ pub enum WebGLCommand {
     GetActiveUniformBlockName(WebGLProgramId, u32, GenericSender<String>),
     GetActiveUniformBlockParameter(WebGLProgramId, u32, u32, GenericSender<Vec<i32>>),
     UniformBlockBinding(WebGLProgramId, u32, u32),
+    /// Clears images of the framebuffer bound for drawing to zero (depth to one) and leaves the
+    /// GL state as it was.
     InitializeFramebuffer {
-        color: bool,
+        /// The color attachments to clear, by index, with the component type of their image.
+        color: Vec<(u32, TexComponentType)>,
         depth: bool,
         stencil: bool,
+        /// The draw buffers of the framebuffer, to restore after clearing each color attachment
+        /// through its own draw buffer; `None` in WebGL 1, which clears its only color
+        /// attachment with `glClear`.
+        draw_buffers: Option<Vec<u32>>,
     },
     BeginQuery(u32, WebGLQueryId),
     DeleteQuery(WebGLQueryId),
@@ -1436,7 +1443,7 @@ impl TexFormat {
 }
 
 /// How a color format stores each component.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum TexComponentType {
     UnsignedNormalized,
     SignedNormalized,

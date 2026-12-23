@@ -134,6 +134,17 @@ struct ReadPixelsSizes {
     size: usize,
 }
 
+/// The framebuffer that a read takes its pixels from.
+struct ReadSource {
+    /// The framebuffer bound to `READ_FRAMEBUFFER` and its width and height; `None` for the
+    /// default framebuffer, whose size is only queried when a read needs it.
+    framebuffer: Option<(DomRoot<WebGLFramebuffer>, (i32, i32))>,
+    /// The `format`/`type` pairs `readPixels` accepts: first the one OpenGL ES 3.0.6 section
+    /// 4.3.2 requires for the read buffer's component type, then the implementation-chosen pair
+    /// (table 3.15).
+    accepted: &'static [(u32, u32)],
+}
+
 impl WebGL2RenderingContext {
     fn new_inherited(base: &WebGLRenderingContext) -> WebGL2RenderingContext {
         let samplers = (0..base.limits().max_combined_texture_image_units)
@@ -373,35 +384,88 @@ impl WebGL2RenderingContext {
         }
     }
 
-    /// Returns the `format`/`type` pairs accepted by `readPixels` for the current read buffer:
-    /// first, the one required by OpenGL ES 3.0.6 section 4.3.2 for its component type, then
-    /// the implementation-chosen pair (table 3.15); `InvalidOperation` if it has no image.
-    fn accepted_read_pixels_format_types(&self) -> WebGLResult<&'static [(u32, u32)]> {
-        let Some(fb) = self.base.get_draw_framebuffer_slot().get() else {
+    /// Validates the framebuffer bound to `READ_FRAMEBUFFER` as the source of a read (OpenGL ES
+    /// 3.0.6 section 4.3.2): `InvalidFramebufferOperation` if it is incomplete, `InvalidOperation`
+    /// if its read buffer has no image.
+    fn read_source(&self) -> WebGLResult<ReadSource> {
+        let Some(fb) = self.base.get_read_framebuffer_slot().get() else {
             if self.default_fb_readbuffer.get() == constants::NONE {
                 return Err(InvalidOperation);
             }
-            return Ok(&[(constants::RGBA, constants::UNSIGNED_BYTE)]);
+            return Ok(ReadSource {
+                framebuffer: None,
+                accepted: &[(constants::RGBA, constants::UNSIGNED_BYTE)],
+            });
         };
+        if fb.check_status() != constants::FRAMEBUFFER_COMPLETE {
+            return Err(InvalidFramebufferOperation);
+        }
         if fb.attachment(fb.read_buffer()).is_none() {
             return Err(InvalidOperation);
         }
-        // An opaque framebuffer's color image is an RGBA8 texture allocated outside of script.
-        let Some(format) = fb.attachment_effective_format(fb.read_buffer()) else {
-            return Ok(&[(constants::RGBA, constants::UNSIGNED_BYTE)]);
-        };
-        Ok(match format.component_type().ok_or(InvalidOperation)? {
-            TexComponentType::UnsignedNormalized if format == TexFormat::RGB10A2 => &[
-                (constants::RGBA, constants::UNSIGNED_BYTE),
-                (constants::RGBA, constants::UNSIGNED_INT_2_10_10_10_REV),
-            ],
-            TexComponentType::UnsignedNormalized | TexComponentType::SignedNormalized => {
-                &[(constants::RGBA, constants::UNSIGNED_BYTE)]
+        let size = fb.size().ok_or(InvalidOperation)?;
+        let accepted: &'static [(u32, u32)] = match fb.attachment_effective_format(fb.read_buffer())
+        {
+            // An opaque framebuffer's color image is an RGBA8 texture allocated outside of script.
+            None => &[(constants::RGBA, constants::UNSIGNED_BYTE)],
+            Some(format) => match format.component_type().ok_or(InvalidOperation)? {
+                TexComponentType::UnsignedNormalized if format == TexFormat::RGB10A2 => &[
+                    (constants::RGBA, constants::UNSIGNED_BYTE),
+                    (constants::RGBA, constants::UNSIGNED_INT_2_10_10_10_REV),
+                ],
+                TexComponentType::UnsignedNormalized | TexComponentType::SignedNormalized => {
+                    &[(constants::RGBA, constants::UNSIGNED_BYTE)]
+                },
+                TexComponentType::Float => &[(constants::RGBA, constants::FLOAT)],
+                TexComponentType::SignedInt => &[(constants::RGBA_INTEGER, constants::INT)],
+                TexComponentType::UnsignedInt => {
+                    &[(constants::RGBA_INTEGER, constants::UNSIGNED_INT)]
+                },
             },
-            TexComponentType::Float => &[(constants::RGBA, constants::FLOAT)],
-            TexComponentType::SignedInt => &[(constants::RGBA_INTEGER, constants::INT)],
-            TexComponentType::UnsignedInt => &[(constants::RGBA_INTEGER, constants::UNSIGNED_INT)],
+        };
+        Ok(ReadSource {
+            framebuffer: Some((fb, size)),
+            accepted,
         })
+    }
+
+    /// Validates the read source of `readPixels`, which cannot read a multisampled framebuffer
+    /// (`InvalidOperation`).
+    fn read_pixels_source(&self) -> WebGLResult<ReadSource> {
+        let source = self.read_source()?;
+        if source
+            .framebuffer
+            .as_ref()
+            .is_some_and(|(fb, _)| fb.is_multisampled())
+        {
+            return Err(InvalidOperation);
+        }
+        Ok(source)
+    }
+
+    /// Returns the width and height of the read source.
+    fn read_source_size(&self, source: &ReadSource) -> (i32, i32) {
+        match &source.framebuffer {
+            Some((_, size)) => *size,
+            None => (
+                self.base.DrawingBufferWidth(),
+                self.base.DrawingBufferHeight(),
+            ),
+        }
+    }
+
+    /// Clears the uninitialized attachments of the read source, once a read has passed
+    /// validation and is about to be sent.
+    fn initialize_read_source(&self, source: &ReadSource) {
+        let Some((fb, _)) = &source.framebuffer else {
+            return;
+        };
+        match self.base.get_draw_framebuffer_slot().get() {
+            Some(draw_fb) if draw_fb == *fb => {
+                fb.check_status_for_rendering();
+            },
+            draw_fb => fb.initialize_for_reading(draw_fb.as_deref()),
+        }
     }
 
     fn calc_read_pixel_formats(
@@ -528,16 +592,11 @@ impl WebGL2RenderingContext {
         dst: &mut ArrayBufferView,
         dst_elem_offset: u32,
     ) {
-        handle_potential_webgl_error!(self.base, self.base.validate_read_framebuffer(), return);
+        let source = handle_potential_webgl_error!(self.base, self.read_pixels_source(), return);
 
         if self.bound_pixel_pack_buffer.get().is_some() {
             return self.base.webgl_error(InvalidOperation);
         }
-
-        let accepted = match self.accepted_read_pixels_format_types() {
-            Ok(accepted) => accepted,
-            Err(error) => return self.base.webgl_error(error),
-        };
 
         let dst_byte_offset = {
             let dst_elem_size = dst.get_array_type().byte_size().unwrap();
@@ -558,7 +617,7 @@ impl WebGL2RenderingContext {
         if !allowed_array_types.contains(&dst_array_type) {
             return self.base.webgl_error(InvalidOperation);
         }
-        if !accepted.contains(&(format, pixel_type)) {
+        if !source.accepted.contains(&(format, pixel_type)) {
             return self.base.webgl_error(InvalidOperation);
         }
 
@@ -586,13 +645,7 @@ impl WebGL2RenderingContext {
                 margin_top * row_stride
         };
         let src_rect = {
-            let (fb_width, fb_height) = handle_potential_webgl_error!(
-                self.base,
-                self.base
-                    .get_current_framebuffer_size()
-                    .ok_or(InvalidOperation),
-                return
-            );
+            let (fb_width, fb_height) = self.read_source_size(&source);
             let src_origin = Point2D::new(x, y);
             let src_size = Size2D::new(width as u32, height as u32);
             let fb_size = Size2D::new(fb_width as u32, fb_height as u32);
@@ -611,6 +664,7 @@ impl WebGL2RenderingContext {
             return
         );
 
+        self.initialize_read_source(&source);
         let (sender, receiver) = generic_channel::channel().unwrap();
         self.base.send_command(WebGLCommand::ReadPixels(
             src_rect, format, pixel_type, sender,
@@ -1029,10 +1083,6 @@ impl WebGL2RenderingContext {
             data: data.into_shared_memory().into(),
         });
         // TODO: Hint/tex_parameter
-
-        if let Some(fb) = self.base.bound_draw_framebuffer() {
-            fb.invalidate_texture(texture);
-        }
     }
 }
 
@@ -1120,12 +1170,8 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
             constants::IMPLEMENTATION_COLOR_READ_FORMAT |
             constants::IMPLEMENTATION_COLOR_READ_TYPE => {
                 // The WebGL spec makes an incomplete framebuffer INVALID_OPERATION here.
-                let (format, pixel_type) = match self
-                    .base
-                    .validate_framebuffer()
-                    .and_then(|()| self.accepted_read_pixels_format_types())
-                {
-                    Ok(accepted) => accepted[accepted.len() - 1],
+                let (format, pixel_type) = match self.read_source() {
+                    Ok(source) => source.accepted[source.accepted.len() - 1],
                     Err(_) => {
                         self.base.webgl_error(InvalidOperation);
                         return rval.set(NullValue());
@@ -1232,13 +1278,13 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
                 return;
             },
             constants::DRAW_BUFFER0..=constants::DRAW_BUFFER15 => {
-                let buffer = match self.base.get_read_framebuffer_slot().get() {
+                let buffer = match self.base.get_draw_framebuffer_slot().get() {
                     Some(fb) => {
                         let idx = parameter - constants::DRAW_BUFFER0;
                         fb.draw_buffer_i(idx as usize)
                     },
                     None if parameter == constants::DRAW_BUFFER0 => {
-                        self.default_fb_readbuffer.get()
+                        self.default_fb_drawbuffer.get()
                     },
                     None => constants::NONE,
                 };
@@ -2366,15 +2412,11 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         pixel_type: u32,
         dst_byte_offset: i64,
     ) {
-        handle_potential_webgl_error!(self.base, self.base.validate_read_framebuffer(), return);
+        let source = handle_potential_webgl_error!(self.base, self.read_pixels_source(), return);
 
         let dst = match self.bound_pixel_pack_buffer.get() {
             Some(buffer) => buffer,
             None => return self.base.webgl_error(InvalidOperation),
-        };
-        let accepted = match self.accepted_read_pixels_format_types() {
-            Ok(accepted) => accepted,
-            Err(error) => return self.base.webgl_error(error),
         };
 
         if dst_byte_offset < 0 {
@@ -2396,7 +2438,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
             .byte_size()
             .expect("readPixels pixel types map to scalar array types") *
             elements_per_pixel;
-        if !accepted.contains(&(format, pixel_type)) {
+        if !source.accepted.contains(&(format, pixel_type)) {
             return self.base.webgl_error(InvalidOperation);
         }
 
@@ -2414,13 +2456,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         }
 
         {
-            let (fb_width, fb_height) = handle_potential_webgl_error!(
-                self.base,
-                self.base
-                    .get_current_framebuffer_size()
-                    .ok_or(InvalidOperation),
-                return
-            );
+            let (fb_width, fb_height) = self.read_source_size(&source);
             let src_origin = Point2D::new(x, y);
             let src_size = Size2D::new(width as u32, height as u32);
             let fb_size = Size2D::new(fb_width as u32, fb_height as u32);
@@ -2430,6 +2466,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         }
         let src_rect = Rect::new(Point2D::new(x, y), Size2D::new(width, height));
 
+        self.initialize_read_source(&source);
         self.base.send_command(WebGLCommand::PixelStorei(
             constants::PACK_ALIGNMENT,
             self.base.get_texture_packing_alignment() as _,

@@ -1,0 +1,233 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Reading a WebGL 2 framebuffer bound only for reading clears exactly its uninitialized images</title>
+<link rel="help" href="https://registry.khronos.org/webgl/specs/latest/1.0/#4.1">
+<link rel="help" href="https://registry.khronos.org/webgl/specs/latest/2.0/#4.7.11">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+function context() {
+  const gl = document.createElement("canvas").getContext("webgl2");
+  assert_true(!!gl, "WebGL 2 context");
+  return gl;
+}
+
+function renderbuffer(gl, internalFormat) {
+  const rb = gl.createRenderbuffer();
+  gl.bindRenderbuffer(gl.RENDERBUFFER, rb);
+  gl.renderbufferStorage(gl.RENDERBUFFER, internalFormat, 2, 2);
+  return rb;
+}
+
+function texture(gl, width = 2, height = 2) {
+  const texture = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, texture);
+  gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, width, height);
+  return texture;
+}
+
+// A renderbuffer whose pixels were written red and which was then allocated again: its new
+// image has to read as zero, whatever the GL implementation left in it.
+function reallocatedRenderbuffer(gl) {
+  const rb = renderbuffer(gl, gl.RGBA8);
+  const fb = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+  gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, rb);
+  gl.clearColor(1, 0, 0, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.deleteFramebuffer(fb);
+  gl.bindRenderbuffer(gl.RENDERBUFFER, rb);
+  gl.renderbufferStorage(gl.RENDERBUFFER, gl.RGBA8, 2, 2);
+  return rb;
+}
+
+function readPixel(gl, destination = "array") {
+  const pixel = new Uint8Array(4).fill(7);
+  if (destination == "array") {
+    gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+  } else {
+    const buffer = gl.createBuffer();
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, buffer);
+    gl.bufferData(gl.PIXEL_PACK_BUFFER, 4, gl.STREAM_READ);
+    gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, 0);
+    gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, pixel);
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+  }
+  assert_equals(gl.getError(), gl.NO_ERROR, `readPixels into ${destination}`);
+  return Array.from(pixel);
+}
+
+for (const destination of ["array", "pixel pack buffer"]) {
+  test(function() {
+    const gl = context();
+    const fb = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, renderbuffer(gl, gl.RGBA8));
+    gl.clearBufferfv(gl.COLOR, 0, [1, 0, 0, 1]);
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+    assert_array_equals(readPixel(gl, destination), [255, 0, 0, 255]);
+  }, `The first clearBufferfv of a renderbuffer is read back from READ_FRAMEBUFFER into a ${destination}`);
+}
+
+test(function() {
+  const gl = context();
+  const fb = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+  gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, renderbuffer(gl, gl.RGBA8UI));
+  gl.clearBufferuiv(gl.COLOR, 0, [9, 8, 7, 6]);
+  gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+  const pixel = new Uint32Array(4);
+  gl.readPixels(0, 0, 1, 1, gl.RGBA_INTEGER, gl.UNSIGNED_INT, pixel);
+  assert_equals(gl.getError(), gl.NO_ERROR, "readPixels");
+  assert_array_equals(Array.from(pixel), [9, 8, 7, 6]);
+}, "The first clearBufferuiv of an integer renderbuffer is read back from READ_FRAMEBUFFER");
+
+for (const binding of ["READ_FRAMEBUFFER", "FRAMEBUFFER"]) {
+  test(function() {
+    const gl = context();
+    const fb = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture(gl), 0);
+    gl.clearColor(1, 0, 0, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    const rb = reallocatedRenderbuffer(gl);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.RENDERBUFFER, rb);
+    if (binding == "READ_FRAMEBUFFER") {
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+    }
+    assert_array_equals(readPixel(gl), [255, 0, 0, 255], "written COLOR_ATTACHMENT0");
+    gl.readBuffer(gl.COLOR_ATTACHMENT1);
+    assert_array_equals(readPixel(gl), [0, 0, 0, 0], "new COLOR_ATTACHMENT1");
+  }, `Initializing a new attachment keeps a written one, bound to ${binding}`);
+
+  test(function() {
+    const gl = context();
+    const rb = reallocatedRenderbuffer(gl);
+    const fb = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, rb);
+    gl.drawBuffers([gl.NONE]);
+    assert_equals(gl.getError(), gl.NO_ERROR, "setup");
+    if (binding == "READ_FRAMEBUFFER") {
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+    }
+    assert_array_equals(readPixel(gl), [0, 0, 0, 0]);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+    assert_equals(gl.getParameter(gl.DRAW_BUFFER0), gl.NONE, "DRAW_BUFFER0");
+  }, `An attachment that no draw buffer selects is initialized, bound to ${binding}`);
+
+  test(function() {
+    const gl = context();
+    const rb = reallocatedRenderbuffer(gl);
+    const fb = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, rb);
+    assert_equals(gl.getError(), gl.NO_ERROR, "setup");
+    if (binding == "READ_FRAMEBUFFER") {
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+    }
+    gl.enable(gl.RASTERIZER_DISCARD);
+    assert_array_equals(readPixel(gl), [0, 0, 0, 0]);
+    assert_true(gl.isEnabled(gl.RASTERIZER_DISCARD), "RASTERIZER_DISCARD");
+    gl.disable(gl.RASTERIZER_DISCARD);
+  }, `An attachment is initialized while RASTERIZER_DISCARD is enabled, bound to ${binding}`);
+}
+
+test(function() {
+  const gl = context();
+  const fb = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture(gl), 0);
+  gl.clearColor(1, 0, 0, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  const rb = reallocatedRenderbuffer(gl);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+  gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.RENDERBUFFER, rb);
+  gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1]);
+  gl.enable(gl.SCISSOR_TEST);
+  gl.scissor(1, 1, 1, 1);
+  gl.clearColor(0, 0, 1, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.disable(gl.SCISSOR_TEST);
+  assert_equals(gl.getError(), gl.NO_ERROR, "clear");
+  assert_array_equals(readPixel(gl), [255, 0, 0, 255], "COLOR_ATTACHMENT0 outside the scissor");
+  gl.readBuffer(gl.COLOR_ATTACHMENT1);
+  assert_array_equals(readPixel(gl), [0, 0, 0, 0], "COLOR_ATTACHMENT1 outside the scissor");
+}, "Drawing to a framebuffer with a new attachment keeps a written one");
+
+for (const binding of ["READ_FRAMEBUFFER", "FRAMEBUFFER"]) {
+  test(function() {
+    const gl = context();
+    const rb = renderbuffer(gl, gl.RGBA8);
+    const a = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, a);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, rb);
+    gl.clearColor(1, 0, 0, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    const b = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, b);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, rb);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.bindRenderbuffer(gl.RENDERBUFFER, rb);
+    gl.renderbufferStorage(gl.RENDERBUFFER, gl.RGBA8, 2, 2);
+    gl.bindFramebuffer(gl[binding], a);
+    assert_array_equals(readPixel(gl), [0, 0, 0, 0]);
+  }, `A renderbuffer of two framebuffers allocated again while neither is bound reads as zero, bound to ${binding}`);
+}
+
+// A texture attached to the read framebuffer A and the draw framebuffer B changes its image.
+for (const readFirst of [true, false]) {
+  const order = readFirst ? "the read framebuffer first" : "the draw framebuffer first";
+  for (const change of ["texStorage2D", "texImage2D", "a larger texImage2D"]) {
+    test(function() {
+      const gl = context();
+      const t = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, t);
+      if (change == "a larger texImage2D") {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      }
+      const a = gl.createFramebuffer();
+      const b = gl.createFramebuffer();
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, a);
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, b);
+      const targets = readFirst ? [gl.READ_FRAMEBUFFER, gl.DRAW_FRAMEBUFFER] : [gl.DRAW_FRAMEBUFFER, gl.READ_FRAMEBUFFER];
+      for (const target of targets) {
+        gl.framebufferTexture2D(target, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+      }
+      if (change == "texStorage2D") {
+        gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, 2, 1);
+      } else {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 2, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      }
+      assert_equals(gl.checkFramebufferStatus(gl.READ_FRAMEBUFFER), gl.FRAMEBUFFER_COMPLETE, "read status");
+      assert_equals(gl.checkFramebufferStatus(gl.DRAW_FRAMEBUFFER), gl.FRAMEBUFFER_COMPLETE, "draw status");
+      gl.clearColor(0, 1, 0, 1);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      assert_equals(gl.getParameter(gl.IMPLEMENTATION_COLOR_READ_FORMAT), gl.RGBA, "IMPLEMENTATION_COLOR_READ_FORMAT");
+      const pixels = new Uint8Array(8);
+      gl.readPixels(0, 0, 2, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+      assert_equals(gl.getError(), gl.NO_ERROR, "clear and readPixels");
+      assert_array_equals(Array.from(pixels), [0, 255, 0, 255, 0, 255, 0, 255]);
+    }, `${change} of a texture attached to separate read and draw framebuffers, ${order}`);
+  }
+}
+
+test(function() {
+  const gl = context();
+  const t = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 4, 4, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(64).fill(200));
+  const a = gl.createFramebuffer();
+  const b = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.READ_FRAMEBUFFER, a);
+  gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, b);
+  gl.framebufferTexture2D(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 1);
+  gl.framebufferTexture2D(gl.DRAW_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 1);
+  gl.generateMipmap(gl.TEXTURE_2D);
+  assert_equals(gl.checkFramebufferStatus(gl.READ_FRAMEBUFFER), gl.FRAMEBUFFER_COMPLETE, "read status");
+  assert_equals(gl.checkFramebufferStatus(gl.DRAW_FRAMEBUFFER), gl.FRAMEBUFFER_COMPLETE, "draw status");
+  assert_array_equals(readPixel(gl), [200, 200, 200, 200]);
+}, "generateMipmap defines a level attached to separate read and draw framebuffers");
+</script>
