@@ -18,6 +18,7 @@ use ipc_channel::ipc;
 use log::{debug, trace, warn};
 use malloc_size_of_derive::MallocSizeOf;
 use mime::{self, Mime};
+use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::body_stream::{BodyEnd, BodyEvent};
 use net_traits::fetch::headers::{determine_nosniff, extract_mime_type_as_mime};
 use net_traits::filemanager_thread::{FileTokenCheck, RelativePos};
@@ -45,6 +46,7 @@ use servo_base::id::PipelineId;
 use servo_config::pref;
 use servo_url::{Host, ImmutableOrigin, ServoUrl};
 use tokio::sync::{Mutex as TokioMutex, watch};
+use uuid::Uuid;
 
 use crate::connector::CACertificates;
 use crate::devtools::{
@@ -706,7 +708,7 @@ pub async fn main_fetch(
     let current_scheme = current_url.scheme();
 
     // Intercept the request and maybe override the response.
-    context
+    let response_is_intercepted = context
         .request_interceptor
         .lock()
         .await
@@ -865,7 +867,12 @@ pub async fn main_fetch(
         let should_replace_with_mime_type_error = !response_is_network_error &&
             should_be_blocked_due_to_mime_type(request.destination, &response.headers);
         let should_replace_with_mixed_content = !response_is_network_error &&
-            should_response_be_blocked_as_mixed_content(request, &response, &context.protocols);
+            should_response_be_blocked_as_mixed_content(
+                request,
+                &response,
+                response_is_intercepted,
+                &context.protocols,
+            );
         let should_replace_with_csp_error = csp_request.is_some_and(|csp_request| {
             let (check_result, violations) = should_response_be_blocked_by_csp(
                 &csp_request,
@@ -1410,7 +1417,10 @@ pub fn should_request_be_blocked_as_mixed_content(
     }
 
     // 1.2. request’s URL is a potentially trustworthy URL.
-    if is_url_potentially_trustworthy(protocol_registry, &request.current_url()) {
+    let current_url = request.current_url_with_blob_claim();
+    if is_url_potentially_trustworthy(protocol_registry, &current_url) ||
+        is_potentially_trustworthy_by_its_claim(&current_url)
+    {
         return false;
     }
 
@@ -1427,9 +1437,12 @@ pub fn should_request_be_blocked_as_mixed_content(
 }
 
 /// <https://w3c.github.io/webappsec-mixed-content/#should-block-response>
+///
+/// `response_is_intercepted` is true if the request interceptor supplied the response.
 pub fn should_response_be_blocked_as_mixed_content(
     request: &Request,
     response: &Response,
+    response_is_intercepted: bool,
     protocol_registry: &ProtocolRegistry,
 ) -> bool {
     // Step 1. Return allowed if one or more of the following conditions are met:
@@ -1442,10 +1455,22 @@ pub fn should_response_be_blocked_as_mixed_content(
     }
 
     // 1.2. response’s url is a potentially trustworthy URL.
+    // NOTE: Responses do not keep the request's blob claim. The blob handler sets the response
+    // URL to the request's current URL, so that URL is judged with the request's claim, unless the
+    // request interceptor supplied the response instead of the blob URL store.
+    // `response_is_intercepted` covers only this invocation of main fetch. Preloaded responses
+    // and those of a recursive main fetch (redirects, protocol handlers) are not flagged, but they
+    // only exist for an HTTP(S) current URL, which is never a claimed `blob` URL.
+    let current_url = request.current_url_with_blob_claim();
     if response
         .actual_response()
         .url()
-        .is_some_and(|response_url| is_url_potentially_trustworthy(protocol_registry, response_url))
+        .is_some_and(|response_url| {
+            is_url_potentially_trustworthy(protocol_registry, response_url) ||
+                (!response_is_intercepted &&
+                    *response_url == *current_url &&
+                    is_potentially_trustworthy_by_its_claim(&current_url))
+        })
     {
         return false;
     }
@@ -1460,6 +1485,24 @@ pub fn should_response_be_blocked_as_mixed_content(
     }
 
     true
+}
+
+/// Whether `url` is a `blob` URL as Servo serializes it for a global with an opaque origin,
+/// `blob:null/` and a lowercase hyphenated UUID, claimed by a global whose opaque origin is
+/// potentially trustworthy.
+///
+/// The origin of a `blob` URL is that of its blob URL entry's environment, which "null" does not
+/// identify (<https://url.spec.whatwg.org/#concept-url-origin>). The claim carries the origin of
+/// the global that claimed the URL, not the entry's, but the blob URL store serves an entry only to
+/// a claim with the entry's origin.
+fn is_potentially_trustworthy_by_its_claim(url: &UrlWithBlobClaim) -> bool {
+    url.token()
+        .is_some_and(|token| !token.origin.is_tuple() && token.origin.is_potentially_trustworthy()) &&
+        url.scheme() == "blob" &&
+        url.query().is_none() &&
+        url.path()
+            .strip_prefix("null/")
+            .is_some_and(|id| Uuid::try_parse(id).is_ok_and(|uuid| uuid.to_string() == id))
 }
 
 /// <https://fetch.spec.whatwg.org/#bad-port>

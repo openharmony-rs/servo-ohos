@@ -22,12 +22,13 @@ impl RequestInterceptor {
         RequestInterceptor { embedder_proxy }
     }
 
+    /// Returns whether the embedder replaced `response`.
     pub(crate) async fn intercept_request(
         &self,
         request: &mut Request,
         response: &mut Option<Response>,
         timing_info: &ResourceFetchTimingContainer,
-    ) {
+    ) -> bool {
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         let is_for_main_frame = matches!(request.destination, Destination::Document);
         let web_resource_request = WebResourceRequest {
@@ -49,6 +50,7 @@ impl RequestInterceptor {
 
         // TODO: stream the body and run in CoreResourceThreadPool.
         let mut accumulated_body = Vec::new();
+        let mut intercepted = false;
         while let Some(message) = receiver.recv().await {
             match message {
                 WebResourceResponseMsg::Start(webresource_response) => {
@@ -61,6 +63,7 @@ impl RequestInterceptor {
                         webresource_response.status_message,
                     );
                     *response = Some(response_override);
+                    intercepted = true;
                 },
                 WebResourceResponseMsg::SendBodyData(data) => {
                     accumulated_body.push(data);
@@ -84,10 +87,12 @@ impl RequestInterceptor {
                 },
                 WebResourceResponseMsg::CancelLoad => {
                     *response = Some(Response::network_error(NetworkError::LoadCancelled));
+                    intercepted = true;
                     break;
                 },
                 WebResourceResponseMsg::DoNotIntercept => break,
             }
         }
+        intercepted
     }
 }
