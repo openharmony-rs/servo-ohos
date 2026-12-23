@@ -1,0 +1,90 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>WebGL 1 half-float color buffers of EXT_color_buffer_half_float</title>
+<link rel="help" href="https://registry.khronos.org/webgl/extensions/EXT_color_buffer_half_float/">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+const RGBA16F_EXT = 0x881A;
+const RGB16F_EXT = 0x881B;
+const HALF_FLOAT_OES = 0x8D61;
+
+// A WebGL 1 context with EXTENSION enabled, which must make half-float color buffers renderable.
+function context(extension) {
+  const gl = document.createElement("canvas").getContext("webgl");
+  assert_true(!!gl, "WebGL context");
+  assert_implements_optional(gl.getSupportedExtensions().includes("EXT_color_buffer_half_float"), "EXT_color_buffer_half_float");
+  assert_true(!!gl.getExtension(extension), extension);
+  return gl;
+}
+
+// Allocates a 1x1 renderbuffer and attaches it; returns the storage error and the status.
+function renderbufferFramebuffer(gl, internalFormat) {
+  const rb = gl.createRenderbuffer();
+  gl.bindRenderbuffer(gl.RENDERBUFFER, rb);
+  gl.renderbufferStorage(gl.RENDERBUFFER, internalFormat, 1, 1);
+  const error = gl.getError();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer());
+  gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, rb);
+  return [error, gl.checkFramebufferStatus(gl.FRAMEBUFFER)];
+}
+
+for (const extension of ["EXT_color_buffer_half_float", "OES_texture_half_float"]) {
+  test(function() {
+    const gl = context(extension);
+    assert_array_equals(renderbufferFramebuffer(gl, RGBA16F_EXT), [gl.NO_ERROR, gl.FRAMEBUFFER_COMPLETE]);
+    gl.clearColor(0.25, 0.5, 0.75, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    assert_equals(gl.getError(), gl.NO_ERROR, "clear");
+  }, `RGBA16F_EXT renderbuffer with ${extension}`);
+
+  test(function() {
+    const gl = context(extension);
+    // RGB16F_EXT is optional, but if it is accepted it must be complete.
+    const [error, status] = renderbufferFramebuffer(gl, RGB16F_EXT);
+    if (error == gl.NO_ERROR) {
+      assert_equals(status, gl.FRAMEBUFFER_COMPLETE);
+    } else {
+      assert_equals(error, gl.INVALID_ENUM);
+    }
+  }, `RGB16F_EXT renderbuffer with ${extension}`);
+
+  test(function() {
+    const gl = context(extension);
+    renderbufferFramebuffer(gl, RGBA16F_EXT);
+    gl.clearColor(0.25, 0.5, 0.75, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.getError();
+    // RGBA/UNSIGNED_BYTE cannot read a floating-point color buffer.
+    const pixel = new Uint8Array(4).fill(7);
+    gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+    assert_not_equals(gl.getError(), gl.NO_ERROR, "readPixels");
+    assert_array_equals(Array.from(pixel), [7, 7, 7, 7]);
+  }, `RGBA16F_EXT renderbuffer is not read as RGBA/UNSIGNED_BYTE with ${extension}`);
+}
+
+test(function() {
+  const gl = context("OES_texture_half_float");
+  const texture = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, texture);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, HALF_FLOAT_OES, null);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer());
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+  assert_equals(gl.checkFramebufferStatus(gl.FRAMEBUFFER), gl.FRAMEBUFFER_COMPLETE);
+  gl.clearColor(0.25, 0.5, 0.75, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  assert_equals(gl.getError(), gl.NO_ERROR, "clear");
+}, "RGBA/HALF_FLOAT_OES texture with OES_texture_half_float");
+
+test(function() {
+  const gl = context("EXT_color_buffer_half_float");
+  assert_array_equals(renderbufferFramebuffer(gl, RGBA16F_EXT), [gl.NO_ERROR, gl.FRAMEBUFFER_COMPLETE]);
+  gl.clearColor(0.25, 0.5, 0.75, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  assert_equals(gl.getError(), gl.NO_ERROR, "clear");
+  const pixel = new Float32Array(4);
+  gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.FLOAT, pixel);
+  assert_equals(gl.getError(), gl.NO_ERROR, "readPixels");
+  assert_array_equals(Array.from(pixel), [0.25, 0.5, 0.75, 1]);
+}, "RGBA16F_EXT renderbuffer read back as RGBA/FLOAT");
+</script>

@@ -11,3 +11,6 @@ mod wrapper;
 pub(crate) use self::ext::*;
 pub(crate) use self::extension::{WebGLExtension, WebGLExtensionAvailability};
 pub(crate) use self::extensions::WebGLExtensions;
+pub use self::extensions::{
+    EnabledFloatExtensions, FloatColorBufferPolicy, float_color_buffer_policy,
+};

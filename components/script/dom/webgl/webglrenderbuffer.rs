@@ -326,10 +326,13 @@ pub(crate) fn renderbuffer_format(
             internal_format
         },
         EXTColorBufferHalfFloatConstants::RGBA16F_EXT |
-        EXTColorBufferHalfFloatConstants::RGB16F_EXT => {
+        EXTColorBufferHalfFloatConstants::RGB16F_EXT
+            if webgl_version == WebGLVersion::WebGL1 =>
+        {
             if !context
                 .extension_manager()
-                .is_half_float_buffer_renderable()
+                .float_color_buffer_policy()
+                .webgl1_half_float_renderbuffers
             {
                 return Err(WebGLError::InvalidEnum);
             }

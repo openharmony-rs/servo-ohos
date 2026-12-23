@@ -1,0 +1,139 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>EXT_color_buffer_half_float alone makes R16F, RG16F and RGBA16F color-renderable in WebGL 2</title>
+<link rel="help" href="https://registry.khronos.org/webgl/extensions/EXT_color_buffer_half_float/">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+const CLEAR_COLOR = [0.25, 0.5, 0.75, 0.5];
+const HALF_FLOAT_FORMATS = { R16F: 1, RG16F: 2, RGBA16F: 4 };
+const FLOAT_FORMATS = { R32F: 1, RG32F: 2, RGBA32F: 4, R11F_G11F_B10F: 3 };
+
+function context(extensions) {
+  const gl = document.createElement("canvas").getContext("webgl2");
+  assert_true(!!gl, "WebGL 2 context");
+  for (const extension of extensions) {
+    assert_implements_optional(!!gl.getExtension(extension), extension);
+  }
+  return gl;
+}
+
+function textureFramebuffer(gl, internalFormat) {
+  gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+  gl.texStorage2D(gl.TEXTURE_2D, 1, internalFormat, 1, 1);
+  assert_equals(gl.getError(), gl.NO_ERROR, "texStorage2D");
+  gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer());
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, gl.getParameter(gl.TEXTURE_BINDING_2D), 0);
+  return gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+}
+
+function renderbufferFramebuffer(gl, internalFormat) {
+  const rb = gl.createRenderbuffer();
+  gl.bindRenderbuffer(gl.RENDERBUFFER, rb);
+  gl.renderbufferStorage(gl.RENDERBUFFER, internalFormat, 1, 1);
+  assert_equals(gl.getError(), gl.NO_ERROR, "renderbufferStorage");
+  gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer());
+  gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, rb);
+  return gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+}
+
+// Clears the bound framebuffer and reads it back; missing green and blue read as zero, a missing
+// alpha as one.
+function checkClear(gl, components) {
+  gl.clearColor(...CLEAR_COLOR);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  const pixel = new Float32Array(4);
+  gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.FLOAT, pixel);
+  assert_equals(gl.getError(), gl.NO_ERROR, "clear and readPixels");
+  const expected = CLEAR_COLOR.map((value, i) => i < components ? value : i == 3 ? 1 : 0);
+  assert_array_equals(Array.from(pixel), expected, "pixel");
+}
+
+function checkSamples(gl, internalFormat) {
+  const samples = gl.getInternalformatParameter(gl.RENDERBUFFER, internalFormat, gl.SAMPLES);
+  assert_equals(gl.getError(), gl.NO_ERROR, "SAMPLES query");
+  assert_true(samples instanceof Int32Array, "SAMPLES is an Int32Array");
+  for (let i = 0; i < samples.length; i++) {
+    assert_greater_than(samples[i], 0, "sample count");
+    if (i > 0) {
+      assert_less_than(samples[i], samples[i - 1], "sample counts descend");
+    }
+  }
+}
+
+for (const [format, components] of Object.entries(HALF_FLOAT_FORMATS)) {
+  test(function() {
+    const gl = context(["EXT_color_buffer_half_float"]);
+    assert_equals(textureFramebuffer(gl, gl[format]), gl.FRAMEBUFFER_COMPLETE, "status");
+    checkClear(gl, components);
+  }, `${format} texture with EXT_color_buffer_half_float`);
+
+  test(function() {
+    const gl = context(["EXT_color_buffer_half_float"]);
+    assert_equals(renderbufferFramebuffer(gl, gl[format]), gl.FRAMEBUFFER_COMPLETE, "status");
+    checkSamples(gl, gl[format]);
+    checkClear(gl, components);
+  }, `${format} renderbuffer with EXT_color_buffer_half_float`);
+}
+
+test(function() {
+  const gl = context(["EXT_color_buffer_half_float"]);
+  assert_not_equals(textureFramebuffer(gl, gl.RGB16F), gl.FRAMEBUFFER_COMPLETE, "texture status");
+  gl.bindRenderbuffer(gl.RENDERBUFFER, gl.createRenderbuffer());
+  gl.renderbufferStorage(gl.RENDERBUFFER, gl.RGB16F, 1, 1);
+  assert_equals(gl.getError(), gl.INVALID_ENUM, "renderbufferStorage");
+  assert_equals(gl.getInternalformatParameter(gl.RENDERBUFFER, gl.RGB16F, gl.SAMPLES), null, "SAMPLES");
+  assert_equals(gl.getError(), gl.INVALID_ENUM, "SAMPLES error");
+}, "RGB16F with EXT_color_buffer_half_float");
+
+test(function() {
+  const gl = context(["EXT_color_buffer_half_float"]);
+  gl.bindRenderbuffer(gl.RENDERBUFFER, gl.createRenderbuffer());
+  for (const format of Object.keys(FLOAT_FORMATS)) {
+    assert_equals(textureFramebuffer(gl, gl[format]), gl.FRAMEBUFFER_INCOMPLETE_ATTACHMENT, `${format} texture`);
+    gl.renderbufferStorage(gl.RENDERBUFFER, gl[format], 1, 1);
+    assert_equals(gl.getError(), gl.INVALID_ENUM, `${format} renderbuffer`);
+  }
+}, "32-bit and packed float formats with only EXT_color_buffer_half_float");
+
+for (const extensions of [
+  ["EXT_color_buffer_half_float", "EXT_color_buffer_float"],
+  ["EXT_color_buffer_float", "EXT_color_buffer_half_float"],
+]) {
+  test(function() {
+    const gl = context(extensions);
+    for (const [format, components] of Object.entries({ ...HALF_FLOAT_FORMATS, ...FLOAT_FORMATS })) {
+      assert_equals(textureFramebuffer(gl, gl[format]), gl.FRAMEBUFFER_COMPLETE, `${format} texture`);
+      checkClear(gl, components);
+      assert_equals(renderbufferFramebuffer(gl, gl[format]), gl.FRAMEBUFFER_COMPLETE, `${format} renderbuffer`);
+      checkClear(gl, components);
+    }
+    assert_not_equals(textureFramebuffer(gl, gl.RGB16F), gl.FRAMEBUFFER_COMPLETE, "RGB16F texture");
+    gl.renderbufferStorage(gl.RENDERBUFFER, gl.RGB16F, 1, 1);
+    assert_equals(gl.getError(), gl.INVALID_ENUM, "RGB16F renderbuffer");
+  }, `${extensions.join(" then ")}`);
+}
+
+// copyTexImage2D with an unsized format from an RGBA16F image gives an image whose effective
+// format is RGB16F or RGBA16F (OpenGL ES 3.0.6 section 3.8.5).
+for (const extension of ["EXT_color_buffer_half_float", "EXT_color_buffer_float"]) {
+  for (const [unsized, renderable] of [["RGBA", true], ["RGB", false]]) {
+    test(function() {
+      const gl = context([extension]);
+      assert_equals(textureFramebuffer(gl, gl.RGBA16F), gl.FRAMEBUFFER_COMPLETE, "source status");
+      gl.clearColor(...CLEAR_COLOR);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      const copy = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, copy);
+      gl.copyTexImage2D(gl.TEXTURE_2D, 0, gl[unsized], 0, 0, 1, 1, 0);
+      assert_equals(gl.getError(), gl.NO_ERROR, "copyTexImage2D");
+      gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer());
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, copy, 0);
+      const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+      assert_equals(status, renderable ? gl.FRAMEBUFFER_COMPLETE : gl.FRAMEBUFFER_INCOMPLETE_ATTACHMENT, "status");
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      assert_equals(gl.getError(), renderable ? gl.NO_ERROR : gl.INVALID_FRAMEBUFFER_OPERATION, "clear");
+    }, `Unsized ${unsized} copy of an RGBA16F image with ${extension}`);
+  }
+}
+</script>

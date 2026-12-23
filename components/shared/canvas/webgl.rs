@@ -164,8 +164,69 @@ pub struct WebGLCreateContextResult {
     pub limits: GLLimits,
     /// The GLSL version supported by the context.
     pub glsl_version: WebGLSLVersion,
+    /// The float color formats the context renders to.
+    pub float_color_buffers: FloatColorBufferSupport,
     /// The GL API used by the context.
     pub api_type: GlType,
+}
+
+/// The float color formats that a GL context rendered to when it was created and each format was
+/// tried: as a 1x1 texture and as a 1x1 renderbuffer attached to a framebuffer that had to be
+/// complete.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, MallocSizeOf, PartialEq, Serialize)]
+pub struct FloatColorBufferSupport {
+    /// The formats that are renderable as textures, one bit per entry of `FORMATS`.
+    pub textures: u8,
+    /// The formats that are renderable as renderbuffers, one bit per entry of `FORMATS`.
+    pub renderbuffers: u8,
+}
+
+impl FloatColorBufferSupport {
+    /// The formats that are tried, with the unsized format of their texture uploads.
+    pub const FORMATS: [(u32, u32); 8] = [
+        (gl::R16F, gl::RED),
+        (gl::RG16F, gl::RG),
+        (gl::RGB16F, gl::RGB),
+        (gl::RGBA16F, gl::RGBA),
+        (gl::R32F, gl::RED),
+        (gl::RG32F, gl::RG),
+        (gl::RGBA32F, gl::RGBA),
+        (gl::R11F_G11F_B10F, gl::RGB),
+    ];
+
+    fn bit(format: u32) -> u8 {
+        Self::FORMATS
+            .iter()
+            .position(|&(sized, _)| sized == format)
+            .map_or(0, |index| 1 << index)
+    }
+
+    /// Records whether `format` is renderable as a texture and as a renderbuffer.
+    pub fn set(&mut self, format: u32, texture: bool, renderbuffer: bool) {
+        if texture {
+            self.textures |= Self::bit(format);
+        }
+        if renderbuffer {
+            self.renderbuffers |= Self::bit(format);
+        }
+    }
+
+    pub fn renders_to_texture(&self, format: u32) -> bool {
+        let bit = Self::bit(format);
+        bit != 0 && self.textures & bit != 0
+    }
+
+    pub fn renders_to_renderbuffer(&self, format: u32) -> bool {
+        let bit = Self::bit(format);
+        bit != 0 && self.renderbuffers & bit != 0
+    }
+
+    /// Whether every one of `formats` is renderable both as a texture and as a renderbuffer.
+    pub fn renders_to_all(&self, formats: &[u32]) -> bool {
+        formats
+            .iter()
+            .all(|&format| self.renders_to_texture(format) && self.renders_to_renderbuffer(format))
+    }
 }
 
 /// Defines the WebGL version

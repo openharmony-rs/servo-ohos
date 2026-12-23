@@ -15647,6 +15647,20 @@
        {}
       ]
      ],
+     "color-buffer-half-float-webgl1.html": [
+      "0db3ee7acf082c210b57f0376bbe502b58dbc9ab",
+      [
+       null,
+       {}
+      ]
+     ],
+     "color-buffer-half-float-webgl2.html": [
+      "b9d7969b0b87b458cfe102a307f23f9f53ad60dd",
+      [
+       null,
+       {}
+      ]
+     ],
      "context-creation-error.html": [
       "296bc918032200b6b1d88ff77abdccf502660fa2",
       [

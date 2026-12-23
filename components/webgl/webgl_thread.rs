@@ -39,12 +39,12 @@ use servo_canvas_traits::webgl;
 use servo_canvas_traits::webgl::WebXRCommand;
 use servo_canvas_traits::webgl::{
     ActiveAttribInfo, ActiveUniformBlockInfo, ActiveUniformInfo, AlphaTreatment,
-    GLContextAttributes, GLLimits, GlType, InternalFormatIntVec, ProgramLinkInfo, TexComponentType,
-    TexDataType, TexFormat, WebGLBufferId, WebGLChan, WebGLCommand, WebGLCommandBacktrace,
-    WebGLContextId, WebGLCreateContextResult, WebGLFramebufferBindingRequest, WebGLFramebufferId,
-    WebGLMsg, WebGLMsgSender, WebGLProgramId, WebGLQueryId, WebGLRenderbufferId, WebGLSLVersion,
-    WebGLSamplerId, WebGLShaderId, WebGLSyncId, WebGLTextureId, WebGLVersion, WebGLVertexArrayId,
-    YAxisTreatment, bytes_per_pixel,
+    FloatColorBufferSupport, GLContextAttributes, GLLimits, GlType, InternalFormatIntVec,
+    ProgramLinkInfo, TexComponentType, TexDataType, TexFormat, WebGLBufferId, WebGLChan,
+    WebGLCommand, WebGLCommandBacktrace, WebGLContextId, WebGLCreateContextResult,
+    WebGLFramebufferBindingRequest, WebGLFramebufferId, WebGLMsg, WebGLMsgSender, WebGLProgramId,
+    WebGLQueryId, WebGLRenderbufferId, WebGLSLVersion, WebGLSamplerId, WebGLShaderId, WebGLSyncId,
+    WebGLTextureId, WebGLVersion, WebGLVertexArrayId, YAxisTreatment, bytes_per_pixel,
 };
 use surfman::chains::{PreserveBuffer, SwapChains, SwapChainsAPI};
 use surfman::{
@@ -355,6 +355,98 @@ impl WebGLThread {
         }
     }
 
+    /// Finds out which float color formats the current context renders to: for each format, a
+    /// 1x1 texture and a 1x1 renderbuffer are allocated and attached to a framebuffer of its own,
+    /// which has to be complete. The formats GL rejects leave errors, which are cleared; the
+    /// framebuffer, texture and renderbuffer bindings are restored.
+    fn float_color_buffer_support(gl: &Gl) -> FloatColorBufferSupport {
+        let mut support = FloatColorBufferSupport::default();
+        // GL records one error per kind; a lost context could report one on every call.
+        let clear_errors = || {
+            for _ in 0..8 {
+                if unsafe { gl.get_error() } == gl::NO_ERROR {
+                    break;
+                }
+            }
+        };
+        unsafe {
+            clear_errors();
+            let framebuffer = gl.get_parameter_framebuffer(gl::FRAMEBUFFER_BINDING);
+            let texture = gl.get_parameter_texture(gl::TEXTURE_BINDING_2D);
+            let renderbuffer = gl.get_parameter_renderbuffer(gl::RENDERBUFFER_BINDING);
+            let Ok(probe) = gl.create_framebuffer() else {
+                return support;
+            };
+            gl.bind_framebuffer(gl::FRAMEBUFFER, Some(probe));
+            let is_complete = || {
+                gl.get_error() == gl::NO_ERROR &&
+                    gl.check_framebuffer_status(gl::FRAMEBUFFER) == gl::FRAMEBUFFER_COMPLETE
+            };
+            for (format, unsized_format) in FloatColorBufferSupport::FORMATS {
+                let mut renders_to_texture = false;
+                if let Ok(probe_texture) = gl.create_texture() {
+                    gl.bind_texture(gl::TEXTURE_2D, Some(probe_texture));
+                    gl.tex_image_2d(
+                        gl::TEXTURE_2D,
+                        0,
+                        format as i32,
+                        1,
+                        1,
+                        0,
+                        unsized_format,
+                        gl::FLOAT,
+                        PixelUnpackData::Slice(None),
+                    );
+                    gl.framebuffer_texture_2d(
+                        gl::FRAMEBUFFER,
+                        gl::COLOR_ATTACHMENT0,
+                        gl::TEXTURE_2D,
+                        Some(probe_texture),
+                        0,
+                    );
+                    renders_to_texture = is_complete();
+                    gl.framebuffer_texture_2d(
+                        gl::FRAMEBUFFER,
+                        gl::COLOR_ATTACHMENT0,
+                        gl::TEXTURE_2D,
+                        None,
+                        0,
+                    );
+                    gl.delete_texture(probe_texture);
+                }
+                clear_errors();
+                let mut renders_to_renderbuffer = false;
+                if let Ok(probe_renderbuffer) = gl.create_renderbuffer() {
+                    gl.bind_renderbuffer(gl::RENDERBUFFER, Some(probe_renderbuffer));
+                    gl.renderbuffer_storage(gl::RENDERBUFFER, format, 1, 1);
+                    gl.framebuffer_renderbuffer(
+                        gl::FRAMEBUFFER,
+                        gl::COLOR_ATTACHMENT0,
+                        gl::RENDERBUFFER,
+                        Some(probe_renderbuffer),
+                    );
+                    renders_to_renderbuffer = is_complete();
+                    gl.framebuffer_renderbuffer(
+                        gl::FRAMEBUFFER,
+                        gl::COLOR_ATTACHMENT0,
+                        gl::RENDERBUFFER,
+                        None,
+                    );
+                    gl.delete_renderbuffer(probe_renderbuffer);
+                }
+                clear_errors();
+                support.set(format, renders_to_texture, renders_to_renderbuffer);
+            }
+            gl.bind_framebuffer(gl::FRAMEBUFFER, framebuffer);
+            gl.delete_framebuffer(probe);
+            gl.bind_texture(gl::TEXTURE_2D, texture);
+            gl.bind_renderbuffer(gl::RENDERBUFFER, renderbuffer);
+            clear_errors();
+        }
+        debug!("Float color buffer support: {support:?}");
+        support
+    }
+
     /// Handles a generic WebGLMsg message
     fn handle_msg(&mut self, msg: WebGLMsg, webgl_chan: &WebGLChan) -> bool {
         trace!("processing {:?}", msg);
@@ -381,6 +473,7 @@ impl WebGLThread {
                             sender: WebGLMsgSender::new(id, webgl_chan.clone()),
                             limits,
                             glsl_version,
+                            float_color_buffers: Self::float_color_buffer_support(&data.gl),
                             api_type,
                         }
                     }))

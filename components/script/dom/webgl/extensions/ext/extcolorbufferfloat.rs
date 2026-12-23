@@ -48,8 +48,7 @@ impl WebGLExtension for EXTColorBufferFloat {
     }
 
     fn is_supported(ext: &WebGLExtensions) -> bool {
-        // Core in desktop GL 3.0; GLES needs the extension.
-        !ext.is_gles() || ext.supports_gl_extension("GL_EXT_color_buffer_float")
+        ext.float_color_buffer_policy().float_available
     }
 
     fn enable(_ext: &WebGLExtensions) {}

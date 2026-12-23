@@ -13,9 +13,9 @@ use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::reflect_dom_object;
 use script_bindings::weakref::WeakRef;
 use servo_canvas_traits::webgl::{
-    TexComponentType, TexFormat, WebGLCommand, WebGLError, WebGLFramebufferBindingRequest,
-    WebGLFramebufferId, WebGLRenderbufferId, WebGLResult, WebGLTextureId, WebGLVersion,
-    webgl_channel,
+    TexComponentType, TexDataType, TexFormat, WebGLCommand, WebGLError,
+    WebGLFramebufferBindingRequest, WebGLFramebufferId, WebGLRenderbufferId, WebGLResult,
+    WebGLTextureId, WebGLVersion, webgl_channel,
 };
 #[cfg(feature = "webxr")]
 use webxr_api::Viewport;
@@ -98,6 +98,13 @@ impl WebGLFramebufferAttachment {
                 })
             },
         }
+    }
+
+    /// Whether the attached image is a texture image specified with a half-float type, which
+    /// can record an unsized format.
+    fn is_half_float_texture(&self) -> bool {
+        self.texture_image()
+            .is_some_and(|info| info.data_type() == Some(TexDataType::HalfFloat))
     }
 
     /// Whether both hold one image: a renderbuffer, or one level, face and layer of a texture.
@@ -571,6 +578,19 @@ impl WebGLFramebuffer {
             .map_or(empty_color_constrains, |context| {
                 context.extension_manager().color_buffer_float_formats()
             });
+        // The sized formats a texture image of a half-float type can have to be color-renderable.
+        let half_float_texture_constraints = match self.webgl_version {
+            WebGLVersion::WebGL1 => {
+                self.upcast()
+                    .context()
+                    .map_or(empty_color_constrains, |context| {
+                        context
+                            .extension_manager()
+                            .webgl1_half_float_color_formats()
+                    })
+            },
+            WebGLVersion::WebGL2 => float_color_constraints,
+        };
         let color_constraints = webgl1_color_constraints
             .iter()
             .chain(extra_color_constraints.iter())
@@ -579,6 +599,18 @@ impl WebGLFramebuffer {
         let has_c = self.colors.iter().any(|att| att.borrow().is_some());
         for attachment in self.colors.iter() {
             let attachment = attachment.borrow();
+            // A half-float texture image can record an unsized format, which the list accepts;
+            // it is color-renderable only if its effective format is.
+            if let Some(att) = attachment.as_ref() &&
+                att.is_half_float_texture() &&
+                !att.effective_format().is_some_and(|format| {
+                    half_float_texture_constraints.contains(&format.as_gl_constant())
+                })
+            {
+                return self
+                    .status
+                    .set(constants::FRAMEBUFFER_INCOMPLETE_ATTACHMENT);
+            }
             let constraints = color_constraints.clone();
             if let Err(errnum) =
                 self.check_attachment_constraints(&attachment, constraints, &mut fb_size)

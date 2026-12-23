@@ -275,6 +275,7 @@ impl WebGLRenderingContext {
                 extension_manager: WebGLExtensions::new(
                     webgl_version,
                     ctx_data.api_type,
+                    ctx_data.float_color_buffers,
                     ctx_data.glsl_version,
                 ),
                 capabilities: Default::default(),

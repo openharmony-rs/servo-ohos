@@ -7,10 +7,19 @@ use js::context::JSContext;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
 
 use super::{WebGLExtension, WebGLExtensionAvailability, WebGLExtensions};
+use crate::dom::bindings::codegen::Bindings::WebGL2RenderingContextBinding::WebGL2RenderingContextConstants as constants;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::DomRoot;
-use crate::dom::webgl::extensions::oestexturehalffloat::OESTextureHalfFloat;
 use crate::dom::webgl::webglrenderingcontext::WebGLRenderingContext;
+
+/// Half-float internal formats this extension makes color-renderable in WebGL 2; RGB16F is not
+/// one of them.
+pub(crate) const WEBGL2_COLOR_RENDERABLE_FORMATS: &[u32] =
+    &[constants::R16F, constants::RG16F, constants::RGBA16F];
+
+/// Half-float internal formats this extension makes color-renderable in WebGL 1: RGBA16F_EXT,
+/// and RGB16F_EXT, which the extension makes optional.
+pub(crate) const WEBGL1_COLOR_RENDERABLE_FORMATS: &[u32] = &[constants::RGBA16F, constants::RGB16F];
 
 #[dom_struct]
 pub(crate) struct EXTColorBufferHalfFloat {
@@ -36,7 +45,7 @@ impl WebGLExtension for EXTColorBufferHalfFloat {
     }
 
     fn is_supported(ext: &WebGLExtensions) -> bool {
-        OESTextureHalfFloat::is_supported(ext)
+        ext.float_color_buffer_policy().half_float_available
     }
 
     fn enable(_ext: &WebGLExtensions) {}

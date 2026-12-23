@@ -107,11 +107,17 @@ pub mod unminify {
 
 #[cfg(feature = "webgl")]
 pub mod webgl {
-    pub use glow::{HALF_FLOAT, HALF_FLOAT_OES};
+    pub use glow::{
+        HALF_FLOAT, HALF_FLOAT_OES, R11F_G11F_B10F, R16F, R32F, RG16F, RG32F, RGB16F, RGBA16F,
+        RGBA32F,
+    };
     use servo_canvas_traits::webgl::WebGLSLVersion;
-    pub use servo_canvas_traits::webgl::{GlType, WebGLVersion};
+    pub use servo_canvas_traits::webgl::{FloatColorBufferSupport, GlType, WebGLVersion};
 
     use crate::dom::webgl::extensions::WebGLExtensions;
+    pub use crate::dom::webgl::extensions::{
+        EnabledFloatExtensions, FloatColorBufferPolicy, float_color_buffer_policy,
+    };
 
     /// Returns the data type an upload of `type_` sends to a GL context listing `gl_extensions`.
     #[cfg_attr(crown, expect(crown::unrooted_must_root))]
@@ -121,10 +127,31 @@ pub mod webgl {
         gl_extensions: &str,
         type_: u32,
     ) -> u32 {
-        // Upload types do not depend on the GLSL version.
+        // Upload types do not depend on the GLSL version or the renderable formats.
         let glsl_version = WebGLSLVersion { major: 0, minor: 0 };
-        let extensions = WebGLExtensions::new(webgl_version, api_type, glsl_version);
+        let extensions = WebGLExtensions::new(
+            webgl_version,
+            api_type,
+            FloatColorBufferSupport::default(),
+            glsl_version,
+        );
         extensions.init_once(|| gl_extensions.to_owned());
         extensions.effective_type(type_)
+    }
+
+    /// Returns the names of the WebGL extensions that a context offers on a GL implementation
+    /// of `api_type` that lists `gl_extensions` and renders to `float_color_buffers`.
+    #[cfg_attr(crown, expect(crown::unrooted_must_root))]
+    pub fn supported_extensions(
+        webgl_version: WebGLVersion,
+        api_type: GlType,
+        float_color_buffers: FloatColorBufferSupport,
+        gl_extensions: &str,
+    ) -> Vec<&'static str> {
+        let glsl_version = WebGLSLVersion { major: 3, minor: 0 };
+        let extensions =
+            WebGLExtensions::new(webgl_version, api_type, float_color_buffers, glsl_version);
+        extensions.init_once(|| gl_extensions.to_owned());
+        extensions.get_supported_extensions()
     }
 }
