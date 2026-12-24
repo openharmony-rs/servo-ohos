@@ -1,0 +1,365 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Maxim Gorin <code@mxmgorin.dev>
+Date: Tue, 8 Dec 2026 21:35:44 +0000
+Subject: [PATCH] backport: webgl: Normalize DOM sources uploaded as FLOAT and
+ HALF_FLOAT (#50654)
+
+This makes textures uploaded from DOM sources using `FLOAT` or
+`HALF_FLOAT` store values in the 0..1 range. They stored values in the
+0..255 range, causing half-transparent canvases to be rendered as
+opaque.
+
+Testing: Added a new unit test. More tests in the
+`oes-texture-*-with-canvas` now pass.
+
+Signed-off-by: Maxim Gorin <code@mxmgorin.dev>
+
+Fork note: upstream 06d010b7f39, which landed on upstream main after the
+0.8.0 release branch diverged from it (not in 0.8.0 or 0.9.0). Taken
+because the backport of #50581 makes RED and RG DOM sources uploadable as
+FLOAT and HALF_FLOAT, which without this patch would store 0..255 instead
+of 0..1. Upstream adds its unit test to the tests module of
+webgl_thread.rs, which #49436 (not on this branch) created; here the
+patch creates that module with this test only. The rest is upstream's.
+Drop this patch at the first sync onto a release that contains #50654.
+
+Validation: release build with the QuickJS engine; `cargo nextest run --cargo-profile release -p servo-webgl` with the QuickJS cargo config passes test_image_to_tex_image_data_float_range; at the tip of this series oes-texture-float-with-canvas.html and oes-texture-half-float-with-canvas.html pass all 52 subtests they run (36 on the base), and texImage2D and texSubImage2D of ImageData (200, 100, 50, 255) as RED, RG or RGBA with FLOAT or HALF_FLOAT read back 0.784, 0.392 and 0.196 in the uploaded channels; the series' WPT run is described in its first patch.
+AI-assisted: Yes (agent session; backported by the agent, which created the tests module)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ components/webgl/webgl_thread.rs              | 115 ++++++++++++++----
+ .../oes-texture-float-with-canvas.html.ini    |  47 -------
+ ...es-texture-half-float-with-canvas.html.ini |  47 -------
+ 3 files changed, 89 insertions(+), 120 deletions(-)
+
+diff --git a/components/webgl/webgl_thread.rs b/components/webgl/webgl_thread.rs
+index 6fdf3f0492b..44c70fd5f59 100644
+--- a/components/webgl/webgl_thread.rs
++++ b/components/webgl/webgl_thread.rs
+@@ -3138,10 +3138,18 @@ fn image_to_tex_image_data(
+         (TexFormat::RGBA, TexDataType::Float) => {
+             let mut rgbaf32 = Vec::<u8>::with_capacity(pixel_count * 16);
+             for rgba8 in pixels.chunks(4) {
+-                rgbaf32.write_f32::<NativeEndian>(rgba8[0] as f32).unwrap();
+-                rgbaf32.write_f32::<NativeEndian>(rgba8[1] as f32).unwrap();
+-                rgbaf32.write_f32::<NativeEndian>(rgba8[2] as f32).unwrap();
+-                rgbaf32.write_f32::<NativeEndian>(rgba8[3] as f32).unwrap();
++                rgbaf32
++                    .write_f32::<NativeEndian>(unorm8_to_float(rgba8[0]))
++                    .unwrap();
++                rgbaf32
++                    .write_f32::<NativeEndian>(unorm8_to_float(rgba8[1]))
++                    .unwrap();
++                rgbaf32
++                    .write_f32::<NativeEndian>(unorm8_to_float(rgba8[2]))
++                    .unwrap();
++                rgbaf32
++                    .write_f32::<NativeEndian>(unorm8_to_float(rgba8[3]))
++                    .unwrap();
+             }
+             rgbaf32
+         },
+@@ -3149,16 +3157,22 @@ fn image_to_tex_image_data(
+         (TexFormat::RGB, TexDataType::Float) => {
+             let mut rgbf32 = Vec::<u8>::with_capacity(pixel_count * 12);
+             for rgba8 in pixels.chunks(4) {
+-                rgbf32.write_f32::<NativeEndian>(rgba8[0] as f32).unwrap();
+-                rgbf32.write_f32::<NativeEndian>(rgba8[1] as f32).unwrap();
+-                rgbf32.write_f32::<NativeEndian>(rgba8[2] as f32).unwrap();
++                rgbf32
++                    .write_f32::<NativeEndian>(unorm8_to_float(rgba8[0]))
++                    .unwrap();
++                rgbf32
++                    .write_f32::<NativeEndian>(unorm8_to_float(rgba8[1]))
++                    .unwrap();
++                rgbf32
++                    .write_f32::<NativeEndian>(unorm8_to_float(rgba8[2]))
++                    .unwrap();
+             }
+             rgbf32
+         },
+ 
+         (TexFormat::Alpha, TexDataType::Float) => {
+             for rgba8 in pixels.chunks_mut(4) {
+-                let p = rgba8[3] as f32;
++                let p = unorm8_to_float(rgba8[3]);
+                 NativeEndian::write_f32(rgba8, p);
+             }
+             pixels
+@@ -3166,7 +3180,7 @@ fn image_to_tex_image_data(
+ 
+         (TexFormat::Luminance, TexDataType::Float) | (TexFormat::Red, TexDataType::Float) => {
+             for rgba8 in pixels.chunks_mut(4) {
+-                let p = rgba8[0] as f32;
++                let p = unorm8_to_float(rgba8[0]);
+                 NativeEndian::write_f32(rgba8, p);
+             }
+             pixels
+@@ -3175,8 +3189,10 @@ fn image_to_tex_image_data(
+         (TexFormat::LuminanceAlpha, TexDataType::Float) => {
+             let mut data = Vec::<u8>::with_capacity(pixel_count * 8);
+             for rgba8 in pixels.chunks(4) {
+-                data.write_f32::<NativeEndian>(rgba8[0] as f32).unwrap();
+-                data.write_f32::<NativeEndian>(rgba8[3] as f32).unwrap();
++                data.write_f32::<NativeEndian>(unorm8_to_float(rgba8[0]))
++                    .unwrap();
++                data.write_f32::<NativeEndian>(unorm8_to_float(rgba8[3]))
++                    .unwrap();
+             }
+             data
+         },
+@@ -3184,9 +3200,9 @@ fn image_to_tex_image_data(
+         (TexFormat::RG, TexDataType::Float) => {
+             let mut data = Vec::<u8>::with_capacity(pixel_count * 8);
+             for rgba8 in pixels.chunks(4) {
+-                data.write_f32::<NativeEndian>(rgba8[0] as f32)
++                data.write_f32::<NativeEndian>(unorm8_to_float(rgba8[0]))
+                     .expect("Writing to a Vec cannot fail");
+-                data.write_f32::<NativeEndian>(rgba8[1] as f32)
++                data.write_f32::<NativeEndian>(unorm8_to_float(rgba8[1]))
+                     .expect("Writing to a Vec cannot fail");
+             }
+             data
+@@ -3196,16 +3212,16 @@ fn image_to_tex_image_data(
+             let mut rgbaf16 = Vec::<u8>::with_capacity(pixel_count * 8);
+             for rgba8 in pixels.chunks(4) {
+                 rgbaf16
+-                    .write_u16::<NativeEndian>(f16::from_f32(rgba8[0] as f32).to_bits())
++                    .write_u16::<NativeEndian>(f16::from_f32(unorm8_to_float(rgba8[0])).to_bits())
+                     .unwrap();
+                 rgbaf16
+-                    .write_u16::<NativeEndian>(f16::from_f32(rgba8[1] as f32).to_bits())
++                    .write_u16::<NativeEndian>(f16::from_f32(unorm8_to_float(rgba8[1])).to_bits())
+                     .unwrap();
+                 rgbaf16
+-                    .write_u16::<NativeEndian>(f16::from_f32(rgba8[2] as f32).to_bits())
++                    .write_u16::<NativeEndian>(f16::from_f32(unorm8_to_float(rgba8[2])).to_bits())
+                     .unwrap();
+                 rgbaf16
+-                    .write_u16::<NativeEndian>(f16::from_f32(rgba8[3] as f32).to_bits())
++                    .write_u16::<NativeEndian>(f16::from_f32(unorm8_to_float(rgba8[3])).to_bits())
+                     .unwrap();
+             }
+             rgbaf16
+@@ -3215,20 +3231,20 @@ fn image_to_tex_image_data(
+             let mut rgbf16 = Vec::<u8>::with_capacity(pixel_count * 6);
+             for rgba8 in pixels.chunks(4) {
+                 rgbf16
+-                    .write_u16::<NativeEndian>(f16::from_f32(rgba8[0] as f32).to_bits())
++                    .write_u16::<NativeEndian>(f16::from_f32(unorm8_to_float(rgba8[0])).to_bits())
+                     .unwrap();
+                 rgbf16
+-                    .write_u16::<NativeEndian>(f16::from_f32(rgba8[1] as f32).to_bits())
++                    .write_u16::<NativeEndian>(f16::from_f32(unorm8_to_float(rgba8[1])).to_bits())
+                     .unwrap();
+                 rgbf16
+-                    .write_u16::<NativeEndian>(f16::from_f32(rgba8[2] as f32).to_bits())
++                    .write_u16::<NativeEndian>(f16::from_f32(unorm8_to_float(rgba8[2])).to_bits())
+                     .unwrap();
+             }
+             rgbf16
+         },
+         (TexFormat::Alpha, TexDataType::HalfFloat) => {
+             for i in 0..pixel_count {
+-                let p = f16::from_f32(pixels[i * 4 + 3] as f32).to_bits();
++                let p = f16::from_f32(unorm8_to_float(pixels[i * 4 + 3])).to_bits();
+                 NativeEndian::write_u16(&mut pixels[i * 2..i * 2 + 2], p);
+             }
+             pixels.truncate(pixel_count * 2);
+@@ -3237,7 +3253,7 @@ fn image_to_tex_image_data(
+         (TexFormat::Luminance, TexDataType::HalfFloat) |
+         (TexFormat::Red, TexDataType::HalfFloat) => {
+             for i in 0..pixel_count {
+-                let p = f16::from_f32(pixels[i * 4] as f32).to_bits();
++                let p = f16::from_f32(unorm8_to_float(pixels[i * 4])).to_bits();
+                 NativeEndian::write_u16(&mut pixels[i * 2..i * 2 + 2], p);
+             }
+             pixels.truncate(pixel_count * 2);
+@@ -3245,8 +3261,8 @@ fn image_to_tex_image_data(
+         },
+         (TexFormat::LuminanceAlpha, TexDataType::HalfFloat) => {
+             for rgba8 in pixels.chunks_mut(4) {
+-                let lum = f16::from_f32(rgba8[0] as f32).to_bits();
+-                let a = f16::from_f32(rgba8[3] as f32).to_bits();
++                let lum = f16::from_f32(unorm8_to_float(rgba8[0])).to_bits();
++                let a = f16::from_f32(unorm8_to_float(rgba8[3])).to_bits();
+                 NativeEndian::write_u16(&mut rgba8[0..2], lum);
+                 NativeEndian::write_u16(&mut rgba8[2..4], a);
+             }
+@@ -3254,8 +3270,8 @@ fn image_to_tex_image_data(
+         },
+         (TexFormat::RG, TexDataType::HalfFloat) => {
+             for rgba8 in pixels.chunks_mut(4) {
+-                let r = f16::from_f32(rgba8[0] as f32).to_bits();
+-                let g = f16::from_f32(rgba8[1] as f32).to_bits();
++                let r = f16::from_f32(unorm8_to_float(rgba8[0])).to_bits();
++                let g = f16::from_f32(unorm8_to_float(rgba8[1])).to_bits();
+                 NativeEndian::write_u16(&mut rgba8[0..2], r);
+                 NativeEndian::write_u16(&mut rgba8[2..4], g);
+             }
+@@ -3269,6 +3285,11 @@ fn image_to_tex_image_data(
+     }
+ }
+ 
++/// Converts an 8-bit normalized value to a float in `0.0..=1.0`.
++fn unorm8_to_float(value: u8) -> f32 {
++    value as f32 / u8::MAX as f32
++}
++
+ fn premultiply_inplace(format: TexFormat, data_type: TexDataType, pixels: &mut [u8]) {
+     match (format, data_type) {
+         (TexFormat::RGBA, TexDataType::UnsignedByte) => {
+@@ -3491,3 +3512,45 @@ fn read_pixels_bytes_per_pixel(format: u32, pixel_type: u32) -> usize {
+         _ => components * bytes_per_type(pixel_type),
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use servo_canvas_traits::webgl::{TexDataType, TexFormat};
++
++    use super::*;
++
++    #[test]
++    fn test_image_to_tex_image_data_float_range() {
++        let formats = [
++            TexFormat::RGBA,
++            TexFormat::RGB,
++            TexFormat::RG,
++            TexFormat::Red,
++            TexFormat::Luminance,
++            TexFormat::Alpha,
++            TexFormat::LuminanceAlpha,
++        ];
++        let white = || vec![u8::MAX; 4];
++        for format in formats {
++            let float =
++                image_to_tex_image_data(PixelFormat::RGBA8, format, TexDataType::Float, white());
++            assert!(
++                float
++                    .chunks(4)
++                    .all(|bytes| NativeEndian::read_f32(bytes) == 1.0),
++                "{format:?} FLOAT"
++            );
++            let half = image_to_tex_image_data(
++                PixelFormat::RGBA8,
++                format,
++                TexDataType::HalfFloat,
++                white(),
++            );
++            assert!(
++                half.chunks(2)
++                    .all(|bytes| f16::from_bits(NativeEndian::read_u16(bytes)) == f16::ONE),
++                "{format:?} HALF_FLOAT"
++            );
++        }
++    }
++}
+diff --git a/tests/wpt/webgl/meta/conformance/extensions/oes-texture-float-with-canvas.html.ini b/tests/wpt/webgl/meta/conformance/extensions/oes-texture-float-with-canvas.html.ini
+index 135d800a756..1ae412f2995 100644
+--- a/tests/wpt/webgl/meta/conformance/extensions/oes-texture-float-with-canvas.html.ini
++++ b/tests/wpt/webgl/meta/conformance/extensions/oes-texture-float-with-canvas.html.ini
+@@ -1,49 +1,2 @@
+ [oes-texture-float-with-canvas.html]
+   expected: ERROR
+-  [WebGL test #11]
+-    expected: FAIL
+-
+-  [WebGL test #12]
+-    expected: FAIL
+-
+-  [WebGL test #14]
+-    expected: FAIL
+-
+-  [WebGL test #15]
+-    expected: FAIL
+-
+-  [WebGL test #17]
+-    expected: FAIL
+-
+-  [WebGL test #18]
+-    expected: FAIL
+-
+-  [WebGL test #19]
+-    expected: FAIL
+-
+-  [WebGL test #20]
+-    expected: FAIL
+-
+-  [WebGL test #31]
+-    expected: FAIL
+-
+-  [WebGL test #32]
+-    expected: FAIL
+-
+-  [WebGL test #34]
+-    expected: FAIL
+-
+-  [WebGL test #35]
+-    expected: FAIL
+-
+-  [WebGL test #37]
+-    expected: FAIL
+-
+-  [WebGL test #38]
+-    expected: FAIL
+-
+-  [WebGL test #39]
+-    expected: FAIL
+-
+-  [WebGL test #40]
+-    expected: FAIL
+diff --git a/tests/wpt/webgl/meta/conformance/extensions/oes-texture-half-float-with-canvas.html.ini b/tests/wpt/webgl/meta/conformance/extensions/oes-texture-half-float-with-canvas.html.ini
+index 09ed2ef8084..4aed232e1f5 100644
+--- a/tests/wpt/webgl/meta/conformance/extensions/oes-texture-half-float-with-canvas.html.ini
++++ b/tests/wpt/webgl/meta/conformance/extensions/oes-texture-half-float-with-canvas.html.ini
+@@ -1,49 +1,2 @@
+ [oes-texture-half-float-with-canvas.html]
+   expected: ERROR
+-  [WebGL test #11]
+-    expected: FAIL
+-
+-  [WebGL test #12]
+-    expected: FAIL
+-
+-  [WebGL test #14]
+-    expected: FAIL
+-
+-  [WebGL test #15]
+-    expected: FAIL
+-
+-  [WebGL test #17]
+-    expected: FAIL
+-
+-  [WebGL test #18]
+-    expected: FAIL
+-
+-  [WebGL test #19]
+-    expected: FAIL
+-
+-  [WebGL test #20]
+-    expected: FAIL
+-
+-  [WebGL test #31]
+-    expected: FAIL
+-
+-  [WebGL test #32]
+-    expected: FAIL
+-
+-  [WebGL test #34]
+-    expected: FAIL
+-
+-  [WebGL test #35]
+-    expected: FAIL
+-
+-  [WebGL test #37]
+-    expected: FAIL
+-
+-  [WebGL test #38]
+-    expected: FAIL
+-
+-  [WebGL test #39]
+-    expected: FAIL
+-
+-  [WebGL test #40]
+-    expected: FAIL

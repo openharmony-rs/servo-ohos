@@ -1,0 +1,216 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Maxim Gorin <code@mxmgorin.dev>
+Date: Mon, 7 Dec 2026 18:59:28 +0000
+Subject: [PATCH] backport: webgl: Validate TexImageSource formats in WebGL 2
+ (#50590)
+
+This makes `texImage2D` and `texSubImage2D` reject `TexImageSource`
+uploads whose internal format and type combination is not listed in the
+[WebGL 2
+table](https://registry.khronos.org/webgl/specs/latest/2.0/#TEXTURE_TYPES_FORMATS_FROM_DOM_ELEMENTS_TABLE).
+Unsupported internal formats give `INVALID_VALUE`, unsupported types
+`INVALID_OPERATION`.
+
+Testing: 2 conformance tests that previously hit `unreachable!` no
+longer crash. One of them still timeouts because of an unrelated video
+issue.
+Part of #42368
+
+Signed-off-by: Maxim Gorin <code@mxmgorin.dev>
+
+Fork note: upstream b22988cf63a, which landed on upstream main after the
+0.8.0 release branch diverged from it (not in 0.8.0 or 0.9.0). Taken
+because the backport of #50241 lets texSubImage2D pass DOM sources with
+internal format and type pairs outside the WebGL 2 table (integer types
+other than UNSIGNED_BYTE, SNORM formats, depth formats) on to the WebGL
+thread, which panicked on them; with this patch they fail with
+INVALID_OPERATION before they are sent. Upstream adds the texSubImage2D
+check to upload_tex_sub_image_2d, which #50280 (texSubImage2D with a size
+and a TexImageSource) introduced and which is not on this branch; here
+the same check sits at the same point of TexSubImage2D for DOM sources,
+the only texSubImage2D path that takes them on this branch. The
+validation helper and the texImage2D checks are upstream's. The two
+expectation files are upstream's:
+tex-image-with-different-data-source.html passes, and
+tex-image-with-bad-args-from-dom-elements.html is expected to time out,
+as upstream records it; on the test host, whose media backend plays the
+test's videos, it completes and every subtest passes.
+Drop this patch at the first sync onto a release that contains #50590.
+
+Validation: release build with the QuickJS engine; at the tip of this series texSubImage2D of ImageData into RGBA8I/BYTE, RGBA32I/INT, R16UI/UNSIGNED_SHORT, R8_SNORM/BYTE, DEPTH_COMPONENT16 and DEPTH24_STENCIL8 images fails with INVALID_OPERATION (the WebGL thread panicked on them without this patch, and they failed with INVALID_ENUM on the base); tex-image-with-different-data-source.html and tex-image-with-bad-args-from-dom-elements.html no longer crash; the series' WPT run is described in its first patch.
+AI-assisted: Yes (agent session; backported by the agent, which moved the texSubImage2D check to the function this branch has)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ .../dom/webgl/webgl2renderingcontext.rs       |  8 ++++
+ .../script/dom/webgl/webglrenderingcontext.rs | 31 ++++++++++++
+ components/shared/canvas/webgl.rs             | 47 +++++++++++++++++++
+ ...e-with-bad-args-from-dom-elements.html.ini |  9 ++--
+ ...-image-with-different-data-source.html.ini |  4 --
+ 5 files changed, 92 insertions(+), 7 deletions(-)
+ delete mode 100644 tests/wpt/webgl/meta/conformance2/textures/misc/tex-image-with-different-data-source.html.ini
+
+diff --git a/components/script/dom/webgl/webgl2renderingcontext.rs b/components/script/dom/webgl/webgl2renderingcontext.rs
+index 99c6d0c63fe..1864cbc24a6 100644
+--- a/components/script/dom/webgl/webgl2renderingcontext.rs
++++ b/components/script/dom/webgl/webgl2renderingcontext.rs
+@@ -3563,6 +3563,14 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
+             Err(_) => return Ok(()),
+         };
+ 
++        if let Err(error) = self
++            .base
++            .validate_tex_image_source_format(internal_format, data_type)
++        {
++            self.base.webgl_error(error);
++            return Ok(());
++        }
++
+         let pixels = match self.base.get_image_pixels(no_gc, source)? {
+             Some(pixels) => pixels,
+             None => return Ok(()),
+diff --git a/components/script/dom/webgl/webglrenderingcontext.rs b/components/script/dom/webgl/webglrenderingcontext.rs
+index 02158bbf9b3..5b2e607f5ac 100644
+--- a/components/script/dom/webgl/webglrenderingcontext.rs
++++ b/components/script/dom/webgl/webglrenderingcontext.rs
+@@ -1105,6 +1105,23 @@ impl WebGLRenderingContext {
+         });
+     }
+ 
++    /// Checks the internal format and type of a `TexImageSource` upload against the WebGL 2 table;
++    /// returns the error to generate for a pair outside it. WebGL 1 uploads always pass.
++    pub(crate) fn validate_tex_image_source_format(
++        &self,
++        internal_format: TexFormat,
++        data_type: TexDataType,
++    ) -> WebGLResult<()> {
++        if self.webgl_version() == WebGLVersion::WebGL1 {
++            return Ok(());
++        }
++        match internal_format.tex_image_source_data_types() {
++            None => Err(InvalidValue),
++            Some(data_types) if !data_types.contains(&data_type) => Err(InvalidOperation),
++            Some(_) => Ok(()),
++        }
++    }
++
+     fn get_gl_extensions(&self) -> String {
+         let (sender, receiver) = webgl_channel().unwrap();
+         self.send_command(WebGLCommand::GetExtensions(sender));
+@@ -4931,6 +4948,10 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
+             Err(_) => return Ok(()), // NB: The validator sets the correct error for us.
+         };
+ 
++        if let Err(error) = self.validate_tex_image_source_format(internal_format, data_type) {
++            self.webgl_error(error);
++            return Ok(());
++        }
+         if !internal_format.compatible_data_types().contains(&data_type) {
+             return {
+                 self.webgl_error(InvalidOperation);
+@@ -5102,6 +5123,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
+             texture,
+             target,
+             level,
++            internal_format,
+             format,
+             data_type,
+             ..
+@@ -5110,6 +5132,15 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
+             Err(_) => return Ok(()), // NB: The validator sets the correct error for us.
+         };
+ 
++        // The internal format comes from the texture, so only INVALID_OPERATION applies.
++        if self
++            .validate_tex_image_source_format(internal_format, data_type)
++            .is_err()
++        {
++            self.webgl_error(InvalidOperation);
++            return Ok(());
++        }
++
+         self.tex_sub_image_2d(
+             texture, target, level, xoffset, yoffset, format, data_type, 1, pixels,
+         );
+diff --git a/components/shared/canvas/webgl.rs b/components/shared/canvas/webgl.rs
+index 0c845161a4a..fe02b92b5e9 100644
+--- a/components/shared/canvas/webgl.rs
++++ b/components/shared/canvas/webgl.rs
+@@ -1367,6 +1367,53 @@ impl TexFormat {
+         }
+     }
+ 
++    /// Returns the data types a WebGL 2 upload from a `TexImageSource` may use with this internal
++    /// format, or `None` if such uploads cannot use it.
++    /// <https://registry.khronos.org/webgl/specs/latest/2.0/#TEXTURE_TYPES_FORMATS_FROM_DOM_ELEMENTS_TABLE>
++    pub fn tex_image_source_data_types(self) -> Option<&'static [TexDataType]> {
++        let data_types: &'static [TexDataType] = match self {
++            TexFormat::RGB | TexFormat::RGB565 => {
++                &[TexDataType::UnsignedByte, TexDataType::UnsignedShort565]
++            },
++            TexFormat::RGBA => &[
++                TexDataType::UnsignedByte,
++                TexDataType::UnsignedShort4444,
++                TexDataType::UnsignedShort5551,
++            ],
++            TexFormat::LuminanceAlpha |
++            TexFormat::Luminance |
++            TexFormat::Alpha |
++            TexFormat::R8 |
++            TexFormat::R8ui |
++            TexFormat::RG8 |
++            TexFormat::RG8ui |
++            TexFormat::RGB8 |
++            TexFormat::SRGB8 |
++            TexFormat::RGB8ui |
++            TexFormat::RGBA8 |
++            TexFormat::SRGB8Alpha8 |
++            TexFormat::RGBA8ui => &[TexDataType::UnsignedByte],
++            TexFormat::R16f |
++            TexFormat::RG16f |
++            TexFormat::RGB9E5 |
++            TexFormat::RGB16f |
++            TexFormat::RGBA16f => &[TexDataType::HalfFloat, TexDataType::Float],
++            TexFormat::R32f | TexFormat::RG32f | TexFormat::RGB32f | TexFormat::RGBA32f => {
++                &[TexDataType::Float]
++            },
++            TexFormat::R11fG11fB10f => &[
++                TexDataType::UnsignedInt10f11f11fRev,
++                TexDataType::HalfFloat,
++                TexDataType::Float,
++            ],
++            TexFormat::RGB5A1 => &[TexDataType::UnsignedByte, TexDataType::UnsignedShort5551],
++            TexFormat::RGB10A2 => &[TexDataType::UnsignedInt2101010Rev],
++            TexFormat::RGBA4 => &[TexDataType::UnsignedByte, TexDataType::UnsignedShort4444],
++            _ => return None,
++        };
++        Some(data_types)
++    }
++
+     pub fn required_webgl_version(self) -> WebGLVersion {
+         match self {
+             TexFormat::DepthComponent |
+diff --git a/tests/wpt/webgl/meta/conformance2/textures/misc/tex-image-with-bad-args-from-dom-elements.html.ini b/tests/wpt/webgl/meta/conformance2/textures/misc/tex-image-with-bad-args-from-dom-elements.html.ini
+index d0d54ba987b..434404da290 100644
+--- a/tests/wpt/webgl/meta/conformance2/textures/misc/tex-image-with-bad-args-from-dom-elements.html.ini
++++ b/tests/wpt/webgl/meta/conformance2/textures/misc/tex-image-with-bad-args-from-dom-elements.html.ini
+@@ -1,4 +1,7 @@
+ [tex-image-with-bad-args-from-dom-elements.html]
+-  expected:
+-    if os == "linux": CRASH
+-    if os == "mac": CRASH
++  expected: TIMEOUT
++  [Overall test]
++    expected: NOTRUN
++
++  [WebGL test #12]
++    expected: FAIL
+diff --git a/tests/wpt/webgl/meta/conformance2/textures/misc/tex-image-with-different-data-source.html.ini b/tests/wpt/webgl/meta/conformance2/textures/misc/tex-image-with-different-data-source.html.ini
+deleted file mode 100644
+index 2bfee663bb1..00000000000
+--- a/tests/wpt/webgl/meta/conformance2/textures/misc/tex-image-with-different-data-source.html.ini
++++ /dev/null
+@@ -1,4 +0,0 @@
+-[tex-image-with-different-data-source.html]
+-  expected:
+-    if os == "linux": CRASH
+-    if os == "mac": CRASH

@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Euclid Ye <yezhizhenjiakang@gmail.com>
+Date: Fri, 27 Nov 2026 04:21:15 +0000
+Subject: [PATCH] backport: layout: Consider aspect-ratio block sizes when
+ collapsing margins (#50247)
+
+`tentative_block_size` is used to decide margin collapse. Since it was
+resolved before inline size known,
+it didn't include block size derived from aspect-ratio.
+
+Testing: Existing tests. Tested with
+https://github.com/servo/servo/pull/47980#discussion_r4675061018.
+Fixes: Part of https://github.com/servo/servo/issues/32802
+
+---------
+
+Signed-off-by: Euclid Ye <yezhizhenjiakang@gmail.com>
+
+Fork note: upstream 6665562a412, which came after Servo 0.8.0, on top of
+the adapted backport of #47980. The fork's `tentative_block_size` is
+already mutable for the percentage height quirk, so that hunk is empty,
+and the new comment sits above the declaration of
+`block_size_for_children`, which the adapted #47980 placed there. The
+TODO about `has_quirky_block_size` is kept as upstream wrote it, though
+the fork has no such flag (#49366); the backport of #50271 removes it.
+From this commit on, margin collapsing checks the ratio-dependent size
+of a ratio box in quirks mode too, as upstream, which ends the quirks
+mode difference for empty ratio boxes that the fork note of #47980
+describes.
+Drop this patch at the first sync onto a release that contains #50247
+(Servo 0.9.0).
+
+Validation: `./mach build --release --js-engine quickjs`; `./mach test-wpt --release --js-engine quickjs` (the pref is on through `--enable-experimental-web-platform-features`) on css/css-sizing/aspect-ratio and the 36 other tests whose expectations the backports of #47980, #50247 and #50271 change: aspect-ratio-percentage-height.html and block-aspect-ratio-with-margin-collapsing-001.html now pass, nothing else changes (226 of 333 pass), every result as expected.
+AI-assisted: Yes (agent session; backported by the agent, conflict with the adapted #47980 resolved as the fork note describes)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ components/layout/flow/mod.rs                          | 10 ++++++----
+ .../css-sizing/aspect-ratio-percentage-height.html.ini |  2 --
+ ...ck-aspect-ratio-with-margin-collapsing-001.html.ini |  2 --
+ 3 files changed, 6 insertions(+), 8 deletions(-)
+ delete mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio-percentage-height.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-with-margin-collapsing-001.html.ini
+
+diff --git a/components/layout/flow/mod.rs b/components/layout/flow/mod.rs
+index 00c2207bdc7..f4223b937ea 100644
+--- a/components/layout/flow/mod.rs
++++ b/components/layout/flow/mod.rs
+@@ -1690,10 +1690,8 @@ fn solve_containing_block_padding_and_border_for_in_flow_box<'a>(
+         || None, /* ratio_dependent_block_size */
+     );
+ 
+-    // Make the block size definite so children can resolve block percentages against it.
+-    // TODO: This doesn't update `tentative_block_size`, which e.g. is checked in order to
+-    // determine whether margins can collapse through the box. That logic should take the
+-    // ratio-dependent block size into account as well.
++    // If there is a preferred aspect ratio, adjust `tentative_block_size` for margin collapse
++    // purposes, and `block_size_for_children` so that children can resolve block percentages.
+     let mut block_size_for_children = tentative_block_size;
+     if let Some(ratio_dependent_block_size) =
+         compute_ratio_dependent_block_size(preferred_aspect_ratio, inline_size)
+@@ -1707,6 +1705,10 @@ fn solve_containing_block_padding_and_border_for_in_flow_box<'a>(
+             is_table,
+             || Some(ratio_dependent_block_size),
+         ));
++        tentative_block_size = block_size_for_children;
++        // TODO: Should we override `has_quirky_block_size` mode to false?
++        // It seems only Blink does, while WebKit doesn't.
++        // See https://github.com/servo/servo/pull/50247#issuecomment-7208906274
+     }
+ 
+     let containing_block_for_children = ContainingBlock {
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio-percentage-height.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio-percentage-height.html.ini
+deleted file mode 100644
+index 98701883dc1..00000000000
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio-percentage-height.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[aspect-ratio-percentage-height.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-with-margin-collapsing-001.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-with-margin-collapsing-001.html.ini
+deleted file mode 100644
+index ce80d676caa..00000000000
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-with-margin-collapsing-001.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[block-aspect-ratio-with-margin-collapsing-001.html]
+-  expected: FAIL

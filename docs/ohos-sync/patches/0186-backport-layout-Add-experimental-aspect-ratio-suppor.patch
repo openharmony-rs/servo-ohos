@@ -1,0 +1,2212 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hhhwsqhhh <34729082+hhhwsqhhh@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 09:38:20 +0000
+Subject: [PATCH] backport: layout: Add experimental aspect-ratio support for
+ non-replaced boxes (#47980)
+
+Query and usage of preferred_aspect_ratio() on non-replaced boxes (Flow,
+Flex, Grid).
+
+This is gated behind the experimental `layout_css_aspect_ratio_enabled`
+preference, since following not implemented
+- Automatic content-based minimum sizes
+- Inline size constraints derived from block axis.
+- Float/atomic inlines
+- Update `tentative_block_size` for in flow boxes.
+- absolute positioned box
+
+Aspect-ratio on table boxes themselves is left unsupported due to
+unclear spec w3c/csswg-drafts#11419.
+
+Testing: New passing. Rest failures are due to above limitations.
+Fixes: Part of https://github.com/servo/servo/issues/32802
+
+---------
+
+Signed-off-by: Euclid Ye <yezhizhenjiakang@gmail.com>
+Co-authored-by: Euclid Ye <yezhizhenjiakang@gmail.com>
+
+Fork note: upstream a2c0d6849e1, which came after Servo 0.8.0. It is
+adapted, because upstream reshaped the in-flow block code for the
+percentage height quirk (#49366, #49617, #49877) before this commit, and
+those quirks mode changes are not backported:
+- In `solve_containing_block_padding_and_border_for_in_flow_box`, the
+  fork's `tentative_block_size` is both the block size of the containing
+  block for the children and the size that margin collapsing checks. The
+  ratio-dependent size goes into a new `block_size_for_children`, used
+  only for the children, and `tentative_block_size` reaches
+  `SameFormattingContextBlock` as a field of
+  `ContainingBlockPaddingAndBorder`, as in #49617, which replaces the
+  special case for anonymous blocks there. So this commit does not
+  change margin collapsing. Unlike upstream's field, which holds the
+  size before the quirk, the fork's holds it after the quirk, as the
+  fork always did: in quirks mode, an empty ratio box in a block of
+  definite height does not collapse through here (a 100px wide box with
+  `aspect-ratio: 2` and margins of 20px and 30px keeps both), where
+  upstream collapses through it until #50247.
+- The fork applies the percentage height quirk without the restrictions
+  of #49366, and that also reaches ratio boxes: in quirks mode, a 100px
+  wide box with `aspect-ratio: 1` and `min-height: 50%`, in an
+  auto-height block in a 300px high block, is 150px high and its
+  `height: 50%` child 75px, where upstream gives 100px and 50px.
+- Block containers have no `align-content` on the fork (#49749), so the
+  content of a ratio box is not aligned within the derived height, as
+  with an explicit height.
+- `ContainingBlock::inline_size()` (#49877) is `size.inline` here.
+- Table cells are recognized by their computed `display` instead of
+  `BlockFormattingContext::is_table_cell` (#49749). Widgets still obey
+  layout-internal `display` values on the fork (#49745 is not
+  backported), so both agree when the box tree is built, and the new
+  test button-display-table-cell.html fails here; it gets a FAIL
+  expectation. Upstream's flag is not set when the box of a cell is
+  rebuilt on its own, which the computed `display` does not depend on.
+- The flex sizing shortcuts of this commit also apply to replaced items
+  with the preference off, as upstream. With
+  `layout_css_writing_mode_enabled`, which is off by default, a canvas
+  flex item with `writing-mode: vertical-rl` and `width: 100px` in a row
+  container is 100x200 instead of 100x100 (100x50 would be right). With
+  default preferences, an image stretched to 200px in a column container
+  is now painted at that height, where it was painted at its natural
+  height of 50px before.
+- position-relative-aspect-ratio-002.html passes from this commit on:
+  the fork has no quirky flag on containing block sizes (#49366), so
+  `top: 50%` resolves against the ratio-dependent block size. Upstream
+  passes it from #50271 on.
+- MANIFEST.json gets the new test, since the fork still tracks it. The
+  expectation of flex-item-aspect-ratio-svg-use-symbol-001.html is left
+  out, since that test is not on the fork.
+Drop this patch at the first sync onto a release that contains #47980
+(Servo 0.9.0).
+
+Validation: `./mach build --release --js-engine quickjs`; a page with 414 px wide blocks with `aspect-ratio: 4 / 3` (empty, with an abspos child, as a column flex item, with 24 px of content) lays them out 414x310.5 with `--pref layout_css_aspect_ratio_enabled` and as before without it (414x0, 414x24); `./mach test-wpt --release --js-engine quickjs` (the pref is on through `--enable-experimental-web-platform-features`) on css/css-sizing/aspect-ratio and the 36 other tests whose expectations the backports of #47980, #50247 and #50271 change: 333 tests, 224 pass (172 before), every result as expected; pages for the fork's cases in the fork note give the sizes stated there, against a build of the commit before for "before".
+AI-assisted: Yes (agent session; backported and adapted by the agent as the fork note describes)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ components/config/prefs.rs                    |   3 +
+ components/layout/flexbox/layout.rs           | 115 ++++++++++++------
+ components/layout/flow/mod.rs                 |  63 ++++++++--
+ components/layout/flow/root.rs                |   2 +-
+ .../flow/same_formatting_context_block.rs     |  18 +--
+ components/layout/formatting_contexts.rs      |  19 ++-
+ components/layout/positioned.rs               |   7 +-
+ components/layout/sizing.rs                   |  28 +++++
+ components/layout/style_ext.rs                |  18 +++
+ components/layout/taffy/layout.rs             |   6 +-
+ ports/servoshell/prefs.rs                     |   1 +
+ tests/wpt/meta/MANIFEST.json                  |   7 ++
+ ...stretch-auto-margins-aspect-ratio.html.ini |   2 -
+ .../stretch-intrinsic-size-htb-htb.html.ini   |   6 -
+ .../stretch-intrinsic-size-htb-vrl.html.ini   |   6 -
+ .../aspect-ratio-intrinsic-size-003.html.ini  |   2 -
+ .../aspect-ratio-intrinsic-size-004.html.ini  |   2 -
+ .../aspect-ratio-intrinsic-size-005.html.ini  |   2 -
+ .../aspect-ratio-intrinsic-size-008.html.ini  |   2 -
+ .../aspect-ratio-intrinsic-size-009.html.ini  |   2 -
+ .../aspect-ratio-intrinsic-size-010.html.ini  |   2 -
+ .../aspect-ratio-intrinsic-size-011.html.ini  |   2 -
+ .../aspect-ratio-intrinsic-size-012.html.ini  |   2 -
+ .../aspect-ratio-intrinsic-size-013.html.ini  |   2 -
+ .../aspect-ratio-intrinsic-size-014.html.ini  |   2 -
+ ...aspect-ratio-transferred-max-size.html.ini |   2 -
+ .../balance-percentage-size-002.html.ini      |   2 +
+ ...ect-ratio-content-box-padding-001.html.ini |   2 -
+ .../flex-aspect-ratio-cross-size-001.html.ini |   2 -
+ .../flex-aspect-ratio-cross-size-002.html.ini |   2 -
+ .../css/css-flexbox/flex-basis-014.html.ini   |  12 --
+ .../intrinsic-size/col-wrap-018.html.ini      |   3 -
+ ...grid-auto-repeat-aspect-ratio-001.html.ini |   2 -
+ .../items/column-item-minmax-img-001.html.ini |   2 +
+ .../items/row-item-minmax-img-001.html.ini    |   2 +
+ .../column-auto-repeat-007.html.ini           |   2 -
+ ...nt-line-height-relative-units-001.html.ini |   2 -
+ ...nt-line-height-relative-units-002.html.ini |   2 -
+ ...nt-line-height-relative-units-001.html.ini |   2 -
+ ...nt-line-height-relative-units-002.html.ini |   2 -
+ ...nt-line-height-relative-units-003.html.ini |   2 +
+ ...nt-line-height-relative-units-004.html.ini |   2 +
+ ...osition-relative-aspect-ratio-001.html.ini |   9 --
+ ...osition-relative-aspect-ratio-002.html.ini |   6 -
+ .../aspect-ratio/abspos-001.html.ini          |   2 -
+ .../aspect-ratio/abspos-007.html.ini          |   2 -
+ .../aspect-ratio/abspos-010.html.ini          |   2 -
+ .../aspect-ratio/abspos-011.html.ini          |   2 -
+ .../aspect-ratio/abspos-012.html.ini          |   2 +
+ .../aspect-ratio/abspos-018.html.ini          |   2 -
+ .../aspect-ratio/abspos-020.html.ini          |   2 -
+ .../abspos-intrinsic-block-size.html.ini      |  73 ++---------
+ ...size-single-axis-scroll-container.html.ini |   2 +-
+ .../block-aspect-ratio-001.html.ini           |   2 -
+ .../block-aspect-ratio-003.html.ini           |   2 -
+ .../block-aspect-ratio-004.html.ini           |   2 -
+ .../block-aspect-ratio-005.html.ini           |   2 -
+ .../block-aspect-ratio-008.html.ini           |   2 -
+ .../block-aspect-ratio-009.html.ini           |   2 +
+ .../block-aspect-ratio-010.html.ini           |   2 -
+ .../block-aspect-ratio-011.html.ini           |   2 -
+ .../block-aspect-ratio-012.html.ini           |   2 -
+ .../block-aspect-ratio-013.html.ini           |   2 -
+ .../block-aspect-ratio-017.html.ini           |   2 +
+ .../block-aspect-ratio-019.html.ini           |   2 -
+ .../block-aspect-ratio-030.html.ini           |   2 -
+ .../block-aspect-ratio-033.html.ini           |   2 -
+ .../block-aspect-ratio-034.html.ini           |   2 +
+ .../block-aspect-ratio-035.html.ini           |   2 +
+ .../block-aspect-ratio-040.html.ini           |   2 -
+ .../block-aspect-ratio-042.html.ini           |   2 +
+ .../block-aspect-ratio-044.html.ini           |   2 -
+ .../block-aspect-ratio-050.html.ini           |   2 +
+ ...-ratio-with-margin-collapsing-002.html.ini |   2 -
+ .../box-sizing-dimensions.html.ini            |  12 --
+ .../aspect-ratio/box-sizing-squashed.html.ini |   6 -
+ .../button-display-table-cell.html.ini        |   3 +
+ .../fieldset-element-001.html.ini             |   2 +
+ .../fieldset-element-002.html.ini             |   2 +
+ .../flex-aspect-ratio-001.html.ini            |   2 -
+ .../flex-aspect-ratio-002.html.ini            |   2 +
+ .../flex-aspect-ratio-003.html.ini            |   2 -
+ .../flex-aspect-ratio-004.html.ini            |   2 +
+ .../flex-aspect-ratio-005.html.ini            |   2 -
+ .../flex-aspect-ratio-006.html.ini            |   2 -
+ .../flex-aspect-ratio-007.html.ini            |   2 -
+ .../flex-aspect-ratio-008.html.ini            |   2 -
+ .../flex-aspect-ratio-009.html.ini            |   2 -
+ .../flex-aspect-ratio-011.html.ini            |   2 -
+ .../flex-aspect-ratio-012.html.ini            |   2 -
+ .../flex-aspect-ratio-019.html.ini            |   2 -
+ .../flex-aspect-ratio-020.html.ini            |   2 -
+ .../flex-aspect-ratio-021.html.ini            |   2 -
+ .../flex-aspect-ratio-025.html.ini            |   2 -
+ .../flex-aspect-ratio-031.html.ini            |   2 +
+ .../flex-aspect-ratio-032.html.ini            |   2 -
+ .../flex-aspect-ratio-033.html.ini            |   2 -
+ .../flex-aspect-ratio-034.html.ini            |   2 -
+ .../flex-aspect-ratio-035.html.ini            |   2 -
+ .../flex-aspect-ratio-036.html.ini            |   2 -
+ .../flex-aspect-ratio-037.html.ini            |   2 -
+ .../flex-aspect-ratio-039.html.ini            |   2 -
+ .../flex-aspect-ratio-040.html.ini            |   2 +
+ .../flex-aspect-ratio-041.html.ini            |   2 +
+ .../flex-aspect-ratio-043.html.ini            |   2 +
+ .../flex-aspect-ratio-044.html.ini            |   2 +
+ .../flex-aspect-ratio-045.html.ini            |   2 -
+ .../flex-aspect-ratio-046.html.ini            |   2 -
+ .../flex-aspect-ratio-047.html.ini            |   2 -
+ .../flex-aspect-ratio-048.html.ini            |   2 -
+ .../flex-aspect-ratio-049.html.ini            |   2 +
+ .../flex-aspect-ratio-050.html.ini            |   2 +
+ .../flex-aspect-ratio-051.html.ini            |   2 +
+ .../flex-aspect-ratio-052.html.ini            |   2 +
+ .../flex-aspect-ratio-053.html.ini            |   2 -
+ .../flex-aspect-ratio-054.html.ini            |   2 -
+ .../flex-aspect-ratio-056.html.ini            |   2 -
+ ...ratio-row-percentage-height-child.html.ini |   3 -
+ .../floats-aspect-ratio-001.html.ini          |   2 -
+ .../fractional-aspect-ratio.html.ini          |   6 -
+ ...d-aspect-ratio-align-items-center.html.ini |   2 -
+ .../percentage-resolution-001.html.ini        |   2 -
+ .../percentage-resolution-002.html.ini        |   2 -
+ .../percentage-resolution-003.html.ini        |   2 -
+ .../percentage-resolution-004.html.ini        |   2 -
+ .../aspect-ratio/quirks-mode-002.html.ini     |   3 -
+ .../intrinsic-percent-replaced-015.html.ini   |   2 -
+ .../intrinsic-percent-replaced-016.html.ini   |   2 -
+ .../stretch/aspect-ratio-1.html.ini           |   9 --
+ .../button-display-table-cell.html            |  15 +++
+ 130 files changed, 302 insertions(+), 363 deletions(-)
+ delete mode 100644 tests/wpt/meta/css/css-align/abspos/justify-self-stretch-auto-margins-aspect-ratio.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-flexbox/aspect-ratio-intrinsic-size-003.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-flexbox/aspect-ratio-intrinsic-size-004.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-flexbox/aspect-ratio-intrinsic-size-005.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-flexbox/aspect-ratio-intrinsic-size-008.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-flexbox/aspect-ratio-intrinsic-size-009.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-flexbox/aspect-ratio-intrinsic-size-010.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-flexbox/aspect-ratio-intrinsic-size-011.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-flexbox/aspect-ratio-intrinsic-size-012.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-flexbox/aspect-ratio-intrinsic-size-013.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-flexbox/aspect-ratio-intrinsic-size-014.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-flexbox/aspect-ratio-transferred-max-size.html.ini
+ create mode 100644 tests/wpt/meta/css/css-flexbox/balance/balance-percentage-size-002.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-flexbox/flex-aspect-ratio-content-box-padding-001.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-flexbox/flex-aspect-ratio-cross-size-001.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-flexbox/flex-aspect-ratio-cross-size-002.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-flexbox/intrinsic-size/col-wrap-018.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-grid/grid-definition/grid-auto-repeat-aspect-ratio-001.html.ini
+ create mode 100644 tests/wpt/meta/css/css-grid/grid-lanes/items/column-item-minmax-img-001.html.ini
+ create mode 100644 tests/wpt/meta/css/css-grid/grid-lanes/items/row-item-minmax-img-001.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-grid/grid-lanes/track-sizing/auto-repeat/column-auto-repeat-007.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-images/conic-gradient-line-height-relative-units-001.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-images/conic-gradient-line-height-relative-units-002.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-images/radial-gradient-line-height-relative-units-001.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-images/radial-gradient-line-height-relative-units-002.html.ini
+ create mode 100644 tests/wpt/meta/css/css-images/radial-gradient-line-height-relative-units-003.html.ini
+ create mode 100644 tests/wpt/meta/css/css-images/radial-gradient-line-height-relative-units-004.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-position/position-relative-aspect-ratio-001.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-position/position-relative-aspect-ratio-002.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/abspos-001.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/abspos-007.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/abspos-010.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/abspos-011.html.ini
+ create mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/abspos-012.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/abspos-018.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/abspos-020.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-001.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-003.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-004.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-005.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-008.html.ini
+ create mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-009.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-010.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-011.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-012.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-013.html.ini
+ create mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-017.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-019.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-030.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-033.html.ini
+ create mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-034.html.ini
+ create mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-035.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-040.html.ini
+ create mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-042.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-044.html.ini
+ create mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-050.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-with-margin-collapsing-002.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/box-sizing-dimensions.html.ini
+ create mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/button-display-table-cell.html.ini
+ create mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/fieldset-element-001.html.ini
+ create mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/fieldset-element-002.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-001.html.ini
+ create mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-002.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-003.html.ini
+ create mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-004.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-005.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-006.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-007.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-008.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-009.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-011.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-012.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-019.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-020.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-021.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-025.html.ini
+ create mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-031.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-032.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-033.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-034.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-035.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-036.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-037.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-039.html.ini
+ create mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-040.html.ini
+ create mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-041.html.ini
+ create mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-043.html.ini
+ create mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-044.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-045.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-046.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-047.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-048.html.ini
+ create mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-049.html.ini
+ create mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-050.html.ini
+ create mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-051.html.ini
+ create mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-052.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-053.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-054.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-056.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-row-percentage-height-child.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/floats-aspect-ratio-001.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/fractional-aspect-ratio.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/grid-aspect-ratio-align-items-center.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/percentage-resolution-001.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/percentage-resolution-002.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/percentage-resolution-003.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/percentage-resolution-004.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/aspect-ratio/quirks-mode-002.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/intrinsic-percent-replaced-015.html.ini
+ delete mode 100644 tests/wpt/meta/css/css-sizing/intrinsic-percent-replaced-016.html.ini
+ create mode 100644 tests/wpt/tests/css/css-sizing/aspect-ratio/button-display-table-cell.html
+
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index 305d2b4fd3e..3202cd8f9e2 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -329,6 +329,8 @@ pub struct Preferences {
+     // feature: Largest Contentful Paint | #42000 | Web/API/LargestContentfulPaint
+     pub largest_contentful_paint_enabled: bool,
+     pub layout_animations_test_enabled: bool,
++    /// Enable support for `aspect-ratio` on non-replaced boxes.
++    pub layout_css_aspect_ratio_enabled: bool,
+     pub layout_css_backdrop_filter_enabled: bool,
+     // feature: CSS Multicol | #22397 | Web/CSS/Guides/Multicol_layout
+     pub layout_css_columns_enabled: bool,
+@@ -627,6 +629,7 @@ impl Preferences {
+             container_timing_enabled: false,
+             largest_contentful_paint_enabled: false,
+             layout_animations_test_enabled: false,
++            layout_css_aspect_ratio_enabled: false,
+             layout_css_backdrop_filter_enabled: false,
+             layout_css_columns_enabled: false,
+             layout_css_container_queries_enabled: false,
+diff --git a/components/layout/flexbox/layout.rs b/components/layout/flexbox/layout.rs
+index f51167b6433..14ae7988600 100644
+--- a/components/layout/flexbox/layout.rs
++++ b/components/layout/flexbox/layout.rs
+@@ -40,7 +40,7 @@ use crate::positioned::{
+ };
+ use crate::sizing::{
+     ComputeInlineContentSizes, ContentSizes, InlineContentSizesResult, IntrinsicSizingMode,
+-    LazySize, Size, SizeConstraint, Sizes,
++    LazySize, Size, SizeConstraint, Sizes, compute_ratio_dependent_block_size,
+ };
+ use crate::style_ext::{AspectRatio, Clamp, ComputedValuesExt, ContentBoxSizesAndPBM, LayoutStyle};
+ use crate::{ConstraintSpace, ContainingBlock, ContainingBlockSize, IndefiniteContainingBlock};
+@@ -1572,9 +1572,19 @@ impl InitialFlexLineLayout<'_> {
+                     .item
+                     .inline_content_sizes(flex_context, item.used_main_size),
+             };
+-            let used_cross_size =
+-                item.item
+-                    .used_cross_size(cross_axis, final_line_cross_size, get_content_size);
++            let ratio_dependent_block_size = match cross_axis {
++                LogicalAxis::Block => compute_ratio_dependent_block_size(
++                    item.item.preferred_aspect_ratio,
++                    item.used_main_size,
++                ),
++                LogicalAxis::Inline => None,
++            };
++            let used_cross_size = item.item.used_cross_size(
++                cross_axis,
++                final_line_cross_size,
++                get_content_size,
++                ratio_dependent_block_size,
++            );
+             item_used_cross_sizes.push(used_cross_size);
+ 
+             // “If the flex item has `align-self: stretch`, redo layout for its contents,
+@@ -1820,6 +1830,22 @@ impl FlexItem<'_> {
+                             block_stretch_size,
+                             || block_content_size,
+                             is_table,
++                            || None, /* ratio_dependent_block_size */
++                        ))
++                    } else if let Some(ratio_dependent_block_size) =
++                        compute_ratio_dependent_block_size(
++                            self.preferred_aspect_ratio,
++                            used_main_size,
++                        )
++                    {
++                        SizeConstraint::Definite(self.content_cross_sizes.resolve(
++                            LogicalAxis::Block,
++                            Size::FitContent,
++                            Au::zero,
++                            block_stretch_size,
++                            ContentSizes::default,
++                            is_table,
++                            || Some(ratio_dependent_block_size),
+                         ))
+                     } else {
+                         self.content_cross_sizes.resolve_extrinsic(
+@@ -1842,6 +1868,7 @@ impl FlexItem<'_> {
+                     stretch_size,
+                     || self.inline_content_sizes(flex_context, used_main_size),
+                     is_table,
++                    || None, /* ratio_dependent_block_size */
+                 )
+             });
+             // The main size of a flex item is considered to be definite if its flex basis is definite
+@@ -1889,6 +1916,7 @@ impl FlexItem<'_> {
+                 Au::zero,
+                 stretch_size,
+                 is_table,
++                compute_ratio_dependent_block_size(self.preferred_aspect_ratio, inline_size),
+             )
+         };
+ 
+@@ -2178,6 +2206,7 @@ impl FlexItem<'_> {
+         cross_axis: LogicalAxis,
+         line_cross_size: Au,
+         get_content_size: impl FnOnce() -> ContentSizes,
++        ratio_dependent_block_size: Option<Au>,
+     ) -> Au {
+         self.content_cross_sizes.resolve(
+             cross_axis,
+@@ -2191,6 +2220,7 @@ impl FlexItem<'_> {
+             // see https://github.com/w3c/csswg-drafts/issues/11408.
+             self.box_.independent_formatting_context.is_table() &&
+                 cross_axis == LogicalAxis::Inline,
++            || ratio_dependent_block_size,
+         )
+     }
+ 
+@@ -2207,17 +2237,24 @@ impl FlexItem<'_> {
+                 LogicalAxis::Inline,
+                 line_cross_size,
+                 || self.inline_content_sizes(flex_context, used_main_size),
++                None, /* ratio_dependent_block_size */
+             )),
+             // The content size in the block axis is only known after laying out the item.
+             // This is the same resolution as after the layout, so unlike an extrinsic
+             // resolution, it's exact when intrinsic minimum or maximum sizes are involved.
+             FlexAxis::Row => {
++                let ratio_dependent_block_size =
++                    compute_ratio_dependent_block_size(self.preferred_aspect_ratio, used_main_size);
+                 let mut needs_content_size = false;
+-                let used_cross_size =
+-                    self.used_cross_size(LogicalAxis::Block, line_cross_size, || {
++                let used_cross_size = self.used_cross_size(
++                    LogicalAxis::Block,
++                    line_cross_size,
++                    || {
+                         needs_content_size = true;
+                         ContentSizes::default()
+-                    });
++                    },
++                    ratio_dependent_block_size,
++                );
+                 (!needs_content_size).then_some(used_cross_size)
+             },
+         }
+@@ -2690,42 +2727,45 @@ impl FlexItemBox {
+         automatic_inline_size: Size<Au>,
+         intrinsic_sizing_mode: IntrinsicSizingMode,
+     ) -> Au {
+-        let content_block_size = || {
+-            let mut positioning_context = PositioningContext::default();
+-
+-            // We are computing the intrinsic block size, so the tentative block size that we use
+-            // as an input to the intrinsic inline sizes needs to ignore the values of the sizing
+-            // properties in the block axis.
+-            let tentative_block_size = SizeConstraint::default();
++        let mut positioning_context = PositioningContext::default();
+ 
+-            // TODO: This is wrong if the item writing mode is different from the flex
+-            // container's writing mode.
+-            let inline_size = {
+-                let stretch_size = flex_context
+-                    .containing_block
+-                    .inline_stretch_size(pbm_auto_is_zero.cross);
+-                let get_content_size = || {
+-                    self.inline_content_sizes(
+-                        flex_context,
+-                        tentative_block_size,
+-                        preferred_aspect_ratio,
+-                    )
+-                };
+-                content_box_sizes.inline.resolve(
+-                    LogicalAxis::Inline,
+-                    automatic_inline_size,
+-                    Au::zero,
+-                    stretch_size,
+-                    get_content_size,
+-                    false,
++        // We are computing the intrinsic block size, so the tentative block size that we use
++        // as an input to the intrinsic inline sizes needs to ignore the values of the sizing
++        // properties in the block axis.
++        let tentative_block_size = SizeConstraint::default();
++
++        // TODO: This is wrong if the item writing mode is different from the flex
++        // container's writing mode.
++        let inline_size = LazyCell::new(|| {
++            let stretch_size = flex_context
++                .containing_block
++                .inline_stretch_size(pbm_auto_is_zero.cross);
++            let get_content_size = || {
++                self.inline_content_sizes(
++                    flex_context,
++                    tentative_block_size,
++                    preferred_aspect_ratio,
+                 )
+             };
++            content_box_sizes.inline.resolve(
++                LogicalAxis::Inline,
++                automatic_inline_size,
++                Au::zero,
++                stretch_size,
++                get_content_size,
++                false,
++                || None, /* ratio_dependent_block_size */
++            )
++        });
+ 
++        let get_ratio_dependent_block_size =
++            || compute_ratio_dependent_block_size(preferred_aspect_ratio, *inline_size);
++        let mut content_block_size = || {
+             self.independent_formatting_context
+                 .content_block_size_under_default_constraint(
+                     flex_context.layout_context,
+                     &mut positioning_context,
+-                    inline_size,
++                    *inline_size,
+                     flex_context.containing_block,
+                     preferred_aspect_ratio,
+                     &LazySize::intrinsic(),
+@@ -2749,10 +2789,13 @@ impl FlexItemBox {
+                     // so the content block size doesn't take sizing properties into account.
+                     // Therefore, pretending that it's never a table tends to provide a better result.
+                     false, /* is_table */
++                    get_ratio_dependent_block_size,
+                 );
+                 inner_block_size + pbm_auto_is_zero.main
+             },
+-            IntrinsicSizingMode::Size => content_block_size(),
++            IntrinsicSizingMode::Size => {
++                get_ratio_dependent_block_size().unwrap_or_else(content_block_size)
++            },
+         }
+     }
+ 
+diff --git a/components/layout/flow/mod.rs b/components/layout/flow/mod.rs
+index dd1dad483c9..00c2207bdc7 100644
+--- a/components/layout/flow/mod.rs
++++ b/components/layout/flow/mod.rs
+@@ -39,9 +39,11 @@ use crate::layout_box_base::{IndependentFormattingContextLayoutResult, LayoutBox
+ use crate::positioned::{AbsolutelyPositionedBox, PositioningContext, PositioningContextLength};
+ use crate::sizing::{
+     self, ComputeInlineContentSizes, ContentSizes, InlineContentSizesResult, LazySize, Size,
+-    SizeConstraint, Sizes,
++    SizeConstraint, Sizes, compute_ratio_dependent_block_size,
++};
++use crate::style_ext::{
++    AspectRatio, ComputedValuesExt, ContentBoxSizesAndPBM, LayoutStyle, PaddingBorderMargin,
+ };
+-use crate::style_ext::{AspectRatio, ContentBoxSizesAndPBM, LayoutStyle, PaddingBorderMargin};
+ use crate::{ConstraintSpace, ContainingBlock, ContainingBlockSize, IndefiniteContainingBlock};
+ 
+ mod construct;
+@@ -286,7 +288,8 @@ impl BlockLevelBox {
+             Au::zero,
+             inline_stretch_size,
+             get_inline_content_sizes,
+-            false, /* is_table */
++            false,   /* is_table */
++            || None, /* ratio_dependent_block_size */
+         );
+ 
+         let containing_block_for_children = ContainingBlock {
+@@ -1103,6 +1106,7 @@ impl IndependentFormattingContext {
+             pbm,
+             block_sizes,
+             depends_on_block_constraints,
++            tentative_block_size: _,
+             block_stretch_size,
+             justify_self,
+             preferred_aspect_ratio,
+@@ -1125,6 +1129,10 @@ impl IndependentFormattingContext {
+             Au::zero,
+             block_stretch_size,
+             layout_style.is_table(),
++            compute_ratio_dependent_block_size(
++                preferred_aspect_ratio,
++                containing_block_for_children.size.inline,
++            ),
+         );
+ 
+         let layout = self.layout(
+@@ -1313,10 +1321,11 @@ impl IndependentFormattingContext {
+                 stretch_size,
+                 || get_inline_content_sizes(cache),
+                 is_table,
++                || None, /* ratio_dependent_block_size */
+             )
+         };
+ 
+-        let get_lazy_block_size = || {
++        let get_lazy_block_size = |inline_size: Au| {
+             LazySize::new(
+                 &content_box_sizes.block,
+                 LogicalAxis::Block,
+@@ -1324,6 +1333,7 @@ impl IndependentFormattingContext {
+                 Au::zero,
+                 block_stretch_size,
+                 is_table,
++                compute_ratio_dependent_block_size(preferred_aspect_ratio, inline_size),
+             )
+         };
+ 
+@@ -1342,7 +1352,7 @@ impl IndependentFormattingContext {
+             // compute it with an available inline space of zero. Then, after layout we can
+             // compute the block size, and finally place among floats.
+             let inline_size = inline_size_with_no_available_space;
+-            let lazy_block_size = get_lazy_block_size();
++            let lazy_block_size = get_lazy_block_size(inline_size);
+             layout = self.layout(
+                 layout_context,
+                 positioning_context,
+@@ -1422,7 +1432,7 @@ impl IndependentFormattingContext {
+                 // Later we'll check to see if the resulting block size is compatible with the
+                 // placement.
+                 let positioning_context_length = positioning_context.len();
+-                let lazy_block_size = get_lazy_block_size();
++                let lazy_block_size = get_lazy_block_size(proposed_inline_size);
+                 layout = self.layout(
+                     layout_context,
+                     positioning_context,
+@@ -1550,6 +1560,7 @@ struct ContainingBlockPaddingAndBorder<'a> {
+     pbm: PaddingBorderMargin,
+     block_sizes: Sizes,
+     depends_on_block_constraints: bool,
++    tentative_block_size: SizeConstraint,
+     block_stretch_size: Option<Au>,
+     justify_self: AlignFlags,
+     preferred_aspect_ratio: Option<AspectRatio>,
+@@ -1601,6 +1612,7 @@ fn solve_containing_block_padding_and_border_for_in_flow_box<'a>(
+             pbm: PaddingBorderMargin::zero(),
+             block_sizes: Sizes::default(),
+             depends_on_block_constraints: false,
++            tentative_block_size: SizeConstraint::default(),
+             // The block stretch size may actually be definite, but it should be irrelevant
+             // since the sizing properties are set to their initial value.
+             block_stretch_size: None,
+@@ -1624,10 +1636,12 @@ fn solve_containing_block_padding_and_border_for_in_flow_box<'a>(
+     let block_stretch_size = containing_block.block_stretch_size(pbm_sums.block);
+     let automatic_block_size = automatic_block_size(layout_context, base);
+ 
+-    // TODO: support preferred aspect ratios on boxes that don't establish an independent
+-    // formatting context.
+-    let preferred_aspect_ratio =
+-        context.and_then(|context| context.preferred_aspect_ratio(&pbm.padding_border_sums));
++    let preferred_aspect_ratio = match context {
++        Some(context) => context.preferred_aspect_ratio(&pbm.padding_border_sums),
++        // `SameFormattingContextBlock` has no `IndependentFormattingContext`,
++        // so resolve the ratio directly from its style.
++        None => style.preferred_aspect_ratio_for_non_replaced(&pbm.padding_border_sums),
++    };
+     let is_table = layout_style.is_table();
+ 
+     // https://drafts.csswg.org/css2/#the-height-property
+@@ -1643,6 +1657,7 @@ fn solve_containing_block_padding_and_border_for_in_flow_box<'a>(
+             block_stretch_size,
+             || block_content_size,
+             is_table,
++            || None, /* ratio_dependent_block_size */
+         ))
+     } else {
+         content_box_sizes.block.resolve_extrinsic(
+@@ -1672,12 +1687,32 @@ fn solve_containing_block_padding_and_border_for_in_flow_box<'a>(
+         inline_stretch_size,
+         get_inline_content_sizes,
+         is_table,
++        || None, /* ratio_dependent_block_size */
+     );
+ 
++    // Make the block size definite so children can resolve block percentages against it.
++    // TODO: This doesn't update `tentative_block_size`, which e.g. is checked in order to
++    // determine whether margins can collapse through the box. That logic should take the
++    // ratio-dependent block size into account as well.
++    let mut block_size_for_children = tentative_block_size;
++    if let Some(ratio_dependent_block_size) =
++        compute_ratio_dependent_block_size(preferred_aspect_ratio, inline_size)
++    {
++        block_size_for_children = SizeConstraint::Definite(content_box_sizes.block.resolve(
++            LogicalAxis::Block,
++            automatic_block_size,
++            Au::zero,
++            block_stretch_size,
++            ContentSizes::default,
++            is_table,
++            || Some(ratio_dependent_block_size),
++        ));
++    }
++
+     let containing_block_for_children = ContainingBlock {
+         size: ContainingBlockSize {
+             inline: inline_size,
+-            block: tentative_block_size,
++            block: block_size_for_children,
+         },
+         style,
+     };
+@@ -1687,6 +1722,7 @@ fn solve_containing_block_padding_and_border_for_in_flow_box<'a>(
+         pbm,
+         block_sizes: content_box_sizes.block,
+         depends_on_block_constraints,
++        tentative_block_size,
+         block_stretch_size,
+         justify_self,
+         preferred_aspect_ratio,
+@@ -2222,6 +2258,9 @@ impl IndependentFormattingContext {
+                     block_stretch_size,
+                     || block_content_size,
+                     is_table,
++                    // TODO: Resolve the ratio-dependent block size here, so that the contents
++                    // can resolve block percentages against it.
++                    || None, /* ratio_dependent_block_size */
+                 ))
+             } else {
+                 content_box_sizes_and_pbm
+@@ -2247,6 +2286,7 @@ impl IndependentFormattingContext {
+             inline_stretch_size,
+             get_content_size,
+             is_table,
++            || None, /* ratio_dependent_block_size */
+         );
+ 
+         let containing_block_for_children = ContainingBlock {
+@@ -2266,6 +2306,7 @@ impl IndependentFormattingContext {
+             Au::zero,
+             block_stretch_size,
+             is_table,
++            compute_ratio_dependent_block_size(preferred_aspect_ratio, inline_size),
+         );
+ 
+         let IndependentFormattingContextLayoutResult {
+diff --git a/components/layout/flow/root.rs b/components/layout/flow/root.rs
+index 2a9f94bfb03..8a11b46f411 100644
+--- a/components/layout/flow/root.rs
++++ b/components/layout/flow/root.rs
+@@ -199,7 +199,7 @@ impl BoxTree {
+             &mut positioning_context,
+             &(&initial_containing_block).into(),
+             &initial_containing_block.size.block.into(),
+-            None,
++            None, /* base */
+         );
+ 
+         let mut root_fragments = independent_layout.fragments;
+diff --git a/components/layout/flow/same_formatting_context_block.rs b/components/layout/flow/same_formatting_context_block.rs
+index 3c4655b1b4e..6de613fb7f7 100644
+--- a/components/layout/flow/same_formatting_context_block.rs
++++ b/components/layout/flow/same_formatting_context_block.rs
+@@ -28,7 +28,7 @@ use crate::fragment_tree::{BoxFragment, CollapsedBlockMargins, CollapsedMargin,
+ use crate::geom::{LogicalRect, LogicalSides1D, LogicalVec2};
+ use crate::layout_box_base::LayoutBoxBase;
+ use crate::positioned::PositioningContext;
+-use crate::sizing::InlineContentSizesResult;
++use crate::sizing::{InlineContentSizesResult, compute_ratio_dependent_block_size};
+ use crate::style_ext::LayoutStyle;
+ use crate::{ConstraintSpace, ContainingBlock};
+ 
+@@ -176,8 +176,10 @@ impl SameFormattingContextBlock {
+             pbm,
+             block_sizes,
+             depends_on_block_constraints,
++            tentative_block_size,
+             block_stretch_size,
+             justify_self,
++            preferred_aspect_ratio,
+             automatic_block_size,
+             ..
+         } = solve_containing_block_padding_and_border_for_in_flow_box(
+@@ -327,14 +329,6 @@ impl SameFormattingContextBlock {
+             }
+         }
+ 
+-        let tentative_block_size = if is_anonymous {
+-            // Anonymous blocks do not establish a containing block for their children,
+-            // so we can't use that. However, they always have their sizing properties
+-            // set to their initial values, so it's fine to use the default.
+-            &Default::default()
+-        } else {
+-            &containing_block_for_children.size.block
+-        };
+         let collapsed_through = collapsible_margins_in_children.collapsed_through &&
+             pbm.padding_border_sums.block.is_zero() &&
+             tentative_block_size.definite_or_min().is_zero();
+@@ -353,6 +347,12 @@ impl SameFormattingContextBlock {
+             block_stretch_size,
+             || content_block_size.into(),
+             false, /* is_table */
++            || {
++                compute_ratio_dependent_block_size(
++                    preferred_aspect_ratio,
++                    containing_block_for_children.size.inline,
++                )
++            },
+         );
+ 
+         // If the final block size is different than the intrinsic size of the contents,
+diff --git a/components/layout/formatting_contexts.rs b/components/layout/formatting_contexts.rs
+index 2476e9bea67..a79a205ccf3 100644
+--- a/components/layout/formatting_contexts.rs
++++ b/components/layout/formatting_contexts.rs
+@@ -12,6 +12,7 @@ use style::context::SharedStyleContext;
+ use style::logical_geometry::LogicalAxis;
+ use style::properties::ComputedValues;
+ use style::selector_parser::PseudoElement;
++use style::values::specified::box_::DisplayInside as StyloDisplayInside;
+ 
+ use crate::context::LayoutContext;
+ use crate::dom::{LayoutBox, NodeExt, WeakLayoutBox};
+@@ -27,7 +28,7 @@ use crate::sizing::{
+     self, ComputeInlineContentSizes, ContentSizes, InlineContentSizesResult, LazySize,
+     SizeConstraint,
+ };
+-use crate::style_ext::{AspectRatio, Display, DisplayInside, LayoutStyle};
++use crate::style_ext::{AspectRatio, ComputedValuesExt, Display, DisplayInside, LayoutStyle};
+ use crate::table::Table;
+ use crate::taffy::TaffyContainer;
+ use crate::{
+@@ -630,8 +631,20 @@ impl IndependentFormattingContext {
+             IndependentFormattingContextContents::Replaced(replaced, _) => {
+                 replaced.preferred_aspect_ratio(self.style(), padding_border_sums)
+             },
+-            // TODO: support preferred aspect ratios on non-replaced boxes.
+-            _ => None,
++            // `aspect-ratio` doesn't apply to internal table boxes.
++            IndependentFormattingContextContents::Flow(_)
++                if self.style().get_box().display.inside() == StyloDisplayInside::TableCell =>
++            {
++                None
++            },
++            // Aspect ratio on tables is underspecified.
++            // https://github.com/w3c/csswg-drafts/issues/11419
++            IndependentFormattingContextContents::Table(_) => None,
++            IndependentFormattingContextContents::Flow(_) |
++            IndependentFormattingContextContents::Flex(_) |
++            IndependentFormattingContextContents::Grid(_) => self
++                .style()
++                .preferred_aspect_ratio_for_non_replaced(padding_border_sums),
+         }
+     }
+ 
+diff --git a/components/layout/positioned.rs b/components/layout/positioned.rs
+index 168bb6049ca..f9aedb25801 100644
+--- a/components/layout/positioned.rs
++++ b/components/layout/positioned.rs
+@@ -29,7 +29,7 @@ use crate::geom::{
+     PhysicalSize, PhysicalVec, ToLogical, ToLogicalWithContainingBlock,
+ };
+ use crate::layout_box_base::{IndependentFormattingContextLayoutResult, LayoutBoxBase};
+-use crate::sizing::{LazySize, Size, SizeConstraint, Sizes};
++use crate::sizing::{LazySize, Size, SizeConstraint, Sizes, compute_ratio_dependent_block_size};
+ use crate::style_ext::{Clamp, ComputedValuesExt, ContentBoxSizesAndPBM, DisplayInside};
+ use crate::{
+     ConstraintSpace, ContainingBlock, ContainingBlockSize, DefiniteContainingBlock,
+@@ -644,6 +644,9 @@ impl IndependentFormattingContext {
+                 block_stretch_size,
+                 || block_content_size,
+                 is_table,
++                // TODO: Resolve the ratio-dependent block size here, so that the contents can
++                // resolve block percentages against it.
++                || None, /* ratio_dependent_block_size */
+             ))
+         } else {
+             block_axis_solver.computed_sizes.resolve_extrinsic(
+@@ -668,6 +671,7 @@ impl IndependentFormattingContext {
+             inline_stretch_size,
+             get_inline_content_size,
+             is_table,
++            || None, /* ratio_dependent_block_size */
+         );
+ 
+         let containing_block_for_children = ContainingBlock {
+@@ -687,6 +691,7 @@ impl IndependentFormattingContext {
+             Au::zero,
+             block_stretch_size,
+             is_table,
++            compute_ratio_dependent_block_size(preferred_aspect_ratio, inline_size),
+         );
+ 
+         let containing_block = &containing_block.into();
+diff --git a/components/layout/sizing.rs b/components/layout/sizing.rs
+index e32f7f86f3f..795496132b0 100644
+--- a/components/layout/sizing.rs
++++ b/components/layout/sizing.rs
+@@ -125,6 +125,17 @@ impl From<Au> for ContentSizes {
+     }
+ }
+ 
++/// Computes the block size imposed by a preferred aspect ratio given the used
++/// inline size of the box.
++#[inline]
++pub(crate) fn compute_ratio_dependent_block_size(
++    preferred_aspect_ratio: Option<AspectRatio>,
++    inline_size: Au,
++) -> Option<Au> {
++    preferred_aspect_ratio
++        .map(|ratio| ratio.compute_dependent_size(LogicalAxis::Block, inline_size))
++}
++
+ #[expect(clippy::too_many_arguments)]
+ pub(crate) fn outer_inline(
+     base: &LayoutBoxBase,
+@@ -177,6 +188,7 @@ pub(crate) fn outer_inline(
+                         block_stretch_size,
+                         || block_content_size,
+                         is_table,
++                        || None, /* ratio_dependent_block_size */
+                     ))
+                 } else {
+                     content_box_sizes.block.resolve_extrinsic(
+@@ -685,6 +697,12 @@ impl Sizes {
+     }
+ 
+     /// Resolves the three sizes into a single numerical value.
++    ///
++    /// `get_ratio_dependent_block_size` is a callback that returns the block size
++    /// obtained from a preferred aspect ratio and the resolved inline size, if any.
++    /// When it returns `Some`, it is used instead of the content size for intrinsic
++    /// block sizes.
++    #[expect(clippy::too_many_arguments)]
+     #[inline]
+     pub(crate) fn resolve(
+         &self,
+@@ -694,7 +712,13 @@ impl Sizes {
+         stretch_size: Option<Au>,
+         get_content_size: impl FnOnce() -> ContentSizes,
+         is_table: bool,
++        get_ratio_dependent_block_size: impl FnOnce() -> Option<Au>,
+     ) -> Au {
++        let get_content_size = || match get_ratio_dependent_block_size() {
++            // FIXME: This ignores the automatic content-based minimum size.
++            Some(size) if axis == LogicalAxis::Block => ContentSizes::from(size),
++            _ => get_content_size(),
++        };
+         if is_table && axis == LogicalAxis::Block {
+             // The intrinsic block size of a table already takes sizing properties into account,
+             // but it can be a smaller amount if there are collapsed rows.
+@@ -795,6 +819,7 @@ struct LazySizeData<'a> {
+     get_automatic_minimum_size: fn() -> Au,
+     stretch_size: Option<Au>,
+     is_table: bool,
++    ratio_dependent_block_size: Option<Au>,
+ }
+ 
+ /// Represents a size that can't be fully resolved until the intrinsic size
+@@ -813,6 +838,7 @@ impl<'a> LazySize<'a> {
+         get_automatic_minimum_size: fn() -> Au,
+         stretch_size: Option<Au>,
+         is_table: bool,
++        ratio_dependent_block_size: Option<Au>,
+     ) -> Self {
+         Self {
+             result: OnceCell::new(),
+@@ -823,6 +849,7 @@ impl<'a> LazySize<'a> {
+                 get_automatic_minimum_size,
+                 stretch_size,
+                 is_table,
++                ratio_dependent_block_size,
+             }),
+         }
+     }
+@@ -857,6 +884,7 @@ impl<'a> LazySize<'a> {
+                 data.stretch_size,
+                 || get_content_size().into(),
+                 data.is_table,
++                || data.ratio_dependent_block_size,
+             )
+         })
+     }
+diff --git a/components/layout/style_ext.rs b/components/layout/style_ext.rs
+index c95b023f459..3ac6e6919ec 100644
+--- a/components/layout/style_ext.rs
++++ b/components/layout/style_ext.rs
+@@ -5,6 +5,7 @@
+ use app_units::Au;
+ use layout_api::{AxesOverflow, LayoutElementType, LayoutNode, LayoutNodeType};
+ use malloc_size_of_derive::MallocSizeOf;
++use servo_config::pref;
+ use style::Zero;
+ use style::color::AbsoluteColor;
+ use style::computed_values::direction::T as Direction;
+@@ -368,6 +369,10 @@ pub(crate) trait ComputedValuesExt {
+         natural_aspect_ratio: Option<CSSFloat>,
+         padding_border_sums: &LogicalVec2<Au>,
+     ) -> Option<AspectRatio>;
++    fn preferred_aspect_ratio_for_non_replaced(
++        &self,
++        padding_border_sums: &LogicalVec2<Au>,
++    ) -> Option<AspectRatio>;
+     fn background_is_transparent(&self) -> bool;
+     fn webrender_primitive_flags(&self) -> wr::PrimitiveFlags;
+     fn bidi_control_chars(&self) -> (&'static str, &'static str);
+@@ -983,6 +988,19 @@ impl ComputedValuesExt for ComputedValues {
+         false
+     }
+ 
++    /// Resolve the preferred aspect ratio for a box that doesn't have a natural
++    /// aspect ratio.
++    fn preferred_aspect_ratio_for_non_replaced(
++        &self,
++        padding_border_sums: &LogicalVec2<Au>,
++    ) -> Option<AspectRatio> {
++        if pref!(layout_css_aspect_ratio_enabled) {
++            self.preferred_aspect_ratio(None, padding_border_sums)
++        } else {
++            None
++        }
++    }
++
+     /// Resolve the preferred aspect ratio according to the given natural aspect
+     /// ratio and the `aspect-ratio` property.
+     /// See <https://drafts.csswg.org/css-sizing-4/#aspect-ratio>.
+diff --git a/components/layout/taffy/layout.rs b/components/layout/taffy/layout.rs
+index fe69a40964e..efbe135acf1 100644
+--- a/components/layout/taffy/layout.rs
++++ b/components/layout/taffy/layout.rs
+@@ -31,7 +31,7 @@ use crate::layout_box_base::IndependentFormattingContextLayoutResult;
+ use crate::positioned::{AbsolutelyPositionedBox, PositioningContext, PositioningContextLength};
+ use crate::sizing::{
+     ComputeInlineContentSizes, ContentSizes, InlineContentSizesResult, LazySize, Size,
+-    SizeConstraint,
++    SizeConstraint, compute_ratio_dependent_block_size,
+ };
+ use crate::style_ext::{Clamp, ContentBoxSizesAndPBM, LayoutStyle};
+ use crate::{ConstraintSpace, ContainingBlock, ContainingBlockSize, IndefiniteContainingBlock};
+@@ -238,6 +238,10 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
+                         Au::zero,
+                         None,
+                         independent_context.layout_style().is_table(),
++                        compute_ratio_dependent_block_size(
++                            preferred_aspect_ratio,
++                            Au::from_f32_px(inline_size),
++                        ),
+                     ),
+                     Some(height) => Au::from_f32_px(height).into(),
+                 };
+diff --git a/ports/servoshell/prefs.rs b/ports/servoshell/prefs.rs
+index a943e385613..7ea4590a453 100644
+--- a/ports/servoshell/prefs.rs
++++ b/ports/servoshell/prefs.rs
+@@ -45,6 +45,7 @@ pub(crate) static EXPERIMENTAL_PREFS: &[&str] = &[
+     "dom_storage_manager_api_enabled",
+     "dom_webgl2_enabled",
+     "dom_webgpu_enabled",
++    "layout_css_aspect_ratio_enabled",
+     "layout_css_backdrop_filter_enabled",
+     "layout_css_columns_enabled",
+     "layout_css_container_queries_enabled",
+diff --git a/tests/wpt/meta/MANIFEST.json b/tests/wpt/meta/MANIFEST.json
+index 34e66693857..868fdbd1435 100644
+--- a/tests/wpt/meta/MANIFEST.json
++++ b/tests/wpt/meta/MANIFEST.json
+@@ -1205940,6 +1205940,13 @@
+         {}
+        ]
+       ],
++      "button-display-table-cell.html": [
++       "0587808cd4b6aee995ff04b0774732b177cdc6c7",
++       [
++        null,
++        {}
++       ]
++      ],
+       "flex-aspect-ratio-orthogonal-percentage-child.html": [
+        "48db05c800733764abf1546ba137db863d1330f1",
+        [
+diff --git a/tests/wpt/meta/css/css-align/abspos/justify-self-stretch-auto-margins-aspect-ratio.html.ini b/tests/wpt/meta/css/css-align/abspos/justify-self-stretch-auto-margins-aspect-ratio.html.ini
+deleted file mode 100644
+index bfba165e645..00000000000
+--- a/tests/wpt/meta/css/css-align/abspos/justify-self-stretch-auto-margins-aspect-ratio.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[justify-self-stretch-auto-margins-aspect-ratio.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-align/abspos/stretch-intrinsic-size-htb-htb.html.ini b/tests/wpt/meta/css/css-align/abspos/stretch-intrinsic-size-htb-htb.html.ini
+index 3eace3ac760..afbc32b6245 100644
+--- a/tests/wpt/meta/css/css-align/abspos/stretch-intrinsic-size-htb-htb.html.ini
++++ b/tests/wpt/meta/css/css-align/abspos/stretch-intrinsic-size-htb-htb.html.ini
+@@ -1,12 +1,6 @@
+ [stretch-intrinsic-size-htb-htb.html]
+-  [.item 2]
+-    expected: FAIL
+-
+   [.item 3]
+     expected: FAIL
+ 
+-  [.item 6]
+-    expected: FAIL
+-
+   [.item 7]
+     expected: FAIL
+diff --git a/tests/wpt/meta/css/css-align/abspos/stretch-intrinsic-size-htb-vrl.html.ini b/tests/wpt/meta/css/css-align/abspos/stretch-intrinsic-size-htb-vrl.html.ini
+index ef794c639fa..ad226ba780f 100644
+--- a/tests/wpt/meta/css/css-align/abspos/stretch-intrinsic-size-htb-vrl.html.ini
++++ b/tests/wpt/meta/css/css-align/abspos/stretch-intrinsic-size-htb-vrl.html.ini
+@@ -1,12 +1,6 @@
+ [stretch-intrinsic-size-htb-vrl.html]
+-  [.item 2]
+-    expected: FAIL
+-
+   [.item 3]
+     expected: FAIL
+ 
+-  [.item 6]
+-    expected: FAIL
+-
+   [.item 7]
+     expected: FAIL
+diff --git a/tests/wpt/meta/css/css-flexbox/aspect-ratio-intrinsic-size-003.html.ini b/tests/wpt/meta/css/css-flexbox/aspect-ratio-intrinsic-size-003.html.ini
+deleted file mode 100644
+index b935c2e7612..00000000000
+--- a/tests/wpt/meta/css/css-flexbox/aspect-ratio-intrinsic-size-003.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[aspect-ratio-intrinsic-size-003.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-flexbox/aspect-ratio-intrinsic-size-004.html.ini b/tests/wpt/meta/css/css-flexbox/aspect-ratio-intrinsic-size-004.html.ini
+deleted file mode 100644
+index 8e293939b35..00000000000
+--- a/tests/wpt/meta/css/css-flexbox/aspect-ratio-intrinsic-size-004.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[aspect-ratio-intrinsic-size-004.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-flexbox/aspect-ratio-intrinsic-size-005.html.ini b/tests/wpt/meta/css/css-flexbox/aspect-ratio-intrinsic-size-005.html.ini
+deleted file mode 100644
+index 29324c35d30..00000000000
+--- a/tests/wpt/meta/css/css-flexbox/aspect-ratio-intrinsic-size-005.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[aspect-ratio-intrinsic-size-005.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-flexbox/aspect-ratio-intrinsic-size-008.html.ini b/tests/wpt/meta/css/css-flexbox/aspect-ratio-intrinsic-size-008.html.ini
+deleted file mode 100644
+index 9c975ff2eb9..00000000000
+--- a/tests/wpt/meta/css/css-flexbox/aspect-ratio-intrinsic-size-008.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[aspect-ratio-intrinsic-size-008.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-flexbox/aspect-ratio-intrinsic-size-009.html.ini b/tests/wpt/meta/css/css-flexbox/aspect-ratio-intrinsic-size-009.html.ini
+deleted file mode 100644
+index 77402806536..00000000000
+--- a/tests/wpt/meta/css/css-flexbox/aspect-ratio-intrinsic-size-009.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[aspect-ratio-intrinsic-size-009.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-flexbox/aspect-ratio-intrinsic-size-010.html.ini b/tests/wpt/meta/css/css-flexbox/aspect-ratio-intrinsic-size-010.html.ini
+deleted file mode 100644
+index a18ae233d01..00000000000
+--- a/tests/wpt/meta/css/css-flexbox/aspect-ratio-intrinsic-size-010.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[aspect-ratio-intrinsic-size-010.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-flexbox/aspect-ratio-intrinsic-size-011.html.ini b/tests/wpt/meta/css/css-flexbox/aspect-ratio-intrinsic-size-011.html.ini
+deleted file mode 100644
+index 92d610a56a7..00000000000
+--- a/tests/wpt/meta/css/css-flexbox/aspect-ratio-intrinsic-size-011.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[aspect-ratio-intrinsic-size-011.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-flexbox/aspect-ratio-intrinsic-size-012.html.ini b/tests/wpt/meta/css/css-flexbox/aspect-ratio-intrinsic-size-012.html.ini
+deleted file mode 100644
+index f92c50eb44b..00000000000
+--- a/tests/wpt/meta/css/css-flexbox/aspect-ratio-intrinsic-size-012.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[aspect-ratio-intrinsic-size-012.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-flexbox/aspect-ratio-intrinsic-size-013.html.ini b/tests/wpt/meta/css/css-flexbox/aspect-ratio-intrinsic-size-013.html.ini
+deleted file mode 100644
+index 61a83f359d2..00000000000
+--- a/tests/wpt/meta/css/css-flexbox/aspect-ratio-intrinsic-size-013.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[aspect-ratio-intrinsic-size-013.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-flexbox/aspect-ratio-intrinsic-size-014.html.ini b/tests/wpt/meta/css/css-flexbox/aspect-ratio-intrinsic-size-014.html.ini
+deleted file mode 100644
+index 825e1f3c7d1..00000000000
+--- a/tests/wpt/meta/css/css-flexbox/aspect-ratio-intrinsic-size-014.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[aspect-ratio-intrinsic-size-014.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-flexbox/aspect-ratio-transferred-max-size.html.ini b/tests/wpt/meta/css/css-flexbox/aspect-ratio-transferred-max-size.html.ini
+deleted file mode 100644
+index 2a8c07e7cbf..00000000000
+--- a/tests/wpt/meta/css/css-flexbox/aspect-ratio-transferred-max-size.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[aspect-ratio-transferred-max-size.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-flexbox/balance/balance-percentage-size-002.html.ini b/tests/wpt/meta/css/css-flexbox/balance/balance-percentage-size-002.html.ini
+new file mode 100644
+index 00000000000..095a3757537
+--- /dev/null
++++ b/tests/wpt/meta/css/css-flexbox/balance/balance-percentage-size-002.html.ini
+@@ -0,0 +1,2 @@
++[balance-percentage-size-002.html]
++  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-flexbox/flex-aspect-ratio-content-box-padding-001.html.ini b/tests/wpt/meta/css/css-flexbox/flex-aspect-ratio-content-box-padding-001.html.ini
+deleted file mode 100644
+index 45792a899e2..00000000000
+--- a/tests/wpt/meta/css/css-flexbox/flex-aspect-ratio-content-box-padding-001.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[flex-aspect-ratio-content-box-padding-001.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-flexbox/flex-aspect-ratio-cross-size-001.html.ini b/tests/wpt/meta/css/css-flexbox/flex-aspect-ratio-cross-size-001.html.ini
+deleted file mode 100644
+index 8764fe99719..00000000000
+--- a/tests/wpt/meta/css/css-flexbox/flex-aspect-ratio-cross-size-001.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[flex-aspect-ratio-cross-size-001.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-flexbox/flex-aspect-ratio-cross-size-002.html.ini b/tests/wpt/meta/css/css-flexbox/flex-aspect-ratio-cross-size-002.html.ini
+deleted file mode 100644
+index c227678414a..00000000000
+--- a/tests/wpt/meta/css/css-flexbox/flex-aspect-ratio-cross-size-002.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[flex-aspect-ratio-cross-size-002.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-flexbox/flex-basis-014.html.ini b/tests/wpt/meta/css/css-flexbox/flex-basis-014.html.ini
+index 8bf0dcf324b..d65bbd81508 100644
+--- a/tests/wpt/meta/css/css-flexbox/flex-basis-014.html.ini
++++ b/tests/wpt/meta/css/css-flexbox/flex-basis-014.html.ini
+@@ -2,17 +2,5 @@
+   [.item 1]
+     expected: FAIL
+ 
+-  [.item 2]
+-    expected: FAIL
+-
+   [.item 3]
+     expected: FAIL
+-
+-  [.item 8]
+-    expected: FAIL
+-
+-  [.item 7]
+-    expected: FAIL
+-
+-  [.item 9]
+-    expected: FAIL
+diff --git a/tests/wpt/meta/css/css-flexbox/intrinsic-size/col-wrap-018.html.ini b/tests/wpt/meta/css/css-flexbox/intrinsic-size/col-wrap-018.html.ini
+deleted file mode 100644
+index 76ef2c453e7..00000000000
+--- a/tests/wpt/meta/css/css-flexbox/intrinsic-size/col-wrap-018.html.ini
++++ /dev/null
+@@ -1,3 +0,0 @@
+-[col-wrap-018.html]
+-  [body > div 1]
+-    expected: FAIL
+diff --git a/tests/wpt/meta/css/css-grid/grid-definition/grid-auto-repeat-aspect-ratio-001.html.ini b/tests/wpt/meta/css/css-grid/grid-definition/grid-auto-repeat-aspect-ratio-001.html.ini
+deleted file mode 100644
+index 636820c3dce..00000000000
+--- a/tests/wpt/meta/css/css-grid/grid-definition/grid-auto-repeat-aspect-ratio-001.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[grid-auto-repeat-aspect-ratio-001.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-grid/grid-lanes/items/column-item-minmax-img-001.html.ini b/tests/wpt/meta/css/css-grid/grid-lanes/items/column-item-minmax-img-001.html.ini
+new file mode 100644
+index 00000000000..94b49e430dc
+--- /dev/null
++++ b/tests/wpt/meta/css/css-grid/grid-lanes/items/column-item-minmax-img-001.html.ini
+@@ -0,0 +1,2 @@
++[column-item-minmax-img-001.html]
++  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-grid/grid-lanes/items/row-item-minmax-img-001.html.ini b/tests/wpt/meta/css/css-grid/grid-lanes/items/row-item-minmax-img-001.html.ini
+new file mode 100644
+index 00000000000..32c6fa63ced
+--- /dev/null
++++ b/tests/wpt/meta/css/css-grid/grid-lanes/items/row-item-minmax-img-001.html.ini
+@@ -0,0 +1,2 @@
++[row-item-minmax-img-001.html]
++  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-grid/grid-lanes/track-sizing/auto-repeat/column-auto-repeat-007.html.ini b/tests/wpt/meta/css/css-grid/grid-lanes/track-sizing/auto-repeat/column-auto-repeat-007.html.ini
+deleted file mode 100644
+index 39667686c54..00000000000
+--- a/tests/wpt/meta/css/css-grid/grid-lanes/track-sizing/auto-repeat/column-auto-repeat-007.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[column-auto-repeat-007.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-images/conic-gradient-line-height-relative-units-001.html.ini b/tests/wpt/meta/css/css-images/conic-gradient-line-height-relative-units-001.html.ini
+deleted file mode 100644
+index 9a9f77102e2..00000000000
+--- a/tests/wpt/meta/css/css-images/conic-gradient-line-height-relative-units-001.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[conic-gradient-line-height-relative-units-001.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-images/conic-gradient-line-height-relative-units-002.html.ini b/tests/wpt/meta/css/css-images/conic-gradient-line-height-relative-units-002.html.ini
+deleted file mode 100644
+index 3196c159964..00000000000
+--- a/tests/wpt/meta/css/css-images/conic-gradient-line-height-relative-units-002.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[conic-gradient-line-height-relative-units-002.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-images/radial-gradient-line-height-relative-units-001.html.ini b/tests/wpt/meta/css/css-images/radial-gradient-line-height-relative-units-001.html.ini
+deleted file mode 100644
+index 647c0cb2dfa..00000000000
+--- a/tests/wpt/meta/css/css-images/radial-gradient-line-height-relative-units-001.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[radial-gradient-line-height-relative-units-001.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-images/radial-gradient-line-height-relative-units-002.html.ini b/tests/wpt/meta/css/css-images/radial-gradient-line-height-relative-units-002.html.ini
+deleted file mode 100644
+index 6f2b556ed93..00000000000
+--- a/tests/wpt/meta/css/css-images/radial-gradient-line-height-relative-units-002.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[radial-gradient-line-height-relative-units-002.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-images/radial-gradient-line-height-relative-units-003.html.ini b/tests/wpt/meta/css/css-images/radial-gradient-line-height-relative-units-003.html.ini
+new file mode 100644
+index 00000000000..71aa7d2f2ef
+--- /dev/null
++++ b/tests/wpt/meta/css/css-images/radial-gradient-line-height-relative-units-003.html.ini
+@@ -0,0 +1,2 @@
++[radial-gradient-line-height-relative-units-003.html]
++  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-images/radial-gradient-line-height-relative-units-004.html.ini b/tests/wpt/meta/css/css-images/radial-gradient-line-height-relative-units-004.html.ini
+new file mode 100644
+index 00000000000..6b11d557db0
+--- /dev/null
++++ b/tests/wpt/meta/css/css-images/radial-gradient-line-height-relative-units-004.html.ini
+@@ -0,0 +1,2 @@
++[radial-gradient-line-height-relative-units-004.html]
++  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-position/position-relative-aspect-ratio-001.html.ini b/tests/wpt/meta/css/css-position/position-relative-aspect-ratio-001.html.ini
+deleted file mode 100644
+index ada56a5fdf6..00000000000
+--- a/tests/wpt/meta/css/css-position/position-relative-aspect-ratio-001.html.ini
++++ /dev/null
+@@ -1,9 +0,0 @@
+-[position-relative-aspect-ratio-001.html]
+-  [Explicit width + aspect-ratio 2/1, top: 50%]
+-    expected: FAIL
+-
+-  [Explicit width + aspect-ratio 2/1, bottom: 25%]
+-    expected: FAIL
+-
+-  [Auto width block + aspect-ratio 2/1, top: 50%]
+-    expected: FAIL
+diff --git a/tests/wpt/meta/css/css-position/position-relative-aspect-ratio-002.html.ini b/tests/wpt/meta/css/css-position/position-relative-aspect-ratio-002.html.ini
+deleted file mode 100644
+index 6e813019a4c..00000000000
+--- a/tests/wpt/meta/css/css-position/position-relative-aspect-ratio-002.html.ini
++++ /dev/null
+@@ -1,6 +0,0 @@
+-[position-relative-aspect-ratio-002.html]
+-  [Quirks: explicit width + aspect-ratio 2/1, top: 50%]
+-    expected: FAIL
+-
+-  [Quirks: auto width block + aspect-ratio 2/1, top: 50%]
+-    expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/abspos-001.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/abspos-001.html.ini
+deleted file mode 100644
+index 7614f7890c1..00000000000
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/abspos-001.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[abspos-001.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/abspos-007.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/abspos-007.html.ini
+deleted file mode 100644
+index 5e4ad99dbd2..00000000000
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/abspos-007.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[abspos-007.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/abspos-010.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/abspos-010.html.ini
+deleted file mode 100644
+index 22a82027584..00000000000
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/abspos-010.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[abspos-010.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/abspos-011.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/abspos-011.html.ini
+deleted file mode 100644
+index 80b7449b148..00000000000
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/abspos-011.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[abspos-011.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/abspos-012.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/abspos-012.html.ini
+new file mode 100644
+index 00000000000..8973447002a
+--- /dev/null
++++ b/tests/wpt/meta/css/css-sizing/aspect-ratio/abspos-012.html.ini
+@@ -0,0 +1,2 @@
++[abspos-012.html]
++  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/abspos-018.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/abspos-018.html.ini
+deleted file mode 100644
+index 7b055d9e98a..00000000000
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/abspos-018.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[abspos-018.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/abspos-020.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/abspos-020.html.ini
+deleted file mode 100644
+index 2f6a840153c..00000000000
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/abspos-020.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[abspos-020.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/abspos-intrinsic-block-size.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/abspos-intrinsic-block-size.html.ini
+index 5b0f0aec1cb..2196c90aa6e 100644
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/abspos-intrinsic-block-size.html.ini
++++ b/tests/wpt/meta/css/css-sizing/aspect-ratio/abspos-intrinsic-block-size.html.ini
+@@ -1,84 +1,27 @@
+ [abspos-intrinsic-block-size.html]
+-  [height: auto; width: 160px; aspect-ratio: 16 / 9 — the block size comes from the ratio]
+-    expected: FAIL
+-
+-  [height: min-content; width: 160px; aspect-ratio: 16 / 9 — the block size comes from the ratio]
+-    expected: FAIL
+-
+-  [height: max-content; width: 160px; aspect-ratio: 16 / 9 — the block size comes from the ratio]
+-    expected: FAIL
+-
+-  [height: fit-content; width: 160px; aspect-ratio: 16 / 9 — the block size comes from the ratio]
+-    expected: FAIL
+-
+   [height: auto; width: 160px; aspect-ratio: 16 / 9; bottom: -90px — the ratio wins over the insets]
+     expected: FAIL
+ 
+-  [height: min-content; width: 160px; aspect-ratio: 16 / 9; bottom: -90px — the ratio wins over the insets]
+-    expected: FAIL
+-
+-  [height: max-content; width: 160px; aspect-ratio: 16 / 9; bottom: -90px — the ratio wins over the insets]
+-    expected: FAIL
+-
+-  [height: fit-content; width: 160px; aspect-ratio: 16 / 9; bottom: -90px — the ratio wins over the insets]
+-    expected: FAIL
+-
+-  [height: auto; width: 160px; aspect-ratio: 16 / 9; min-height: 0 — no automatic minimum size, the content overflows]
+-    expected: FAIL
+-
+-  [height: min-content; width: 160px; aspect-ratio: 16 / 9; min-height: 0 — no automatic minimum size, the content overflows]
+-    expected: FAIL
+-
+-  [height: max-content; width: 160px; aspect-ratio: 16 / 9; min-height: 0 — no automatic minimum size, the content overflows]
+-    expected: FAIL
+-
+-  [height: fit-content; width: 160px; aspect-ratio: 16 / 9; min-height: 0 — no automatic minimum size, the content overflows]
+-    expected: FAIL
+-
+-  [height: auto; width: 160px; aspect-ratio: 16 / 9; padding: 10px — the ratio applies to the content box]
+-    expected: FAIL
+-
+-  [height: min-content; width: 160px; aspect-ratio: 16 / 9; padding: 10px — the ratio applies to the content box]
+-    expected: FAIL
+-
+-  [height: max-content; width: 160px; aspect-ratio: 16 / 9; padding: 10px — the ratio applies to the content box]
+-    expected: FAIL
+-
+-  [height: fit-content; width: 160px; aspect-ratio: 16 / 9; padding: 10px — the ratio applies to the content box]
+-    expected: FAIL
+-
+-  [height: auto; width: 160px; aspect-ratio: 16 / 9; padding: 10px; box-sizing: border-box — the ratio applies to the border box]
+-    expected: FAIL
+-
+-  [height: min-content; width: 160px; aspect-ratio: 16 / 9; padding: 10px; box-sizing: border-box — the ratio applies to the border box]
+-    expected: FAIL
+-
+-  [height: max-content; width: 160px; aspect-ratio: 16 / 9; padding: 10px; box-sizing: border-box — the ratio applies to the border box]
+-    expected: FAIL
+-
+-  [height: fit-content; width: 160px; aspect-ratio: 16 / 9; padding: 10px; box-sizing: border-box — the ratio applies to the border box]
+-    expected: FAIL
+-
+-  [height: auto; width: 160px; aspect-ratio: 16 / 9; display: flex — flex container]
++  [width: auto; height: 90px; aspect-ratio: 16 / 9 — vertical writing mode]
+     expected: FAIL
+ 
+-  [height: min-content; width: 160px; aspect-ratio: 16 / 9; display: flex — flex container]
++  [width: min-content; height: 90px; aspect-ratio: 16 / 9 — vertical writing mode]
+     expected: FAIL
+ 
+-  [height: max-content; width: 160px; aspect-ratio: 16 / 9; display: flex — flex container]
++  [width: max-content; height: 90px; aspect-ratio: 16 / 9 — vertical writing mode]
+     expected: FAIL
+ 
+-  [height: fit-content; width: 160px; aspect-ratio: 16 / 9; display: flex — flex container]
++  [width: fit-content; height: 90px; aspect-ratio: 16 / 9 — vertical writing mode]
+     expected: FAIL
+ 
+-  [width: auto; height: 90px; aspect-ratio: 16 / 9 — vertical writing mode]
++  [height: auto; width: 160px; aspect-ratio: 16 / 9 — the automatic minimum size keeps the content from overflowing]
+     expected: FAIL
+ 
+-  [width: min-content; height: 90px; aspect-ratio: 16 / 9 — vertical writing mode]
++  [height: min-content; width: 160px; aspect-ratio: 16 / 9 — the automatic minimum size keeps the content from overflowing]
+     expected: FAIL
+ 
+-  [width: max-content; height: 90px; aspect-ratio: 16 / 9 — vertical writing mode]
++  [height: max-content; width: 160px; aspect-ratio: 16 / 9 — the automatic minimum size keeps the content from overflowing]
+     expected: FAIL
+ 
+-  [width: fit-content; height: 90px; aspect-ratio: 16 / 9 — vertical writing mode]
++  [height: fit-content; width: 160px; aspect-ratio: 16 / 9 — the automatic minimum size keeps the content from overflowing]
+     expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/aspect-ratio-minimum-size-single-axis-scroll-container.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/aspect-ratio-minimum-size-single-axis-scroll-container.html.ini
+index 6a9756d7b10..5a36e127494 100644
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/aspect-ratio-minimum-size-single-axis-scroll-container.html.ini
++++ b/tests/wpt/meta/css/css-sizing/aspect-ratio/aspect-ratio-minimum-size-single-axis-scroll-container.html.ini
+@@ -2,5 +2,5 @@
+   [.target 1]
+     expected: FAIL
+ 
+-  [.target 3]
++  [.target 4]
+     expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-001.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-001.html.ini
+deleted file mode 100644
+index f60dd7f98ba..00000000000
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-001.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[block-aspect-ratio-001.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-003.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-003.html.ini
+deleted file mode 100644
+index cc6a72b5d19..00000000000
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-003.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[block-aspect-ratio-003.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-004.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-004.html.ini
+deleted file mode 100644
+index 9ae7e341db3..00000000000
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-004.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[block-aspect-ratio-004.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-005.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-005.html.ini
+deleted file mode 100644
+index 260f4f2dfb4..00000000000
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-005.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[block-aspect-ratio-005.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-008.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-008.html.ini
+deleted file mode 100644
+index 1d672838e41..00000000000
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-008.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[block-aspect-ratio-008.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-009.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-009.html.ini
+new file mode 100644
+index 00000000000..f35a70b6760
+--- /dev/null
++++ b/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-009.html.ini
+@@ -0,0 +1,2 @@
++[block-aspect-ratio-009.html]
++  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-010.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-010.html.ini
+deleted file mode 100644
+index 51676fbbe6a..00000000000
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-010.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[block-aspect-ratio-010.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-011.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-011.html.ini
+deleted file mode 100644
+index f6f5dc47a59..00000000000
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-011.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[block-aspect-ratio-011.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-012.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-012.html.ini
+deleted file mode 100644
+index 749ae43335b..00000000000
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-012.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[block-aspect-ratio-012.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-013.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-013.html.ini
+deleted file mode 100644
+index 800fc56f81d..00000000000
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-013.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[block-aspect-ratio-013.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-017.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-017.html.ini
+new file mode 100644
+index 00000000000..42ac12bd91f
+--- /dev/null
++++ b/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-017.html.ini
+@@ -0,0 +1,2 @@
++[block-aspect-ratio-017.html]
++  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-019.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-019.html.ini
+deleted file mode 100644
+index fc0cb000400..00000000000
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-019.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[block-aspect-ratio-019.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-030.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-030.html.ini
+deleted file mode 100644
+index 7bdf8cc9b49..00000000000
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-030.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[block-aspect-ratio-030.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-033.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-033.html.ini
+deleted file mode 100644
+index 5bcfb449872..00000000000
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-033.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[block-aspect-ratio-033.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-034.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-034.html.ini
+new file mode 100644
+index 00000000000..6c455208d79
+--- /dev/null
++++ b/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-034.html.ini
+@@ -0,0 +1,2 @@
++[block-aspect-ratio-034.html]
++  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-035.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-035.html.ini
+new file mode 100644
+index 00000000000..5f6deabd8cc
+--- /dev/null
++++ b/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-035.html.ini
+@@ -0,0 +1,2 @@
++[block-aspect-ratio-035.html]
++  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-040.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-040.html.ini
+deleted file mode 100644
+index e06d8dea7bb..00000000000
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-040.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[block-aspect-ratio-040.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-042.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-042.html.ini
+new file mode 100644
+index 00000000000..22341d7f6fe
+--- /dev/null
++++ b/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-042.html.ini
+@@ -0,0 +1,2 @@
++[block-aspect-ratio-042.html]
++  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-044.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-044.html.ini
+deleted file mode 100644
+index 39f43980eff..00000000000
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-044.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[block-aspect-ratio-044.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-050.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-050.html.ini
+new file mode 100644
+index 00000000000..e44dc8095c8
+--- /dev/null
++++ b/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-050.html.ini
+@@ -0,0 +1,2 @@
++[block-aspect-ratio-050.html]
++  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-with-margin-collapsing-002.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-with-margin-collapsing-002.html.ini
+deleted file mode 100644
+index c38247e41a5..00000000000
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/block-aspect-ratio-with-margin-collapsing-002.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[block-aspect-ratio-with-margin-collapsing-002.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/box-sizing-dimensions.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/box-sizing-dimensions.html.ini
+deleted file mode 100644
+index ea6d2711aa0..00000000000
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/box-sizing-dimensions.html.ini
++++ /dev/null
+@@ -1,12 +0,0 @@
+-[box-sizing-dimensions.html]
+-  [.item 5]
+-    expected: FAIL
+-
+-  [.item 6]
+-    expected: FAIL
+-
+-  [.item 7]
+-    expected: FAIL
+-
+-  [.item 8]
+-    expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/box-sizing-squashed.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/box-sizing-squashed.html.ini
+index 2746cd42a2e..2c697337117 100644
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/box-sizing-squashed.html.ini
++++ b/tests/wpt/meta/css/css-sizing/aspect-ratio/box-sizing-squashed.html.ini
+@@ -8,11 +8,5 @@
+   [.item 13]
+     expected: FAIL
+ 
+-  [.item 14]
+-    expected: FAIL
+-
+   [.item 15]
+     expected: FAIL
+-
+-  [.item 16]
+-    expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/button-display-table-cell.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/button-display-table-cell.html.ini
+new file mode 100644
+index 00000000000..cf01fb1c26b
+--- /dev/null
++++ b/tests/wpt/meta/css/css-sizing/aspect-ratio/button-display-table-cell.html.ini
+@@ -0,0 +1,3 @@
++[button-display-table-cell.html]
++  [aspect-ratio applies to a button with display: table-cell]
++    expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/fieldset-element-001.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/fieldset-element-001.html.ini
+new file mode 100644
+index 00000000000..fd778567255
+--- /dev/null
++++ b/tests/wpt/meta/css/css-sizing/aspect-ratio/fieldset-element-001.html.ini
+@@ -0,0 +1,2 @@
++[fieldset-element-001.html]
++  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/fieldset-element-002.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/fieldset-element-002.html.ini
+new file mode 100644
+index 00000000000..043de9adb6e
+--- /dev/null
++++ b/tests/wpt/meta/css/css-sizing/aspect-ratio/fieldset-element-002.html.ini
+@@ -0,0 +1,2 @@
++[fieldset-element-002.html]
++  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-001.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-001.html.ini
+deleted file mode 100644
+index 6a2d8a2ad2f..00000000000
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-001.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[flex-aspect-ratio-001.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-002.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-002.html.ini
+new file mode 100644
+index 00000000000..e73a37e16ec
+--- /dev/null
++++ b/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-002.html.ini
+@@ -0,0 +1,2 @@
++[flex-aspect-ratio-002.html]
++  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-003.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-003.html.ini
+deleted file mode 100644
+index 0e2935d2780..00000000000
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-003.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[flex-aspect-ratio-003.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-004.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-004.html.ini
+new file mode 100644
+index 00000000000..00f60696c3a
+--- /dev/null
++++ b/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-004.html.ini
+@@ -0,0 +1,2 @@
++[flex-aspect-ratio-004.html]
++  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-005.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-005.html.ini
+deleted file mode 100644
+index c474a9ee4a0..00000000000
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-005.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[flex-aspect-ratio-005.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-006.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-006.html.ini
+deleted file mode 100644
+index f0fd802568d..00000000000
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-006.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[flex-aspect-ratio-006.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-007.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-007.html.ini
+deleted file mode 100644
+index 6806e35ac03..00000000000
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-007.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[flex-aspect-ratio-007.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-008.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-008.html.ini
+deleted file mode 100644
+index c7050d14390..00000000000
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-008.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[flex-aspect-ratio-008.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-009.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-009.html.ini
+deleted file mode 100644
+index 10dd2136d8e..00000000000
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-009.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[flex-aspect-ratio-009.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-011.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-011.html.ini
+deleted file mode 100644
+index 63e638d36fb..00000000000
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-011.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[flex-aspect-ratio-011.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-012.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-012.html.ini
+deleted file mode 100644
+index 7ace4455f1b..00000000000
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-012.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[flex-aspect-ratio-012.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-019.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-019.html.ini
+deleted file mode 100644
+index 463a345d8b5..00000000000
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-019.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[flex-aspect-ratio-019.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-020.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-020.html.ini
+deleted file mode 100644
+index 4fa69963d77..00000000000
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-020.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[flex-aspect-ratio-020.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-021.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-021.html.ini
+deleted file mode 100644
+index 5820f9e1b9c..00000000000
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-021.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[flex-aspect-ratio-021.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-025.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-025.html.ini
+deleted file mode 100644
+index fbc8d5094f0..00000000000
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-025.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[flex-aspect-ratio-025.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-031.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-031.html.ini
+new file mode 100644
+index 00000000000..be8cad24626
+--- /dev/null
++++ b/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-031.html.ini
+@@ -0,0 +1,2 @@
++[flex-aspect-ratio-031.html]
++  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-032.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-032.html.ini
+deleted file mode 100644
+index 954f2f82967..00000000000
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-032.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[flex-aspect-ratio-032.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-033.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-033.html.ini
+deleted file mode 100644
+index 0ee52d8d028..00000000000
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-033.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[flex-aspect-ratio-033.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-034.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-034.html.ini
+deleted file mode 100644
+index 602737bd48c..00000000000
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-034.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[flex-aspect-ratio-034.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-035.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-035.html.ini
+deleted file mode 100644
+index d29779efe6e..00000000000
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-035.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[flex-aspect-ratio-035.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-036.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-036.html.ini
+deleted file mode 100644
+index 9d5f708aa6b..00000000000
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-036.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[flex-aspect-ratio-036.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-037.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-037.html.ini
+deleted file mode 100644
+index 508afeee874..00000000000
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-037.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[flex-aspect-ratio-037.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-039.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-039.html.ini
+deleted file mode 100644
+index 9d63a882f32..00000000000
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-039.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[flex-aspect-ratio-039.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-040.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-040.html.ini
+new file mode 100644
+index 00000000000..d245871e98e
+--- /dev/null
++++ b/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-040.html.ini
+@@ -0,0 +1,2 @@
++[flex-aspect-ratio-040.html]
++  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-041.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-041.html.ini
+new file mode 100644
+index 00000000000..b2411c4bdcc
+--- /dev/null
++++ b/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-041.html.ini
+@@ -0,0 +1,2 @@
++[flex-aspect-ratio-041.html]
++  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-043.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-043.html.ini
+new file mode 100644
+index 00000000000..7eef9b9109f
+--- /dev/null
++++ b/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-043.html.ini
+@@ -0,0 +1,2 @@
++[flex-aspect-ratio-043.html]
++  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-044.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-044.html.ini
+new file mode 100644
+index 00000000000..fd156b32084
+--- /dev/null
++++ b/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-044.html.ini
+@@ -0,0 +1,2 @@
++[flex-aspect-ratio-044.html]
++  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-045.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-045.html.ini
+deleted file mode 100644
+index 6fd626f6af9..00000000000
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-045.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[flex-aspect-ratio-045.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-046.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-046.html.ini
+deleted file mode 100644
+index e2141f5d2b3..00000000000
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-046.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[flex-aspect-ratio-046.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-047.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-047.html.ini
+deleted file mode 100644
+index 4e5d114d306..00000000000
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-047.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[flex-aspect-ratio-047.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-048.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-048.html.ini
+deleted file mode 100644
+index d39463c18c5..00000000000
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-048.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[flex-aspect-ratio-048.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-049.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-049.html.ini
+new file mode 100644
+index 00000000000..38a533c6337
+--- /dev/null
++++ b/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-049.html.ini
+@@ -0,0 +1,2 @@
++[flex-aspect-ratio-049.html]
++  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-050.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-050.html.ini
+new file mode 100644
+index 00000000000..4179973010b
+--- /dev/null
++++ b/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-050.html.ini
+@@ -0,0 +1,2 @@
++[flex-aspect-ratio-050.html]
++  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-051.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-051.html.ini
+new file mode 100644
+index 00000000000..7fc97c88cfc
+--- /dev/null
++++ b/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-051.html.ini
+@@ -0,0 +1,2 @@
++[flex-aspect-ratio-051.html]
++  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-052.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-052.html.ini
+new file mode 100644
+index 00000000000..be543598e3a
+--- /dev/null
++++ b/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-052.html.ini
+@@ -0,0 +1,2 @@
++[flex-aspect-ratio-052.html]
++  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-053.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-053.html.ini
+deleted file mode 100644
+index 30c2b531224..00000000000
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-053.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[flex-aspect-ratio-053.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-054.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-054.html.ini
+deleted file mode 100644
+index f0adaa43caf..00000000000
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-054.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[flex-aspect-ratio-054.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-056.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-056.html.ini
+deleted file mode 100644
+index f5ba1927873..00000000000
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-056.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[flex-aspect-ratio-056.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-row-percentage-height-child.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-row-percentage-height-child.html.ini
+deleted file mode 100644
+index 71482bdf2ff..00000000000
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/flex-aspect-ratio-row-percentage-height-child.html.ini
++++ /dev/null
+@@ -1,3 +0,0 @@
+-[flex-aspect-ratio-row-percentage-height-child.html]
+-  [child height:100% resolves against a row flex item's aspect-ratio derived height]
+-    expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/floats-aspect-ratio-001.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/floats-aspect-ratio-001.html.ini
+deleted file mode 100644
+index 381eabf8f8f..00000000000
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/floats-aspect-ratio-001.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[floats-aspect-ratio-001.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/fractional-aspect-ratio.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/fractional-aspect-ratio.html.ini
+deleted file mode 100644
+index af84f499a9a..00000000000
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/fractional-aspect-ratio.html.ini
++++ /dev/null
+@@ -1,6 +0,0 @@
+-[fractional-aspect-ratio.html]
+-  [div 1]
+-    expected: FAIL
+-
+-  [div 2]
+-    expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/grid-aspect-ratio-align-items-center.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/grid-aspect-ratio-align-items-center.html.ini
+deleted file mode 100644
+index e794500ee26..00000000000
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/grid-aspect-ratio-align-items-center.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[grid-aspect-ratio-align-items-center.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/percentage-resolution-001.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/percentage-resolution-001.html.ini
+deleted file mode 100644
+index cdb659b3c47..00000000000
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/percentage-resolution-001.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[percentage-resolution-001.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/percentage-resolution-002.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/percentage-resolution-002.html.ini
+deleted file mode 100644
+index c7f992db86d..00000000000
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/percentage-resolution-002.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[percentage-resolution-002.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/percentage-resolution-003.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/percentage-resolution-003.html.ini
+deleted file mode 100644
+index 6c95f442525..00000000000
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/percentage-resolution-003.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[percentage-resolution-003.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/percentage-resolution-004.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/percentage-resolution-004.html.ini
+deleted file mode 100644
+index eedb1d5e5ca..00000000000
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/percentage-resolution-004.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[percentage-resolution-004.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/aspect-ratio/quirks-mode-002.html.ini b/tests/wpt/meta/css/css-sizing/aspect-ratio/quirks-mode-002.html.ini
+deleted file mode 100644
+index 195f2c9f91f..00000000000
+--- a/tests/wpt/meta/css/css-sizing/aspect-ratio/quirks-mode-002.html.ini
++++ /dev/null
+@@ -1,3 +0,0 @@
+-[quirks-mode-002.html]
+-  [body height equals width]
+-    expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/intrinsic-percent-replaced-015.html.ini b/tests/wpt/meta/css/css-sizing/intrinsic-percent-replaced-015.html.ini
+deleted file mode 100644
+index 9e3cb7c8132..00000000000
+--- a/tests/wpt/meta/css/css-sizing/intrinsic-percent-replaced-015.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[intrinsic-percent-replaced-015.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/intrinsic-percent-replaced-016.html.ini b/tests/wpt/meta/css/css-sizing/intrinsic-percent-replaced-016.html.ini
+deleted file mode 100644
+index 07d9edd2381..00000000000
+--- a/tests/wpt/meta/css/css-sizing/intrinsic-percent-replaced-016.html.ini
++++ /dev/null
+@@ -1,2 +0,0 @@
+-[intrinsic-percent-replaced-016.html]
+-  expected: FAIL
+diff --git a/tests/wpt/meta/css/css-sizing/stretch/aspect-ratio-1.html.ini b/tests/wpt/meta/css/css-sizing/stretch/aspect-ratio-1.html.ini
+index c7f536993ec..aff98652e51 100644
+--- a/tests/wpt/meta/css/css-sizing/stretch/aspect-ratio-1.html.ini
++++ b/tests/wpt/meta/css/css-sizing/stretch/aspect-ratio-1.html.ini
+@@ -1,12 +1,3 @@
+ [aspect-ratio-1.html]
+-  [p + div > div 1]
+-    expected: FAIL
+-
+   [p + div > div 2]
+     expected: FAIL
+-
+-  [p + div > div 3]
+-    expected: FAIL
+-
+-  [p + div > div 4]
+-    expected: FAIL
+diff --git a/tests/wpt/tests/css/css-sizing/aspect-ratio/button-display-table-cell.html b/tests/wpt/tests/css/css-sizing/aspect-ratio/button-display-table-cell.html
+new file mode 100644
+index 00000000000..0587808cd4b
+--- /dev/null
++++ b/tests/wpt/tests/css/css-sizing/aspect-ratio/button-display-table-cell.html
+@@ -0,0 +1,15 @@
++<!DOCTYPE html>
++<meta charset="utf-8">
++<title>aspect-ratio applies to a button with display: table-cell</title>
++<link rel="author" title="Euclid Ye" href="mailto:yezhizhenjiakang@gmail.com">
++<link rel="help" href="https://drafts.csswg.org/css-sizing-4/#aspect-ratio">
++<script src="/resources/testharness.js"></script>
++<script src="/resources/testharnessreport.js"></script>
++<button id="target" style="display: table-cell; width: 100px; aspect-ratio: 1 / 1; padding: 0; border: 0">X</button>
++<script>
++test(function() {
++  const rect = document.getElementById("target").getBoundingClientRect();
++  assert_equals(rect.width, 100);
++  assert_equals(rect.height, 100);
++}, "aspect-ratio applies to a button with display: table-cell");
++</script>

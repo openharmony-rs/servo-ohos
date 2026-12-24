@@ -1,0 +1,108 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Euclid Ye <yezhizhenjiakang@gmail.com>
+Date: Sat, 28 Nov 2026 13:15:50 +0000
+Subject: [PATCH] backport: layout: Clear the quirk flag for definite
+ aspect-ratio block sizes (#50271)
+
+Testing:
+- New passing in
+`/css/css-position/position-relative-aspect-ratio-002.html`, which is a
+position test in quirks mode about percentage resolution in presence of
+aspect-ratio.
+- Add a _tentative_ test `quirks-mode-stretch-block-size.tentative.html`
+for css-sizing, based on
+https://github.com/servo/servo/pull/50247#pullrequestreview-6073368740.
+It mimics the above newly passing test.
+
+Fixes: Part of https://github.com/servo/servo/issues/32802
+
+---------
+
+Signed-off-by: Euclid Ye <yezhizhenjiakang@gmail.com>
+
+Fork note: upstream 26c78689032, which came after Servo 0.8.0. The fork
+has no quirky flag on containing block sizes (#49366 is not backported),
+so the ratio-dependent block size given to the children is an ordinary
+definite size since the backport of #47980; what this commit does
+upstream needs no code here, and only the TODO it answers is removed.
+For the same reason position-relative-aspect-ratio-002.html already
+passes since the backport of #47980, which removed its expectation. The
+other quirks mode differences that the fork note of #47980 lists remain.
+MANIFEST.json gets the new test, since the fork still tracks it.
+Drop this patch at the first sync onto a release that contains #50271
+(Servo 0.9.0).
+
+Validation: `./mach build --release --js-engine quickjs`; `./mach test-wpt --release --js-engine quickjs` (the pref is on through `--enable-experimental-web-platform-features`) on css/css-sizing/aspect-ratio and the 36 other tests whose expectations the backports of #47980, #50247 and #50271 change: the new quirks-mode-stretch-block-size.html passes (3 subtests), nothing else changes (227 of 334 pass), every result as expected.
+AI-assisted: Yes (agent session; backported and adapted by the agent as the fork note describes)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ components/layout/flow/mod.rs                 |  3 ---
+ tests/wpt/meta/MANIFEST.json                  |  7 +++++
+ .../quirks-mode-stretch-block-size.html       | 26 +++++++++++++++++++
+ 3 files changed, 33 insertions(+), 3 deletions(-)
+ create mode 100644 tests/wpt/tests/css/css-sizing/aspect-ratio/quirks-mode-stretch-block-size.html
+
+diff --git a/components/layout/flow/mod.rs b/components/layout/flow/mod.rs
+index f4223b937ea..d1c56e8ca68 100644
+--- a/components/layout/flow/mod.rs
++++ b/components/layout/flow/mod.rs
+@@ -1706,9 +1706,6 @@ fn solve_containing_block_padding_and_border_for_in_flow_box<'a>(
+             || Some(ratio_dependent_block_size),
+         ));
+         tentative_block_size = block_size_for_children;
+-        // TODO: Should we override `has_quirky_block_size` mode to false?
+-        // It seems only Blink does, while WebKit doesn't.
+-        // See https://github.com/servo/servo/pull/50247#issuecomment-7208906274
+     }
+ 
+     let containing_block_for_children = ContainingBlock {
+diff --git a/tests/wpt/meta/MANIFEST.json b/tests/wpt/meta/MANIFEST.json
+index 868fdbd1435..2852132c6cc 100644
+--- a/tests/wpt/meta/MANIFEST.json
++++ b/tests/wpt/meta/MANIFEST.json
+@@ -1206026,6 +1206026,13 @@
+         {}
+        ]
+       ],
++      "quirks-mode-stretch-block-size.html": [
++       "f8792acc76d35c0b6768abd144cee130ddf4a101",
++       [
++        null,
++        {}
++       ]
++      ],
+       "replaced-element-028.html": [
+        "ece5efbc65d7d688c3e95db36f55b37654e84a7d",
+        [
+diff --git a/tests/wpt/tests/css/css-sizing/aspect-ratio/quirks-mode-stretch-block-size.html b/tests/wpt/tests/css/css-sizing/aspect-ratio/quirks-mode-stretch-block-size.html
+new file mode 100644
+index 00000000000..f8792acc76d
+--- /dev/null
++++ b/tests/wpt/tests/css/css-sizing/aspect-ratio/quirks-mode-stretch-block-size.html
+@@ -0,0 +1,26 @@
++<!-- quirks mode -->
++<title>CSS aspect-ratio: stretch block size in quirks mode</title>
++<link rel="help" href="https://drafts.csswg.org/css-sizing-4/#aspect-ratio">
++<link rel="help" href="https://drafts.csswg.org/css-sizing-4/#sizing-values">
++<link rel="help" href="https://quirks.spec.whatwg.org/#the-percentage-height-calculation-quirk">
++<link rel="author" title="Euclid Ye" href="mailto:yezhizhenjiakang@gmail.com">
++<script src="/resources/testharness.js"></script>
++<script src="/resources/testharnessreport.js"></script>
++<div style="height: 200px">
++  <div id="ratio" style="width: 100px; aspect-ratio: 1">
++    <div id="stretched" style="height: stretch; border: 10px solid"></div>
++  </div>
++</div>
++<script>
++test(function() {
++  assert_equals(document.compatMode, 'BackCompat');
++}, 'Document is in quirks mode');
++
++test(function() {
++  assert_equals(document.getElementById('ratio').offsetHeight, 100);
++}, 'Aspect ratio gives the box a definite block size');
++
++test(function() {
++  assert_equals(document.getElementById('stretched').offsetHeight, 100);
++}, 'Stretch block size resolves against the aspect-ratio block size');
++</script>

@@ -1,0 +1,405 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Maxim Gorin <code@mxmgorin.dev>
+Date: Wed, 25 Nov 2026 15:22:02 +0000
+Subject: [PATCH] backport: webgl: Implement EXT_color_buffer_float (#50232)
+
+This implements the WebGL 2
+[`EXT_color_buffer_float`](https://registry.khronos.org/webgl/extensions/EXT_color_buffer_float/)
+extension. Float color attachments now require the extension to be
+enabled, as required by the spec.
+
+**Testing:** More WebGL conformance subtests now pass. Four subtests
+that require the extension fail because of bugs in `clearBuffer*`, I
+will fix it in a follow-up.
+Fixes: #42900
+
+Signed-off-by: Maxim Gorin <code@mxmgorin.dev>
+
+Fork note: upstream 14a78b42a05, which landed on upstream main after the
+0.8.0 release branch diverged from it (not in 0.8.0; 0.9.0 has it).
+Backported unchanged except for one expectation file: with the extension
+available, blitframebuffer-r11f-g11f-b10f.html runs its R11F_G11F_B10F
+cases, and six of its blits fail with INVALID_OPERATION (five resolves of
+a multisampled renderbuffer, #3, #9, #15, #21 and #27, and one blit into
+the default framebuffer, #30), followed by the six pixel checks after
+them (#4, #10, #16, #22, #28 and #31), because #50140 (blitFramebuffer
+between textures and renderbuffers) is not on this branch.
+Drop this patch at the first sync onto a release that contains #50232.
+
+Validation: release build with the QuickJS engine; at the tip of this series getExtension("EXT_color_buffer_float") returns an object on WebGL 2, ext-color-buffer-float.html passes every subtest (22 failed on the base), and format-r11f-g11f-b10f #4, clear-func-buffer-type-match #21 and #22 and clearbuffer-sub-source #19 fail as upstream expects; the series' WPT run is described in its first patch.
+AI-assisted: Yes (agent session; backported by the agent, which added the expectation file)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ .../extensions/ext/extcolorbufferfloat.rs     | 60 +++++++++++++++
+ .../script/dom/webgl/extensions/ext/mod.rs    |  1 +
+ .../script/dom/webgl/extensions/extensions.rs | 13 ++++
+ .../script/dom/webgl/webglframebuffer.rs      | 20 +++--
+ .../script/dom/webgl/webglrenderbuffer.rs     |  7 ++
+ .../webidls/EXTColorBufferFloat.webidl        | 12 +++
+ .../ext-color-buffer-float.html.ini           | 75 -------------------
+ .../reading/format-r11f-g11f-b10f.html.ini    |  3 +
+ .../blitframebuffer-r11f-g11f-b10f.html.ini   | 36 +++++++++
+ .../clear-func-buffer-type-match.html.ini     |  6 ++
+ .../rendering/clearbuffer-sub-source.html.ini |  3 +
+ 11 files changed, 150 insertions(+), 86 deletions(-)
+ create mode 100644 components/script/dom/webgl/extensions/ext/extcolorbufferfloat.rs
+ create mode 100644 components/script_bindings/webidls/EXTColorBufferFloat.webidl
+ delete mode 100644 tests/wpt/webgl/meta/conformance2/extensions/ext-color-buffer-float.html.ini
+ create mode 100644 tests/wpt/webgl/meta/conformance2/reading/format-r11f-g11f-b10f.html.ini
+ create mode 100644 tests/wpt/webgl/meta/conformance2/rendering/blitframebuffer-r11f-g11f-b10f.html.ini
+
+diff --git a/components/script/dom/webgl/extensions/ext/extcolorbufferfloat.rs b/components/script/dom/webgl/extensions/ext/extcolorbufferfloat.rs
+new file mode 100644
+index 00000000000..348ba612323
+--- /dev/null
++++ b/components/script/dom/webgl/extensions/ext/extcolorbufferfloat.rs
+@@ -0,0 +1,60 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use dom_struct::dom_struct;
++use js::context::JSContext;
++use script_bindings::reflector::{Reflector, reflect_dom_object};
++use servo_canvas_traits::webgl::WebGLVersion;
++
++use super::{WebGLExtension, WebGLExtensionSpec, WebGLExtensions};
++use crate::dom::bindings::codegen::Bindings::WebGL2RenderingContextBinding::WebGL2RenderingContextConstants as constants;
++use crate::dom::bindings::reflector::DomGlobal;
++use crate::dom::bindings::root::DomRoot;
++use crate::dom::webgl::webglrenderingcontext::WebGLRenderingContext;
++
++/// Float internal formats this extension makes color-renderable.
++pub(crate) const COLOR_RENDERABLE_FORMATS: &[u32] = &[
++    constants::R16F,
++    constants::RG16F,
++    constants::RGBA16F,
++    constants::R32F,
++    constants::RG32F,
++    constants::RGBA32F,
++    constants::R11F_G11F_B10F,
++];
++
++#[dom_struct]
++pub(crate) struct EXTColorBufferFloat {
++    reflector_: Reflector,
++}
++
++impl EXTColorBufferFloat {
++    fn new_inherited() -> EXTColorBufferFloat {
++        Self {
++            reflector_: Reflector::new(),
++        }
++    }
++}
++
++impl WebGLExtension for EXTColorBufferFloat {
++    type Extension = EXTColorBufferFloat;
++    fn new(cx: &mut JSContext, ctx: &WebGLRenderingContext) -> DomRoot<EXTColorBufferFloat> {
++        reflect_dom_object(cx, Box::new(Self::new_inherited()), &*ctx.global())
++    }
++
++    fn spec() -> WebGLExtensionSpec {
++        WebGLExtensionSpec::Specific(WebGLVersion::WebGL2)
++    }
++
++    fn is_supported(ext: &WebGLExtensions) -> bool {
++        // Core in desktop GL 3.0; GLES needs the extension.
++        !ext.is_gles() || ext.supports_gl_extension("GL_EXT_color_buffer_float")
++    }
++
++    fn enable(_ext: &WebGLExtensions) {}
++
++    fn name() -> &'static str {
++        "EXT_color_buffer_float"
++    }
++}
+diff --git a/components/script/dom/webgl/extensions/ext/mod.rs b/components/script/dom/webgl/extensions/ext/mod.rs
+index 15270b4623b..af3d2951cc0 100644
+--- a/components/script/dom/webgl/extensions/ext/mod.rs
++++ b/components/script/dom/webgl/extensions/ext/mod.rs
+@@ -7,6 +7,7 @@ use crate::dom::bindings::codegen::Bindings::WebGLRenderingContextBinding::WebGL
+ 
+ pub(crate) mod angleinstancedarrays;
+ pub(crate) mod extblendminmax;
++pub(crate) mod extcolorbufferfloat;
+ pub(crate) mod extcolorbufferhalffloat;
+ pub(crate) mod extfragdepth;
+ pub(crate) mod extshadertexturelod;
+diff --git a/components/script/dom/webgl/extensions/extensions.rs b/components/script/dom/webgl/extensions/extensions.rs
+index 3277bbf276b..9639fa92e4c 100644
+--- a/components/script/dom/webgl/extensions/extensions.rs
++++ b/components/script/dom/webgl/extensions/extensions.rs
+@@ -25,6 +25,7 @@ use crate::dom::bindings::codegen::Bindings::OESVertexArrayObjectBinding::OESVer
+ use crate::dom::bindings::codegen::Bindings::WEBGLDebugRendererInfoBinding::WEBGLDebugRendererInfoConstants;
+ use crate::dom::bindings::codegen::Bindings::WebGLRenderingContextBinding::WebGLRenderingContextConstants as constants;
+ use crate::dom::bindings::trace::JSTraceable;
++use crate::dom::webgl::extensions::extcolorbufferfloat::EXTColorBufferFloat;
+ use crate::dom::webgl::extensions::extcolorbufferhalffloat::EXTColorBufferHalfFloat;
+ use crate::dom::webgl::extensions::oestexturefloat::OESTextureFloat;
+ use crate::dom::webgl::extensions::oestexturehalffloat::OESTextureHalfFloat;
+@@ -423,6 +424,7 @@ impl WebGLExtensions {
+     fn register_all_extensions(&self) {
+         self.register::<ext::angleinstancedarrays::ANGLEInstancedArrays>();
+         self.register::<ext::extblendminmax::EXTBlendMinmax>();
++        self.register::<ext::extcolorbufferfloat::EXTColorBufferFloat>();
+         self.register::<ext::extcolorbufferhalffloat::EXTColorBufferHalfFloat>();
+         self.register::<ext::extfragdepth::EXTFragDepth>();
+         self.register::<ext::extshadertexturelod::EXTShaderTextureLod>();
+@@ -468,6 +470,17 @@ impl WebGLExtensions {
+         self.is_enabled::<EXTColorBufferHalfFloat>() || self.is_enabled::<OESTextureHalfFloat>()
+     }
+ 
++    /// Returns the formats EXT_color_buffer_float makes color-renderable;
++    /// empty unless it is enabled on WebGL 2.
++    pub(crate) fn color_buffer_float_formats(&self) -> &'static [u32] {
++        // getExtension ignores WebGLExtensionSpec, so a WebGL 1 context can enable it too.
++        if self.webgl_version == WebGLVersion::WebGL2 && self.is_enabled::<EXTColorBufferFloat>() {
++            ext::extcolorbufferfloat::COLOR_RENDERABLE_FORMATS
++        } else {
++            &[]
++        }
++    }
++
+     pub(crate) fn effective_type(&self, type_: u32) -> u32 {
+         if type_ == OESTextureHalfFloatConstants::HALF_FLOAT_OES &&
+             !self.supports_gl_extension("GL_OES_texture_half_float")
+diff --git a/components/script/dom/webgl/webglframebuffer.rs b/components/script/dom/webgl/webglframebuffer.rs
+index 49ba42fdda3..4a68c26904d 100644
+--- a/components/script/dom/webgl/webglframebuffer.rs
++++ b/components/script/dom/webgl/webglframebuffer.rs
+@@ -439,8 +439,7 @@ impl WebGLFramebuffer {
+             constants::RGBA,
+             constants::RGBA4,
+         ][..];
+-        // The color-renderable formats of OpenGL ES 3.0.6 table 3.13, plus those of
+-        // EXT_color_buffer_float.
++        // The color-renderable formats of OpenGL ES 3.0.6 table 3.13.
+         let webgl2_color_constraints = &[
+             constants::R8,
+             constants::R8I,
+@@ -467,23 +466,22 @@ impl WebGLFramebuffer {
+             constants::RGBA16UI,
+             constants::RGBA32I,
+             constants::RGBA32UI,
+-            // TODO: gate these behind EXT_color_buffer_float once Servo exposes it.
+-            constants::R16F,
+-            constants::RG16F,
+-            constants::RGBA16F,
+-            constants::R32F,
+-            constants::RG32F,
+-            constants::RGBA32F,
+-            constants::R11F_G11F_B10F,
+         ][..];
+         let empty_color_constrains = &[][..];
+         let extra_color_constraints = match self.webgl_version {
+             WebGLVersion::WebGL1 => empty_color_constrains,
+             WebGLVersion::WebGL2 => webgl2_color_constraints,
+         };
++        let float_color_constraints = self
++            .upcast()
++            .context()
++            .map_or(empty_color_constrains, |context| {
++                context.extension_manager().color_buffer_float_formats()
++            });
+         let color_constraints = webgl1_color_constraints
+             .iter()
+-            .chain(extra_color_constraints.iter());
++            .chain(extra_color_constraints.iter())
++            .chain(float_color_constraints.iter());
+ 
+         let has_c = self.colors.iter().any(|att| att.borrow().is_some());
+         for attachment in self.colors.iter() {
+diff --git a/components/script/dom/webgl/webglrenderbuffer.rs b/components/script/dom/webgl/webglrenderbuffer.rs
+index 120b72835c2..09760352085 100644
+--- a/components/script/dom/webgl/webglrenderbuffer.rs
++++ b/components/script/dom/webgl/webglrenderbuffer.rs
+@@ -302,6 +302,13 @@ pub(crate) fn renderbuffer_format(
+                 constants::RGB8
+             }
+         },
++        _ if context
++            .extension_manager()
++            .color_buffer_float_formats()
++            .contains(&internal_format) =>
++        {
++            internal_format
++        },
+         EXTColorBufferHalfFloatConstants::RGBA16F_EXT |
+         EXTColorBufferHalfFloatConstants::RGB16F_EXT => {
+             if !context
+diff --git a/components/script_bindings/webidls/EXTColorBufferFloat.webidl b/components/script_bindings/webidls/EXTColorBufferFloat.webidl
+new file mode 100644
+index 00000000000..3dff5464e25
+--- /dev/null
++++ b/components/script_bindings/webidls/EXTColorBufferFloat.webidl
+@@ -0,0 +1,12 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++// skip-unless CARGO_FEATURE_WEBGL
++/*
++ * WebGL IDL definitions from the Khronos specification:
++ * https://www.khronos.org/registry/webgl/extensions/EXT_color_buffer_float/
++ */
++
++[LegacyNoInterfaceObject, Exposed=Window]
++interface EXTColorBufferFloat {
++}; // interface EXT_color_buffer_float
+diff --git a/tests/wpt/webgl/meta/conformance2/extensions/ext-color-buffer-float.html.ini b/tests/wpt/webgl/meta/conformance2/extensions/ext-color-buffer-float.html.ini
+deleted file mode 100644
+index 80f350993e2..00000000000
+--- a/tests/wpt/webgl/meta/conformance2/extensions/ext-color-buffer-float.html.ini
++++ /dev/null
+@@ -1,75 +0,0 @@
+-[ext-color-buffer-float.html]
+-  [WebGL test #3]
+-    expected: FAIL
+-
+-  [WebGL test #6]
+-    expected: FAIL
+-
+-  [WebGL test #9]
+-    expected: FAIL
+-
+-  [WebGL test #12]
+-    expected: FAIL
+-
+-  [WebGL test #15]
+-    expected: FAIL
+-
+-  [WebGL test #18]
+-    expected: FAIL
+-
+-  [WebGL test #21]
+-    expected: FAIL
+-
+-  [WebGL test #34]
+-    expected: FAIL
+-
+-  [WebGL test #35]
+-    expected: FAIL
+-
+-  [WebGL test #37]
+-    expected: FAIL
+-
+-  [WebGL test #38]
+-    expected: FAIL
+-
+-  [WebGL test #40]
+-    expected: FAIL
+-
+-  [WebGL test #41]
+-    expected: FAIL
+-
+-  [WebGL test #43]
+-    expected: FAIL
+-
+-  [WebGL test #44]
+-    expected: FAIL
+-
+-  [WebGL test #46]
+-    expected: FAIL
+-
+-  [WebGL test #47]
+-    expected: FAIL
+-
+-  [WebGL test #49]
+-    expected: FAIL
+-
+-  [WebGL test #50]
+-    expected: FAIL
+-
+-  [WebGL test #52]
+-    expected: FAIL
+-
+-  [WebGL test #53]
+-    expected: FAIL
+-
+-  [WebGL test #55]
+-    expected: FAIL
+-
+-  [WebGL test #56]
+-    expected: FAIL
+-
+-  [WebGL test #58]
+-    expected: FAIL
+-
+-  [WebGL test #59]
+-    expected: FAIL
+diff --git a/tests/wpt/webgl/meta/conformance2/reading/format-r11f-g11f-b10f.html.ini b/tests/wpt/webgl/meta/conformance2/reading/format-r11f-g11f-b10f.html.ini
+new file mode 100644
+index 00000000000..fde60050dcd
+--- /dev/null
++++ b/tests/wpt/webgl/meta/conformance2/reading/format-r11f-g11f-b10f.html.ini
+@@ -0,0 +1,3 @@
++[format-r11f-g11f-b10f.html]
++  [WebGL test #4]
++    expected: FAIL
+diff --git a/tests/wpt/webgl/meta/conformance2/rendering/blitframebuffer-r11f-g11f-b10f.html.ini b/tests/wpt/webgl/meta/conformance2/rendering/blitframebuffer-r11f-g11f-b10f.html.ini
+new file mode 100644
+index 00000000000..66a24d1c1b3
+--- /dev/null
++++ b/tests/wpt/webgl/meta/conformance2/rendering/blitframebuffer-r11f-g11f-b10f.html.ini
+@@ -0,0 +1,36 @@
++[blitframebuffer-r11f-g11f-b10f.html]
++  [WebGL test #3]
++    expected: FAIL
++
++  [WebGL test #4]
++    expected: FAIL
++
++  [WebGL test #9]
++    expected: FAIL
++
++  [WebGL test #10]
++    expected: FAIL
++
++  [WebGL test #15]
++    expected: FAIL
++
++  [WebGL test #16]
++    expected: FAIL
++
++  [WebGL test #21]
++    expected: FAIL
++
++  [WebGL test #22]
++    expected: FAIL
++
++  [WebGL test #27]
++    expected: FAIL
++
++  [WebGL test #28]
++    expected: FAIL
++
++  [WebGL test #30]
++    expected: FAIL
++
++  [WebGL test #31]
++    expected: FAIL
+diff --git a/tests/wpt/webgl/meta/conformance2/rendering/clear-func-buffer-type-match.html.ini b/tests/wpt/webgl/meta/conformance2/rendering/clear-func-buffer-type-match.html.ini
+index 2accb4839bb..538d0a55c9e 100644
+--- a/tests/wpt/webgl/meta/conformance2/rendering/clear-func-buffer-type-match.html.ini
++++ b/tests/wpt/webgl/meta/conformance2/rendering/clear-func-buffer-type-match.html.ini
+@@ -28,3 +28,9 @@
+ 
+   [WebGL test #9]
+     expected: FAIL
++
++  [WebGL test #21]
++    expected: FAIL
++
++  [WebGL test #22]
++    expected: FAIL
+diff --git a/tests/wpt/webgl/meta/conformance2/rendering/clearbuffer-sub-source.html.ini b/tests/wpt/webgl/meta/conformance2/rendering/clearbuffer-sub-source.html.ini
+index 909dc1bbbd4..48e2b965f9a 100644
+--- a/tests/wpt/webgl/meta/conformance2/rendering/clearbuffer-sub-source.html.ini
++++ b/tests/wpt/webgl/meta/conformance2/rendering/clearbuffer-sub-source.html.ini
+@@ -4,3 +4,6 @@
+ 
+   [WebGL test #3]
+     expected: FAIL
++
++  [WebGL test #19]
++    expected: FAIL
