@@ -32,6 +32,7 @@ jobs:
             python/servo/__init__.py
             python/servo/pr_jobs.py
             python/servo/try_parser.py
+            tests/wpt/include.ini
             .github/actions/setup-python
             .python-version
             uv.lock
