@@ -1,0 +1,184 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jonathan Schwender <schwenderjonathan@gmail.com>
+Date: Wed, 23 Dec 2026 20:33:13 +0000
+Subject: [PATCH] webgl: Update the status of bound framebuffers when an
+ extension is enabled
+
+Framebuffer completeness is computed when attachments change or the
+framebuffer is bound, and cached. Enabling EXT_color_buffer_float or
+EXT_color_buffer_half_float makes float images color-renderable without
+touching the attachments, so a framebuffer whose float attachment was
+made before the extension was enabled stayed
+FRAMEBUFFER_INCOMPLETE_ATTACHMENT for checkFramebufferStatus and for
+drawing until it was bound again.
+
+After a getExtension call, the status of the framebuffers bound for
+drawing and for reading is computed again if it is incomplete; every
+other framebuffer computes it when it is bound. This runs after every
+call, also for a name that is not supported or an extension that was
+already enabled, where it changes nothing. A complete status is kept,
+since enabling an extension only makes more images renderable.
+
+The float formats come from the backport of #50232 and the half-float
+ones from the previous patch. The status is computed from the recorded
+attachments, which framebufferTextureLayer keeps up to date since the
+backport of #49902, and which must have an image since the first fork
+patch of this series: a renderbuffer without storage keeps the
+framebuffer incomplete when an extension makes another attachment
+renderable. Reading a framebuffer bound only for reading relies on that
+patch too.
+
+Testing: A new test attaches RGBA32F and RGBA16F images before enabling
+the extension that makes them renderable, then checks the status, or
+clears and reads back without binding again, each in its own context so
+that a status check cannot help the drawing case. For each extension it
+also binds such a framebuffer only for reading, with nothing bound for
+drawing, and checks that readPixels succeeds and the READ_FRAMEBUFFER
+status after the extension is enabled; it does not check the pixels,
+since this branch does not zero texture storage. It also checks that a
+texture layer detached before the extension is enabled stays detached.
+
+Validation: release build with the QuickJS engine; at the tip of this series the seven subtests of the new test pass, with a hardware GPU driver and with Mesa llvmpipe. At the parent of this patch the six that enable an extension after attaching or binding fail (FRAMEBUFFER_INCOMPLETE_ATTACHMENT, and INVALID_FRAMEBUFFER_OPERATION from clear and readPixels), and the detached-layer subtest passes; it fails (FRAMEBUFFER_COMPLETE) when the backport of #49902 is missing and every incomplete status is computed again on each check, from the record of the detached layer. The series' WPT run is described in the backport of #49404.
+AI-assisted: Yes (agent session; change and test written by the agent)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ .../script/dom/webgl/webglframebuffer.rs      |  8 +++
+ .../script/dom/webgl/webglrenderingcontext.rs |  7 ++
+ tests/wpt/mozilla/meta/MANIFEST.json          |  7 ++
+ ...framebuffer-status-after-getExtension.html | 72 +++++++++++++++++++
+ 4 files changed, 94 insertions(+)
+ create mode 100644 tests/wpt/mozilla/tests/mozilla/webgl/framebuffer-status-after-getExtension.html
+
+diff --git a/components/script/dom/webgl/webglframebuffer.rs b/components/script/dom/webgl/webglframebuffer.rs
+index d71c13e0121..dc2b65ba89c 100644
+--- a/components/script/dom/webgl/webglframebuffer.rs
++++ b/components/script/dom/webgl/webglframebuffer.rs
+@@ -652,6 +652,14 @@ impl WebGLFramebuffer {
+         // https://github.com/immersive-web/layers/issues/196
+     }
+ 
++    /// Computes an incomplete status again, after a change that can make the attached images
++    /// complete without touching the attachments, such as enabling a color buffer extension.
++    pub(crate) fn update_incomplete_status(&self) {
++        if !self.is_in_xr_session() && self.status.get() != constants::FRAMEBUFFER_COMPLETE {
++            self.update_status();
++        }
++    }
++
+     pub(crate) fn has_color_attachment(&self) -> bool {
+         self.colors
+             .iter()
+diff --git a/components/script/dom/webgl/webglrenderingcontext.rs b/components/script/dom/webgl/webglrenderingcontext.rs
+index 1d78bbe7648..0cb189aa4b9 100644
+--- a/components/script/dom/webgl/webglrenderingcontext.rs
++++ b/components/script/dom/webgl/webglrenderingcontext.rs
+@@ -2732,6 +2732,13 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
+             .init_once(|| self.get_gl_extensions());
+         self.extension_manager
+             .get_or_init_extension(cx, &name, self, rval);
++        // An extension such as EXT_color_buffer_float can make the images attached to the bound
++        // framebuffers color-renderable. Other framebuffers update their status when bound.
++        for slot in [&self.bound_draw_framebuffer, &self.bound_read_framebuffer] {
++            if let Some(framebuffer) = slot.get() {
++                framebuffer.update_incomplete_status();
++            }
++        }
+     }
+ 
+     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.3>
+diff --git a/tests/wpt/mozilla/meta/MANIFEST.json b/tests/wpt/mozilla/meta/MANIFEST.json
+index d25d41e5694..7578c284935 100644
+--- a/tests/wpt/mozilla/meta/MANIFEST.json
++++ b/tests/wpt/mozilla/meta/MANIFEST.json
+@@ -15682,6 +15682,13 @@
+        {}
+       ]
+      ],
++     "framebuffer-status-after-getExtension.html": [
++      "a1c15d0b5bd81e9648d4f31ead950076af2051ff",
++      [
++       null,
++       {}
++      ]
++     ],
+      "get-supported-extensions.html": [
+       "691535db4766536d66769408212cb13f3f64bef6",
+       [
+diff --git a/tests/wpt/mozilla/tests/mozilla/webgl/framebuffer-status-after-getExtension.html b/tests/wpt/mozilla/tests/mozilla/webgl/framebuffer-status-after-getExtension.html
+new file mode 100644
+index 00000000000..a1c15d0b5bd
+--- /dev/null
++++ b/tests/wpt/mozilla/tests/mozilla/webgl/framebuffer-status-after-getExtension.html
+@@ -0,0 +1,72 @@
++<!doctype html>
++<meta charset="utf-8">
++<title>Enabling a color buffer extension updates the status of an already attached framebuffer</title>
++<link rel="help" href="https://registry.khronos.org/webgl/extensions/EXT_color_buffer_float/">
++<script src="/resources/testharness.js"></script>
++<script src="/resources/testharnessreport.js"></script>
++<script>
++function attach(gl, internalFormat) {
++  gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
++  gl.texStorage2D(gl.TEXTURE_2D, 1, internalFormat, 1, 1);
++  gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer());
++  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, gl.getParameter(gl.TEXTURE_BINDING_2D), 0);
++}
++
++function contextWithAttachment(extension, internalFormat) {
++  const gl = document.createElement("canvas").getContext("webgl2");
++  assert_true(!!gl, "WebGL 2 context");
++  assert_implements_optional(gl.getSupportedExtensions().includes(extension), extension);
++  attach(gl, gl[internalFormat]);
++  assert_not_equals(gl.checkFramebufferStatus(gl.FRAMEBUFFER), gl.FRAMEBUFFER_COMPLETE, "before getExtension");
++  assert_true(!!gl.getExtension(extension));
++  return gl;
++}
++
++for (const [extension, internalFormat] of [["EXT_color_buffer_float", "RGBA32F"], ["EXT_color_buffer_half_float", "RGBA16F"]]) {
++  test(function() {
++    const gl = contextWithAttachment(extension, internalFormat);
++    assert_equals(gl.checkFramebufferStatus(gl.FRAMEBUFFER), gl.FRAMEBUFFER_COMPLETE, "after getExtension");
++  }, `checkFramebufferStatus: ${internalFormat} attached before ${extension} is enabled`);
++
++  test(function() {
++    const gl = contextWithAttachment(extension, internalFormat);
++    gl.clearColor(0.25, 0.5, 0.75, 1);
++    gl.clear(gl.COLOR_BUFFER_BIT);
++    const pixel = new Float32Array(4);
++    gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.FLOAT, pixel);
++    assert_equals(gl.getError(), gl.NO_ERROR, "clear and readPixels after getExtension");
++    assert_array_equals(Array.from(pixel), [0.25, 0.5, 0.75, 1]);
++  }, `Drawing: ${internalFormat} attached before ${extension} is enabled`);
++
++  test(function() {
++    const gl = document.createElement("canvas").getContext("webgl2");
++    assert_true(!!gl, "WebGL 2 context");
++    assert_implements_optional(gl.getSupportedExtensions().includes(extension), extension);
++    attach(gl, gl[internalFormat]);
++    const fb = gl.getParameter(gl.FRAMEBUFFER_BINDING);
++    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
++    assert_equals(gl.getParameter(gl.READ_FRAMEBUFFER_BINDING), fb);
++    assert_not_equals(gl.checkFramebufferStatus(gl.READ_FRAMEBUFFER), gl.FRAMEBUFFER_COMPLETE, "before getExtension");
++    assert_true(!!gl.getExtension(extension));
++    gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.FLOAT, new Float32Array(4));
++    assert_equals(gl.getError(), gl.NO_ERROR, "readPixels after getExtension");
++    assert_equals(gl.checkFramebufferStatus(gl.READ_FRAMEBUFFER), gl.FRAMEBUFFER_COMPLETE, "after getExtension");
++  }, `Reading: ${internalFormat} bound only for reading before ${extension} is enabled`);
++}
++
++test(function() {
++  const gl = document.createElement("canvas").getContext("webgl2");
++  assert_true(!!gl, "WebGL 2 context");
++  assert_implements_optional(gl.getSupportedExtensions().includes("EXT_color_buffer_float"), "EXT_color_buffer_float");
++  const texture = gl.createTexture();
++  gl.bindTexture(gl.TEXTURE_3D, texture);
++  gl.texStorage3D(gl.TEXTURE_3D, 1, gl.RGBA8, 1, 1, 1);
++  gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer());
++  gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, texture, 0, 0);
++  gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, null, 0, 0);
++  assert_true(!!gl.getExtension("EXT_color_buffer_float"));
++  assert_equals(gl.checkFramebufferStatus(gl.FRAMEBUFFER), gl.FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT);
++  gl.clear(gl.COLOR_BUFFER_BIT);
++  assert_equals(gl.getError(), gl.INVALID_FRAMEBUFFER_OPERATION, "clear");
++}, "A texture layer detached before an extension is enabled stays detached");
++</script>

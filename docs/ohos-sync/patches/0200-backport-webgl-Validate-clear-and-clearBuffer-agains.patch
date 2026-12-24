@@ -1,0 +1,297 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Maxim Gorin <code@mxmgorin.dev>
+Date: Thu, 26 Nov 2026 14:08:11 +0000
+Subject: [PATCH] backport: webgl: Validate clear and clearBuffer* against draw
+ framebuffer (#50255)
+
+This makes clearBuffer* check framebuffer completeness and the color
+buffer type
+([4.7.11](https://registry.khronos.org/webgl/specs/latest/2.0/#4.7.11)),
+and makes clear reject integer color buffers
+([4.7.9](https://registry.khronos.org/webgl/specs/latest/2.0/#4.7.9)).
+The first clearBuffer* call on a new attachment used to be lost, because
+the attachment was zero-filled after it.
+
+Testing: More WebGL conformance subtests now pass.
+
+Signed-off-by: Maxim Gorin <code@mxmgorin.dev>
+
+Fork note: upstream 3df13972747, which landed on upstream main after the
+0.8.0 release branch diverged from it (not in 0.8.0; 0.9.0 has it). The
+added and removed lines are upstream's; two of them sit next to other
+code than upstream's, since this branch lacks #50140, which added
+helpers of its own next to them, and ClearBufferfi here still uses
+handle_potential_webgl_error!. #50255 uses nothing from #50140. The
+expectation changes are upstream's. The first fork patch at the end of
+this series reads a framebuffer that is bound only for reading after
+initializing its new attachments; without this patch the first
+clearBuffer* call on a new renderbuffer left it uninitialized, and that
+read cleared what clearBuffer* had written.
+Drop this patch at the first sync onto a release that contains #50255.
+
+Validation: the added and removed lines are upstream's. Release build with the QuickJS engine on a desktop GL host; over the four tests whose expectations this patch changes, this patch against its parent: blend-integer #2 to #6 and #10 to #14, format-r11f-g11f-b10f #4, clear-func-buffer-type-match #2 to #4, #7, #9 to #11, #14, #18, #19, #21 and #22, and clearbuffer-sub-source #3, #11 and #19 change from FAIL to PASS, which are the entries upstream removes, and all four tests match their expectations; with every check passing, blend-integer reports only #0 to #17, so the FAIL entries for its later subtests, which upstream keeps, match nothing. The fork patches at the end of this series pass the three subtests of read-framebuffer-initialization.html that read the first clearBufferfv or clearBufferuiv of a renderbuffer with only READ_FRAMEBUFFER bound; an earlier version of them, without this patch, read zeros there. The series' WPT run is described in the backport of #49404.
+AI-assisted: Yes (agent session; backported by the agent)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ .../dom/webgl/webgl2renderingcontext.rs       | 51 ++++++++++++++++++-
+ .../script/dom/webgl/webglframebuffer.rs      | 16 +++++-
+ .../script/dom/webgl/webglrenderingcontext.rs |  8 +++
+ .../conformance2/misc/blend-integer.html.ini  | 30 -----------
+ .../reading/format-r11f-g11f-b10f.html.ini    |  3 --
+ .../clear-func-buffer-type-match.html.ini     | 36 -------------
+ .../rendering/clearbuffer-sub-source.html.ini |  9 ----
+ 7 files changed, 72 insertions(+), 81 deletions(-)
+ delete mode 100644 tests/wpt/webgl/meta/conformance2/reading/format-r11f-g11f-b10f.html.ini
+ delete mode 100644 tests/wpt/webgl/meta/conformance2/rendering/clear-func-buffer-type-match.html.ini
+ delete mode 100644 tests/wpt/webgl/meta/conformance2/rendering/clearbuffer-sub-source.html.ini
+
+diff --git a/components/script/dom/webgl/webgl2renderingcontext.rs b/components/script/dom/webgl/webgl2renderingcontext.rs
+index d50ffb280eb..93b889df348 100644
+--- a/components/script/dom/webgl/webgl2renderingcontext.rs
++++ b/components/script/dom/webgl/webgl2renderingcontext.rs
+@@ -819,7 +819,21 @@ impl WebGL2RenderingContext {
+         }
+     }
+ 
+-    fn clear_buffer<T: Clone>(
++    /// Returns the component type of the color image that `draw_buffer` writes to; `None` if
++    /// it writes to no image.
++    fn color_buffer_component_type(&self, draw_buffer: i32) -> Option<TexComponentType> {
++        match self.base.get_draw_framebuffer_slot().get() {
++            Some(framebuffer) => framebuffer
++                .attachment_effective_format(framebuffer.draw_buffer_i(draw_buffer as usize))?
++                .component_type(),
++            None if draw_buffer == 0 && self.default_fb_drawbuffer.get() == constants::BACK => {
++                Some(TexComponentType::UnsignedNormalized)
++            },
++            None => None,
++        }
++    }
++
++    fn clear_buffer<T: ClearBufferValue>(
+         &self,
+         buffer: u32,
+         draw_buffer: i32,
+@@ -844,6 +858,16 @@ impl WebGL2RenderingContext {
+         }
+         let array = array[src_offset..src_offset + array_size].to_vec();
+ 
++        if buffer == constants::COLOR &&
++            self.color_buffer_component_type(draw_buffer)
++                .is_some_and(|component_type| !T::COLOR_TYPES.contains(&component_type))
++        {
++            return self.base.webgl_error(InvalidOperation);
++        }
++        if let Err(error) = self.base.validate_framebuffer() {
++            return self.base.webgl_error(error);
++        }
++
+         self.base.send_command(msg(buffer, draw_buffer, array));
+         self.mark_as_dirty();
+     }
+@@ -4985,6 +5009,9 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
+             self.clearbuffer_array_size(buffer, draw_buffer),
+             return
+         );
++        if let Err(error) = self.base.validate_framebuffer() {
++            return self.base.webgl_error(error);
++        }
+ 
+         self.base.send_command(WebGLCommand::ClearBufferfi(
+             buffer,
+@@ -5198,3 +5225,25 @@ impl WebGL2RenderingContextHelpers for WebGL2RenderingContext {
+         Self::is_webgl2_enabled(cx, global)
+     }
+ }
++
++/// A value type of `clearBuffer*`.
++trait ClearBufferValue: Clone {
++    /// The color buffer component types that values of this type can clear.
++    const COLOR_TYPES: &'static [TexComponentType];
++}
++
++impl ClearBufferValue for f32 {
++    const COLOR_TYPES: &'static [TexComponentType] = &[
++        TexComponentType::UnsignedNormalized,
++        TexComponentType::SignedNormalized,
++        TexComponentType::Float,
++    ];
++}
++
++impl ClearBufferValue for i32 {
++    const COLOR_TYPES: &'static [TexComponentType] = &[TexComponentType::SignedInt];
++}
++
++impl ClearBufferValue for u32 {
++    const COLOR_TYPES: &'static [TexComponentType] = &[TexComponentType::UnsignedInt];
++}
+diff --git a/components/script/dom/webgl/webglframebuffer.rs b/components/script/dom/webgl/webglframebuffer.rs
+index 2b0d7e912ad..c92775a9023 100644
+--- a/components/script/dom/webgl/webglframebuffer.rs
++++ b/components/script/dom/webgl/webglframebuffer.rs
+@@ -13,8 +13,9 @@ use script_bindings::cell::DomRefCell;
+ use script_bindings::reflector::reflect_dom_object;
+ use script_bindings::weakref::WeakRef;
+ use servo_canvas_traits::webgl::{
+-    TexFormat, WebGLCommand, WebGLError, WebGLFramebufferBindingRequest, WebGLFramebufferId,
+-    WebGLRenderbufferId, WebGLResult, WebGLTextureId, WebGLVersion, webgl_channel,
++    TexComponentType, TexFormat, WebGLCommand, WebGLError, WebGLFramebufferBindingRequest,
++    WebGLFramebufferId, WebGLRenderbufferId, WebGLResult, WebGLTextureId, WebGLVersion,
++    webgl_channel,
+ };
+ #[cfg(feature = "webxr")]
+ use webxr_api::Viewport;
+@@ -331,6 +332,17 @@ impl WebGLFramebuffer {
+         Ok((color, depth, stencil))
+     }
+ 
++    /// Returns whether any draw buffer writes to an integer color buffer.
++    pub(crate) fn has_integer_color_draw_buffer(&self) -> bool {
++        self.color_draw_buffers.borrow().iter().any(|&buffer| {
++            matches!(
++                self.attachment_effective_format(buffer)
++                    .and_then(TexFormat::component_type),
++                Some(TexComponentType::SignedInt | TexComponentType::UnsignedInt)
++            )
++        })
++    }
++
+     fn check_attachment_constraints<'a>(
+         &self,
+         attachment: &Option<WebGLFramebufferAttachment>,
+diff --git a/components/script/dom/webgl/webglrenderingcontext.rs b/components/script/dom/webgl/webglrenderingcontext.rs
+index e653e242548..6f647c297ca 100644
+--- a/components/script/dom/webgl/webglrenderingcontext.rs
++++ b/components/script/dom/webgl/webglrenderingcontext.rs
+@@ -3196,6 +3196,14 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
+         {
+             return self.webgl_error(InvalidValue);
+         }
++        // https://registry.khronos.org/webgl/specs/latest/2.0/#4.7.9
++        if mask & constants::COLOR_BUFFER_BIT != 0 &&
++            self.bound_draw_framebuffer
++                .get()
++                .is_some_and(|framebuffer| framebuffer.has_integer_color_draw_buffer())
++        {
++            return self.webgl_error(InvalidOperation);
++        }
+ 
+         self.send_command(WebGLCommand::Clear(mask));
+         self.mark_as_dirty();
+diff --git a/tests/wpt/webgl/meta/conformance2/misc/blend-integer.html.ini b/tests/wpt/webgl/meta/conformance2/misc/blend-integer.html.ini
+index fb715b1449e..7cd5262768d 100644
+--- a/tests/wpt/webgl/meta/conformance2/misc/blend-integer.html.ini
++++ b/tests/wpt/webgl/meta/conformance2/misc/blend-integer.html.ini
+@@ -1,28 +1,10 @@
+ [blend-integer.html]
+-  [WebGL test #10]
+-    expected: FAIL
+-
+-  [WebGL test #11]
+-    expected: FAIL
+-
+-  [WebGL test #12]
+-    expected: FAIL
+-
+-  [WebGL test #13]
+-    expected: FAIL
+-
+-  [WebGL test #14]
+-    expected: FAIL
+-
+   [WebGL test #18]
+     expected: FAIL
+ 
+   [WebGL test #19]
+     expected: FAIL
+ 
+-  [WebGL test #2]
+-    expected: FAIL
+-
+   [WebGL test #20]
+     expected: FAIL
+ 
+@@ -44,17 +26,5 @@
+   [WebGL test #29]
+     expected: FAIL
+ 
+-  [WebGL test #3]
+-    expected: FAIL
+-
+   [WebGL test #30]
+     expected: FAIL
+-
+-  [WebGL test #4]
+-    expected: FAIL
+-
+-  [WebGL test #5]
+-    expected: FAIL
+-
+-  [WebGL test #6]
+-    expected: FAIL
+diff --git a/tests/wpt/webgl/meta/conformance2/reading/format-r11f-g11f-b10f.html.ini b/tests/wpt/webgl/meta/conformance2/reading/format-r11f-g11f-b10f.html.ini
+deleted file mode 100644
+index fde60050dcd..00000000000
+--- a/tests/wpt/webgl/meta/conformance2/reading/format-r11f-g11f-b10f.html.ini
++++ /dev/null
+@@ -1,3 +0,0 @@
+-[format-r11f-g11f-b10f.html]
+-  [WebGL test #4]
+-    expected: FAIL
+diff --git a/tests/wpt/webgl/meta/conformance2/rendering/clear-func-buffer-type-match.html.ini b/tests/wpt/webgl/meta/conformance2/rendering/clear-func-buffer-type-match.html.ini
+deleted file mode 100644
+index 538d0a55c9e..00000000000
+--- a/tests/wpt/webgl/meta/conformance2/rendering/clear-func-buffer-type-match.html.ini
++++ /dev/null
+@@ -1,36 +0,0 @@
+-[clear-func-buffer-type-match.html]
+-  [WebGL test #10]
+-    expected: FAIL
+-
+-  [WebGL test #11]
+-    expected: FAIL
+-
+-  [WebGL test #14]
+-    expected: FAIL
+-
+-  [WebGL test #18]
+-    expected: FAIL
+-
+-  [WebGL test #19]
+-    expected: FAIL
+-
+-  [WebGL test #2]
+-    expected: FAIL
+-
+-  [WebGL test #3]
+-    expected: FAIL
+-
+-  [WebGL test #4]
+-    expected: FAIL
+-
+-  [WebGL test #7]
+-    expected: FAIL
+-
+-  [WebGL test #9]
+-    expected: FAIL
+-
+-  [WebGL test #21]
+-    expected: FAIL
+-
+-  [WebGL test #22]
+-    expected: FAIL
+diff --git a/tests/wpt/webgl/meta/conformance2/rendering/clearbuffer-sub-source.html.ini b/tests/wpt/webgl/meta/conformance2/rendering/clearbuffer-sub-source.html.ini
+deleted file mode 100644
+index 48e2b965f9a..00000000000
+--- a/tests/wpt/webgl/meta/conformance2/rendering/clearbuffer-sub-source.html.ini
++++ /dev/null
+@@ -1,9 +0,0 @@
+-[clearbuffer-sub-source.html]
+-  [WebGL test #11]
+-    expected: FAIL
+-
+-  [WebGL test #3]
+-    expected: FAIL
+-
+-  [WebGL test #19]
+-    expected: FAIL

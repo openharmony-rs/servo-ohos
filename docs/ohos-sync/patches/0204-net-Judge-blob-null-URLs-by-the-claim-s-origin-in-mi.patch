@@ -1,0 +1,829 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jonathan Schwender <schwenderjonathan@gmail.com>
+Date: Wed, 23 Dec 2026 08:29:16 +0000
+Subject: [PATCH] net: Judge blob:null URLs by the claim's origin in mixed
+ content checks
+
+A document loaded from a file URL has an opaque origin that Servo treats
+as potentially trustworthy, so it prohibits mixed content. The blob URLs
+it creates are serialized as blob:null/<uuid>, and the mixed content
+checks took a blob URL's origin from its serialization: a new opaque
+origin, which is not potentially trustworthy. So the document's requests
+for its own blob URLs were blocked as mixed content, except those with
+destination "document", which the blob URL store refused instead.
+
+"Is url potentially trustworthy?" [1] judges a URL by its origin, and the
+origin of a blob URL whose blob URL entry is known is the origin of the
+entry's environment [2]. A request that claims its blob URL carries the
+origin of the global that claimed it, and the blob URL store serves only
+a live entry whose origin equals the claim's. So a blob URL as Servo
+serializes it for an opaque origin, blob:null/ and a lowercase hyphenated
+UUID, with or without a fragment, is now judged by the claim's origin if
+that origin is opaque: by "Should fetching request be blocked as mixed
+content?" [3], and by "Should response to request be blocked as mixed
+content?" [4] for the response of the blob handler, whose URL is the
+request's current URL. A response that the request interceptor supplies
+does not come from the store and is judged by its URL. Other spellings of
+the UUID, which the store's lookup by UUID would accept, and every other
+URL are judged by their serialization as before.
+
+For a document loaded from a file URL, and for documents and workers
+with the same origin, such as an unsandboxed srcdoc frame, the requests
+that claim their blob URL can now pass the mixed content checks: fetch(),
+XMLHttpRequest, script elements, import(), worker scripts, media element
+resources, video posters, and link preload, prefetch, icon and
+modulepreload requests. Passing the checks does not guarantee a
+successful fetch. Requests that do not claim their URL, such as those of
+image elements, CSS images, stylesheets, fonts, importScripts() and the
+speculative parser's script fetch, are still blocked; without a claim the
+store would refuse them too, as it is asked with the origin in the URL.
+An image can still get such a blob from the image cache when a video
+poster or an icon loaded it. A claimed GET for a live blob whose entry
+has a different opaque origin, such as one of another document loaded
+from a file URL, now reaches the store and is refused there with "Blob
+URL store error: InvalidOrigin" instead of "Blocked as mixed content"; a
+claimed request with another method fails with InvalidMethod before the
+store.
+
+Contexts that prohibit mixed content but whose opaque origin is not
+potentially trustworthy still have their own blob URLs blocked: a
+sandboxed frame inside a secure page, as the specifications require, and
+a data: URL worker created by a secure context, which Servo lets prohibit
+mixed content.
+
+[1] https://w3c.github.io/webappsec-secure-contexts/#is-url-trustworthy
+[2] https://url.spec.whatwg.org/#concept-url-origin
+[3] https://w3c.github.io/webappsec-mixed-content/#should-block-fetch
+[4] https://w3c.github.io/webappsec-mixed-content/#should-block-response
+
+Validation: in a release build with --js-engine quickjs, `./mach test-unit -p servo -- --test webview blob_urls` (3 tests) and `-p servo-net` (518) pass; with components/net of the parent commit (response check signature only adapted) the two file URL tests and two of the new servo-net tests fail (claimed requests are blocked as mixed content) and the loopback test passes (its sandboxed frame and data: URL worker are blocked either way); replacing the claim origin's trustworthiness by true, accepting every UUID spelling, or dropping the interception condition each makes the servo-net table test fail, together with the loopback test, the first file URL test and the interception test respectively. `-p servo-net-traits` (107), `./mach fmt`, `./mach test-tidy` (apart from a known cargo-deny advisory for p521) and clippy of servo-net and servo-net-traits (QuickJS build) pass. WPT FileAPI, mixed-content, secure-contexts, fetch/api/basic/scheme-*, the workers tests with blob in their name and the iframe sandbox tests (576 tests, 4076 subtests) give the same results with and without this change.
+AI-assisted: Yes (agent session; designed, written and tested by the agent)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ components/net/fetch/methods.rs       |  51 +++-
+ components/net/request_interceptor.rs |   7 +-
+ components/net/tests/fetch.rs         | 221 ++++++++++++++++-
+ components/servo/tests/webview.rs     | 326 ++++++++++++++++++++++++++
+ 4 files changed, 596 insertions(+), 9 deletions(-)
+
+diff --git a/components/net/fetch/methods.rs b/components/net/fetch/methods.rs
+index 4d9091d71f2..464f06b2714 100644
+--- a/components/net/fetch/methods.rs
++++ b/components/net/fetch/methods.rs
+@@ -18,6 +18,7 @@ use ipc_channel::ipc;
+ use log::{debug, trace, warn};
+ use malloc_size_of_derive::MallocSizeOf;
+ use mime::{self, Mime};
++use net_traits::blob_url_store::UrlWithBlobClaim;
+ use net_traits::body_stream::{BodyEnd, BodyEvent};
+ use net_traits::fetch::headers::{determine_nosniff, extract_mime_type_as_mime};
+ use net_traits::filemanager_thread::{FileTokenCheck, RelativePos};
+@@ -45,6 +46,7 @@ use servo_base::id::PipelineId;
+ use servo_config::pref;
+ use servo_url::{Host, ImmutableOrigin, ServoUrl};
+ use tokio::sync::{Mutex as TokioMutex, watch};
++use uuid::Uuid;
+ 
+ use crate::connector::CACertificates;
+ use crate::devtools::{
+@@ -706,7 +708,7 @@ pub async fn main_fetch(
+     let current_scheme = current_url.scheme();
+ 
+     // Intercept the request and maybe override the response.
+-    context
++    let response_is_intercepted = context
+         .request_interceptor
+         .lock()
+         .await
+@@ -865,7 +867,12 @@ pub async fn main_fetch(
+         let should_replace_with_mime_type_error = !response_is_network_error &&
+             should_be_blocked_due_to_mime_type(request.destination, &response.headers);
+         let should_replace_with_mixed_content = !response_is_network_error &&
+-            should_response_be_blocked_as_mixed_content(request, &response, &context.protocols);
++            should_response_be_blocked_as_mixed_content(
++                request,
++                &response,
++                response_is_intercepted,
++                &context.protocols,
++            );
+         let should_replace_with_csp_error = csp_request.is_some_and(|csp_request| {
+             let (check_result, violations) = should_response_be_blocked_by_csp(
+                 &csp_request,
+@@ -1410,7 +1417,10 @@ pub fn should_request_be_blocked_as_mixed_content(
+     }
+ 
+     // 1.2. request’s URL is a potentially trustworthy URL.
+-    if is_url_potentially_trustworthy(protocol_registry, &request.current_url()) {
++    let current_url = request.current_url_with_blob_claim();
++    if is_url_potentially_trustworthy(protocol_registry, &current_url) ||
++        is_potentially_trustworthy_by_its_claim(&current_url)
++    {
+         return false;
+     }
+ 
+@@ -1427,9 +1437,12 @@ pub fn should_request_be_blocked_as_mixed_content(
+ }
+ 
+ /// <https://w3c.github.io/webappsec-mixed-content/#should-block-response>
++///
++/// `response_is_intercepted` is true if the request interceptor supplied the response.
+ pub fn should_response_be_blocked_as_mixed_content(
+     request: &Request,
+     response: &Response,
++    response_is_intercepted: bool,
+     protocol_registry: &ProtocolRegistry,
+ ) -> bool {
+     // Step 1. Return allowed if one or more of the following conditions are met:
+@@ -1442,10 +1455,22 @@ pub fn should_response_be_blocked_as_mixed_content(
+     }
+ 
+     // 1.2. response’s url is a potentially trustworthy URL.
++    // NOTE: Responses do not keep the request's blob claim. The blob handler sets the response
++    // URL to the request's current URL, so that URL is judged with the request's claim, unless the
++    // request interceptor supplied the response instead of the blob URL store.
++    // `response_is_intercepted` covers only this invocation of main fetch. Preloaded responses
++    // and those of a recursive main fetch (redirects, protocol handlers) are not flagged, but they
++    // only exist for an HTTP(S) current URL, which is never a claimed `blob` URL.
++    let current_url = request.current_url_with_blob_claim();
+     if response
+         .actual_response()
+         .url()
+-        .is_some_and(|response_url| is_url_potentially_trustworthy(protocol_registry, response_url))
++        .is_some_and(|response_url| {
++            is_url_potentially_trustworthy(protocol_registry, response_url) ||
++                (!response_is_intercepted &&
++                    *response_url == *current_url &&
++                    is_potentially_trustworthy_by_its_claim(&current_url))
++        })
+     {
+         return false;
+     }
+@@ -1462,6 +1487,24 @@ pub fn should_response_be_blocked_as_mixed_content(
+     true
+ }
+ 
++/// Whether `url` is a `blob` URL as Servo serializes it for a global with an opaque origin,
++/// `blob:null/` and a lowercase hyphenated UUID, claimed by a global whose opaque origin is
++/// potentially trustworthy.
++///
++/// The origin of a `blob` URL is that of its blob URL entry's environment, which "null" does not
++/// identify (<https://url.spec.whatwg.org/#concept-url-origin>). The claim carries the origin of
++/// the global that claimed the URL, not the entry's, but the blob URL store serves an entry only to
++/// a claim with the entry's origin.
++fn is_potentially_trustworthy_by_its_claim(url: &UrlWithBlobClaim) -> bool {
++    url.token()
++        .is_some_and(|token| !token.origin.is_tuple() && token.origin.is_potentially_trustworthy()) &&
++        url.scheme() == "blob" &&
++        url.query().is_none() &&
++        url.path()
++            .strip_prefix("null/")
++            .is_some_and(|id| Uuid::try_parse(id).is_ok_and(|uuid| uuid.to_string() == id))
++}
++
+ /// <https://fetch.spec.whatwg.org/#bad-port>
+ fn is_bad_port(port: u16) -> bool {
+     static BAD_PORTS: [u16; 83] = [
+diff --git a/components/net/request_interceptor.rs b/components/net/request_interceptor.rs
+index 6b5d21940d3..90c76031b88 100644
+--- a/components/net/request_interceptor.rs
++++ b/components/net/request_interceptor.rs
+@@ -22,12 +22,13 @@ impl RequestInterceptor {
+         RequestInterceptor { embedder_proxy }
+     }
+ 
++    /// Returns whether the embedder replaced `response`.
+     pub(crate) async fn intercept_request(
+         &self,
+         request: &mut Request,
+         response: &mut Option<Response>,
+         timing_info: &ResourceFetchTimingContainer,
+-    ) {
++    ) -> bool {
+         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+         let is_for_main_frame = matches!(request.destination, Destination::Document);
+         let web_resource_request = WebResourceRequest {
+@@ -49,6 +50,7 @@ impl RequestInterceptor {
+ 
+         // TODO: stream the body and run in CoreResourceThreadPool.
+         let mut accumulated_body = Vec::new();
++        let mut intercepted = false;
+         while let Some(message) = receiver.recv().await {
+             match message {
+                 WebResourceResponseMsg::Start(webresource_response) => {
+@@ -61,6 +63,7 @@ impl RequestInterceptor {
+                         webresource_response.status_message,
+                     );
+                     *response = Some(response_override);
++                    intercepted = true;
+                 },
+                 WebResourceResponseMsg::SendBodyData(data) => {
+                     accumulated_body.push(data);
+@@ -84,10 +87,12 @@ impl RequestInterceptor {
+                 },
+                 WebResourceResponseMsg::CancelLoad => {
+                     *response = Some(Response::network_error(NetworkError::LoadCancelled));
++                    intercepted = true;
+                     break;
+                 },
+                 WebResourceResponseMsg::DoNotIntercept => break,
+             }
+         }
++        intercepted
+     }
+ }
+diff --git a/components/net/tests/fetch.rs b/components/net/tests/fetch.rs
+index bb72fdcfddc..b99850123a3 100644
+--- a/components/net/tests/fetch.rs
++++ b/components/net/tests/fetch.rs
+@@ -13,6 +13,7 @@ use std::time::{Duration, SystemTime};
+ use content_security_policy as csp;
+ use crossbeam_channel::{Sender, unbounded};
+ use devtools_traits::{HttpRequest as DevtoolsHttpRequest, HttpResponse as DevtoolsHttpResponse};
++use embedder_traits::WebResourceResponseMsg;
+ use headers::{
+     AccessControlAllowCredentials, AccessControlAllowHeaders, AccessControlAllowMethods,
+     AccessControlAllowOrigin, AccessControlMaxAge, CacheControl, ContentLength, ContentType, ETag,
+@@ -26,22 +27,26 @@ use hyper::{Request as HyperRequest, Response as HyperResponse};
+ use mime::{self, Mime};
+ use net::async_runtime::spawn_blocking_task;
+ use net::connector::CACertificates;
++use net::embedder::NetToEmbedderMsg;
+ use net::fetch::cors_cache::CorsCache;
+ use net::fetch::methods::{self, FetchContext};
+ use net::filemanager_thread::FileManager;
+ use net::hsts::HstsEntry;
+ use net::protocols::ProtocolRegistry;
+ use net::request_interceptor::RequestInterceptor;
+-use net_traits::blob_url_store::{BlobTokenCommunicator, UrlWithBlobClaim};
+-use net_traits::filemanager_thread::FileTokenCheck;
++use net_traits::blob_url_store::{BlobResolver, BlobTokenCommunicator, UrlWithBlobClaim};
++use net_traits::filemanager_thread::{FileManagerThreadMsg, FileTokenCheck, GetTokenForFileReply};
+ use net_traits::http_status::HttpStatus;
+ use net_traits::request::{
+-    Destination, RedirectMode, Referrer, Request, RequestBuilder, RequestMode,
++    Destination, InsecureRequestsPolicy, Origin, RedirectMode, Referrer, Request, RequestBuilder,
++    RequestClient, RequestMode,
+ };
+ use net_traits::response::{CacheState, Response, ResponseType};
+ use net_traits::{
+-    FetchTaskTarget, IncludeSubdomains, NetworkError, ReferrerPolicy, get_current_locale,
++    CoreResourceMsg, FetchTaskTarget, IncludeSubdomains, NetworkError, ReferrerPolicy,
++    ResourceFetchTiming, ResourceThreads, ResourceTimingType, get_current_locale,
+ };
++use servo_base::generic_channel;
+ use servo_base::id::{TEST_PIPELINE_ID, TEST_WEBVIEW_ID};
+ use servo_url::{ImmutableOrigin, ServoUrl};
+ use tokio::sync::Mutex as TokioMutex;
+@@ -1722,3 +1727,211 @@ fn test_fetch_request_intercepted() {
+         "The status_message was not set correctly!"
+     );
+ }
++
++/// Claims `url` for a global with `origin`, from a stand-in file manager that grants a token for
++/// every UUID.
++fn claim_blob_url(url: ServoUrl, origin: ImmutableOrigin) -> UrlWithBlobClaim {
++    let (sender, receiver) = generic_channel::channel().unwrap();
++    let file_manager = std::thread::spawn(move || {
++        while let Ok(CoreResourceMsg::ToFileManager(FileManagerThreadMsg::GetTokenForFile(
++            _,
++            reply_sender,
++        ))) = receiver.recv()
++        {
++            let (unused_sender, _) = generic_channel::channel().unwrap();
++            let _ = reply_sender.send(GetTokenForFileReply {
++                token: Some(Uuid::new_v4()),
++                revoke_sender: unused_sender.clone(),
++                refresh_sender: unused_sender,
++            });
++        }
++    });
++    let resource_threads = ResourceThreads::new(sender);
++    let token = BlobResolver {
++        origin,
++        resource_threads: &resource_threads,
++    }
++    .acquire_blob_token_for(&url);
++    drop(resource_threads);
++    file_manager.join().unwrap();
++    assert!(token.is_some(), "{url} should have been claimed");
++    UrlWithBlobClaim::new(url, token)
++}
++
++/// A request from a client with `origin`, that of a document loaded from a `file` URL, which
++/// prohibits mixed content.
++fn request_from_file_document(url: UrlWithBlobClaim, origin: &ImmutableOrigin) -> Request {
++    let mut request = RequestBuilder::new(None, url, Referrer::NoReferrer).build();
++    request.client = Some(RequestClient {
++        preloaded_resources: Default::default(),
++        policy_container: Default::default(),
++        origin: Origin::Origin(origin.clone()),
++        is_nested_browsing_context: false,
++        insecure_requests_policy: InsecureRequestsPolicy::DoNotUpgrade,
++        has_trustworthy_ancestor_origin: false,
++        network_partition_key: None,
++    });
++    request
++}
++
++/// Fetches, through main fetch, the `blob:null/` URL of a blob that a document loaded from a
++/// `file` URL stored, with a request of that document that claims the URL.
++fn fetch_own_blob_of_file_document(context: &mut FetchContext) -> Response {
++    let document = ImmutableOrigin::new_opaque_for_file();
++    let id = Uuid::new_v4();
++    let blob = net_traits::blob_url_store::BlobBuf {
++        filename: None,
++        type_string: "text/plain".into(),
++        size: 7,
++        bytes: b"content".to_vec(),
++    };
++    context
++        .filemanager
++        .promote_memory(id, blob, true, document.clone());
++    let url = ServoUrl::parse(&format!("blob:null/{id}")).unwrap();
++    let request = request_from_file_document(claim_blob_url(url, document.clone()), &document);
++    fetch_with_context(request, context)
++}
++
++#[test]
++fn test_file_document_fetches_its_own_blob_null_url() {
++    let response = fetch_own_blob_of_file_document(&mut new_fetch_context(None, None));
++    assert_eq!(response.get_network_error(), None);
++    assert_eq!(body_of(&response), b"content");
++}
++
++/// A response that the request interceptor supplies does not come from the blob URL store, so the
++/// request's claim does not vouch for it.
++#[test]
++fn test_intercepted_response_for_a_claimed_blob_null_url_is_blocked_as_mixed_content() {
++    let (embedder_proxy, embedder_receiver) = create_generic_embedder_proxy_and_receiver();
++    let embedder = std::thread::spawn(move || {
++        let Ok(NetToEmbedderMsg::WebResourceRequested(_, request, response_sender)) =
++            embedder_receiver.recv_timeout(Duration::from_secs(10))
++        else {
++            panic!("The request interceptor did not ask the embedder within ten seconds");
++        };
++        let response = embedder_traits::WebResourceResponse::new(request.url.into_url());
++        let _ = response_sender.send(WebResourceResponseMsg::Start(response));
++        let _ = response_sender.send(WebResourceResponseMsg::SendBodyData(
++            b"intercepted".to_vec(),
++        ));
++        let _ = response_sender.send(WebResourceResponseMsg::FinishLoad);
++    });
++    let mut context = new_fetch_context(None, None);
++    context.request_interceptor =
++        Arc::new(TokioMutex::new(RequestInterceptor::new(embedder_proxy)));
++    let response = fetch_own_blob_of_file_document(&mut context);
++    embedder.join().unwrap();
++    assert_eq!(
++        response.get_network_error(),
++        Some(&NetworkError::MixedContent)
++    );
++}
++
++/// A `blob` URL as Servo serializes it for a global with an opaque origin, `blob:null/` and a
++/// lowercase hyphenated UUID, is judged by the origin of the global that claimed it, if that
++/// origin is opaque, in the request check and in the response check for a response of the blob
++/// handler, whose URL is the request's current URL. Every other URL, and a response that the
++/// request interceptor supplied, is judged by its serialization.
++#[test]
++fn test_mixed_content_checks_judge_blob_null_urls_by_an_opaque_claim() {
++    const UUID: &str = "f4a3e12c-1b3e-4b6c-9d3f-3c2e5b8a7d10";
++    // Whether the request, the blob handler's response and an intercepted response are blocked.
++    const ALLOWED: [bool; 3] = [false, false, false];
++    const ALLOWED_BY_CLAIM: [bool; 3] = [false, false, true];
++    const BLOCKED: [bool; 3] = [true, true, true];
++
++    let document = ImmutableOrigin::new_opaque_for_file();
++    let file = || Some(document.clone());
++    let opaque = || Some(ImmutableOrigin::new_opaque());
++    let data_worker = || Some(ImmutableOrigin::new_opaque_data_url_worker());
++    let https = || Some(ServoUrl::parse("https://example.org/").unwrap().origin());
++    let registry = ProtocolRegistry::with_internal_protocols();
++    let blocked = |url: UrlWithBlobClaim, destination: Destination| {
++        let response = Response::new(
++            url.url(),
++            ResourceFetchTiming::new(ResourceTimingType::Resource),
++        );
++        let mut request = request_from_file_document(url, &document);
++        request.destination = destination;
++        [
++            methods::should_request_be_blocked_as_mixed_content(&request, &registry),
++            methods::should_response_be_blocked_as_mixed_content(
++                &request, &response, false, &registry,
++            ),
++            methods::should_response_be_blocked_as_mixed_content(
++                &request, &response, true, &registry,
++            ),
++        ]
++    };
++
++    let cases = [
++        ("blob:null/{uuid}", file(), ALLOWED_BY_CLAIM),
++        ("blob:null/{uuid}#fragment", file(), ALLOWED_BY_CLAIM),
++        ("blob:null/{uuid}", None, BLOCKED),
++        ("blob:null/{uuid}", opaque(), BLOCKED),
++        ("blob:null/{uuid}", data_worker(), BLOCKED),
++        ("blob:null/{uuid}", https(), BLOCKED),
++        (
++            "blob:null/F4A3E12C-1B3E-4B6C-9D3F-3C2E5B8A7D10",
++            file(),
++            BLOCKED,
++        ),
++        (
++            "blob:null/f4a3e12c1b3e4b6c9d3f3c2e5b8a7d10",
++            file(),
++            BLOCKED,
++        ),
++        (
++            "blob:null/{f4a3e12c-1b3e-4b6c-9d3f-3c2e5b8a7d10}",
++            file(),
++            BLOCKED,
++        ),
++        ("blob:null/urn:uuid:{uuid}", file(), BLOCKED),
++        ("blob:NULL/{uuid}", file(), BLOCKED),
++        ("blob:null/path/{uuid}", file(), BLOCKED),
++        ("blob:http://example.org/{uuid}", file(), BLOCKED),
++        ("blob:https://example.org/{uuid}", file(), ALLOWED),
++        ("blob:https://example.org/{uuid}", opaque(), ALLOWED),
++        ("blob:https://example.org/{uuid}", None, ALLOWED),
++        ("http://example.org/", None, BLOCKED),
++        ("https://example.org/", None, ALLOWED),
++    ];
++    for (url, claimer, expected) in cases {
++        let url = ServoUrl::parse(&url.replace("{uuid}", UUID)).unwrap();
++        let description = format!("{url} claimed by {claimer:?}");
++        let url = match claimer {
++            Some(origin) => claim_blob_url(url, origin),
++            None => UrlWithBlobClaim::new(url, None),
++        };
++        assert_eq!(blocked(url, Destination::None), expected, "{description}");
++    }
++
++    let url = ServoUrl::parse(&format!("blob:null/{UUID}")).unwrap();
++    assert_eq!(
++        blocked(UrlWithBlobClaim::new(url.clone(), None), Destination::Image),
++        BLOCKED,
++        "image request without a claim"
++    );
++
++    // The resolver does not claim a URL with a query, and Servo does not create one.
++    let mut url_with_query = claim_blob_url(url.clone(), document.clone());
++    url_with_query.as_mut_url().set_query(Some("query"));
++    assert_eq!(
++        blocked(url_with_query, Destination::None),
++        BLOCKED,
++        "claimed URL with a query"
++    );
++
++    // A response with a URL other than the request's current URL does not get the request's claim.
++    let request = request_from_file_document(claim_blob_url(url, document.clone()), &document);
++    let other_url = ServoUrl::parse(&format!("blob:null/{}", Uuid::new_v4())).unwrap();
++    let response = Response::new(
++        other_url,
++        ResourceFetchTiming::new(ResourceTimingType::Resource),
++    );
++    assert!(methods::should_response_be_blocked_as_mixed_content(
++        &request, &response, false, &registry
++    ));
++}
+diff --git a/components/servo/tests/webview.rs b/components/servo/tests/webview.rs
+index 854d69cf2ba..2a07cc2728a 100644
+--- a/components/servo/tests/webview.rs
++++ b/components/servo/tests/webview.rs
+@@ -10,6 +10,7 @@ use std::collections::HashMap;
+ use std::rc::Rc;
+ use std::sync::atomic::AtomicUsize;
+ use std::sync::{Arc, Mutex};
++use std::time::{Duration, Instant};
+ 
+ use dpi::PhysicalSize;
+ use embedder_traits::{RefreshDriver, UrlRequest};
+@@ -1265,3 +1266,328 @@ fn test_about_memory_page_loads() {
+         }
+     });
+ }
++const OWN_BLOB_URL: &str = "URL.createObjectURL(new Blob(['blob content']))";
++const MIXED_CONTENT_ERROR: &str = "TypeError: Network error: Blocked as mixed content";
++/// The prefix of the console messages that the pages of the `blob` URL tests log. Other console
++/// messages are ignored.
++const LOG_PREFIX: &str = "blob URL test: ";
++
++/// A JavaScript expression that logs the value of the JavaScript expression `message` with
++/// [`LOG_PREFIX`].
++fn log(message: &str) -> String {
++    format!("console.log('{LOG_PREFIX}' + {message})")
++}
++
++fn load_webview(servo_test: &ServoTest, url: Url) -> (WebView, Rc<WebViewDelegateImpl>) {
++    let delegate = Rc::new(WebViewDelegateImpl::default());
++    let webview = WebViewBuilder::new(servo_test.servo(), servo_test.rendering_context.clone())
++        .delegate(delegate.clone())
++        .url(url)
++        .build();
++    (webview, delegate)
++}
++
++/// Waits until the page has logged `count` console messages with [`LOG_PREFIX`] and returns them
++/// without it. Fails if fewer arrive within ten seconds, or more by then.
++fn wait_for_console_messages(
++    servo_test: &ServoTest,
++    delegate: &WebViewDelegateImpl,
++    count: usize,
++) -> Vec<String> {
++    let messages = || -> Vec<String> {
++        delegate
++            .console_messages
++            .borrow()
++            .iter()
++            .filter_map(|(_, message)| message.strip_prefix(LOG_PREFIX))
++            .map(str::to_owned)
++            .collect()
++    };
++    let deadline = Instant::now() + Duration::from_secs(10);
++    servo_test.spin(|| messages().len() < count && Instant::now() < deadline);
++    let messages = messages();
++    assert_eq!(
++        messages.len(),
++        count,
++        "Expected {count} console messages, got: {messages:?}"
++    );
++    messages
++}
++
++/// Runs `script` in the page, which has to log exactly one console message with [`LOG_PREFIX`],
++/// and returns it.
++fn log_in_page(
++    servo_test: &ServoTest,
++    webview: &WebView,
++    delegate: &WebViewDelegateImpl,
++    script: String,
++) -> String {
++    delegate.console_messages.borrow_mut().clear();
++    assert_eq!(
++        evaluate_javascript(servo_test, webview.clone(), script),
++        Ok(JSValue::Undefined)
++    );
++    wait_for_console_messages(servo_test, delegate, 1).remove(0)
++}
++
++/// A script statement that logs the text of the response that the JavaScript expression
++/// `response` resolves to, or the error that it is rejected with.
++fn log_response_text(response: &str) -> String {
++    format!(
++        "{response}.then(response => response.text()).then(text => {}, error => {});",
++        log("text"),
++        log("String(error)")
++    )
++}
++
++/// A script statement that fetches the URL that the JavaScript expression `url` evaluates to, and
++/// logs the response's text or the error that the fetch was rejected with.
++fn fetch_and_log(url: &str) -> String {
++    log_response_text(&format!("fetch({url})"))
++}
++
++/// Fetches the URL that the JavaScript expression `url` evaluates to in the page, and returns the
++/// response's text or the error that the fetch was rejected with.
++fn fetch_in_page(
++    servo_test: &ServoTest,
++    webview: &WebView,
++    delegate: &WebViewDelegateImpl,
++    url: &str,
++) -> String {
++    let script = format!("void {}", fetch_and_log(url));
++    log_in_page(servo_test, webview, delegate, script)
++}
++
++fn create_blob_url_in_page(servo_test: &ServoTest, webview: &WebView) -> String {
++    match evaluate_javascript(servo_test, webview.clone(), OWN_BLOB_URL) {
++        Ok(JSValue::String(url)) => url,
++        result => panic!("Expected a blob URL, got {result:?}"),
++    }
++}
++
++/// A document loaded from a `file` URL has an opaque origin that is treated as potentially
++/// trustworthy, so it prohibits mixed content. The `blob` URLs it creates serialize that origin as
++/// "null" and load, also with a fragment, as a range, from a frame that inherits the document's
++/// origin, and when revoked after `fetch()` or `XMLHttpRequest.open()` claimed them, the latter
++/// before `send()` starts the load. Other spellings of such a URL are blocked, as is a URL revoked
++/// before the request. Another document loaded from a `file` URL has another opaque origin, so the
++/// blob URL store refuses the first document a blob URL that the other document created.
++///
++/// The `http` URL is a control that pins current behaviour: it is blocked, as the specifications
++/// require of a client with a potentially trustworthy origin. Chromium 161 does not block such
++/// requests: from a page loaded from a `file` URL it loaded a CORS `fetch()` and an image over
++/// `http` from the host name example.test, mapped to 127.0.0.1, and blocked that `fetch()` as mixed
++/// content when the same page was served over `https` from 127.0.0.1.
++#[test]
++fn test_file_document_loads_its_own_blob_urls() {
++    let servo_test = ServoTest::new();
++    let directory = tempfile::tempdir().unwrap();
++    let load = |name: &str| {
++        let path = directory.path().join(name);
++        std::fs::write(&path, "<!doctype html>").unwrap();
++        load_webview(&servo_test, Url::from_file_path(&path).unwrap())
++    };
++    let (webview, delegate) = load("first.html");
++    let (other_webview, other_delegate) = load("second.html");
++    let other_blob_url = format!("'{}'", create_blob_url_in_page(&servo_test, &other_webview));
++
++    let fetch = |url: &str| fetch_in_page(&servo_test, &webview, &delegate, url);
++    let run = |script: String| log_in_page(&servo_test, &webview, &delegate, script);
++    let in_frame = format!(
++        "{{ const url = {OWN_BLOB_URL};\
++            const frame = document.createElement('iframe');\
++            frame.srcdoc = `<script>{}</script>`;\
++            document.body.append(frame); }}",
++        fetch_and_log("'${url}'")
++    );
++    let revoked_before_request = format!(
++        "{{ const url = {OWN_BLOB_URL}; URL.revokeObjectURL(url); void {} }}",
++        fetch_and_log("url")
++    );
++    let revoked_after_request = format!(
++        "{{ const url = {OWN_BLOB_URL}; const response = fetch(url); URL.revokeObjectURL(url);\
++            void {} }}",
++        log_response_text("response")
++    );
++    let revoked_between_open_and_send = format!(
++        "{{ const url = {OWN_BLOB_URL}; const xhr = new XMLHttpRequest(); xhr.open('GET', url);\
++            URL.revokeObjectURL(url);\
++            xhr.onload = () => {}; xhr.onerror = () => {}; xhr.send(); }}",
++        log("xhr.responseText"),
++        log("'xhr: error'")
++    );
++    let range = format!(
++        "void fetch({OWN_BLOB_URL}, {{ headers: {{ Range: 'bytes=5-11' }} }})\
++            .then(response => response.text().then(text => {}), error => {});",
++        log("response.status + ' ' + text"),
++        log("String(error)")
++    );
++    let results = [
++        fetch(OWN_BLOB_URL),
++        fetch(&format!("{OWN_BLOB_URL} + '#fragment'")),
++        fetch(&format!("{OWN_BLOB_URL}.replaceAll('-', '')")),
++        fetch(&format!("{OWN_BLOB_URL} + '?query'")),
++        fetch("'http://example.invalid/'"),
++        run(in_frame),
++        run(revoked_before_request),
++        run(revoked_after_request),
++        run(revoked_between_open_and_send),
++        run(range),
++        fetch_in_page(
++            &servo_test,
++            &other_webview,
++            &other_delegate,
++            &other_blob_url,
++        ),
++        fetch(&other_blob_url),
++    ];
++    assert_eq!(
++        results,
++        [
++            "blob content",
++            "blob content",
++            MIXED_CONTENT_ERROR,
++            MIXED_CONTENT_ERROR,
++            MIXED_CONTENT_ERROR,
++            "blob content",
++            MIXED_CONTENT_ERROR,
++            "blob content",
++            "blob content",
++            "206 content",
++            "blob content",
++            "TypeError: Network error: Blob URL store error: InvalidOrigin",
++        ]
++    );
++    assert!(other_blob_url.starts_with("'blob:null/"));
++}
++
++/// Logs "<request>: loaded" or "<request>: error" once for each kind of request, each of which
++/// loads a `blob` URL that the page creates.
++fn blob_url_requests_page() -> String {
++    format!(
++        r#"<!doctype html><script>
++const log = message => {};
++const blobUrl = (content, type) => URL.createObjectURL(new Blob([content], {{ type }}));
++const script = document.createElement('script');
++script.onerror = () => log('script: error');
++script.src = blobUrl("log('script: loaded')", 'text/javascript');
++document.head.append(script);
++import(blobUrl("log('import: loaded')", 'text/javascript'))
++    .catch(() => log('import: error'));
++const worker = new Worker(blobUrl("postMessage('worker: loaded')", 'text/javascript'));
++worker.onmessage = event => log(event.data);
++worker.onerror = () => log('worker: error');
++const xhr = new XMLHttpRequest();
++xhr.open('GET', blobUrl('xhr: loaded', 'text/plain'));
++xhr.onload = () => log(xhr.responseText);
++xhr.onerror = () => log('xhr: error');
++xhr.send();
++const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGA' +
++    'hKmMIQAAAABJRU5ErkJggg==';
++const image = new Image();
++image.onload = () => log('image: loaded');
++image.onerror = () => log('image: error');
++image.src = blobUrl(Uint8Array.from(atob(png), c => c.charCodeAt(0)), 'image/png');
++</script>"#,
++        log("message")
++    )
++}
++
++/// A document loaded from a `file` URL also loads its own `blob` URLs through script elements,
++/// `import()`, workers and `XMLHttpRequest`, whose requests claim the URL. Image elements do not
++/// claim it; the image line only checks that the image still fails to load.
++#[test]
++fn test_file_document_loads_its_own_blob_urls_through_other_requests() {
++    let servo_test = ServoTest::new();
++    let directory = tempfile::tempdir().unwrap();
++    let path = directory.path().join("requests.html");
++    std::fs::write(&path, blob_url_requests_page()).unwrap();
++    let (_webview, delegate) = load_webview(&servo_test, Url::from_file_path(&path).unwrap());
++
++    let mut messages = wait_for_console_messages(&servo_test, &delegate, 5);
++    messages.sort();
++    assert_eq!(
++        messages,
++        [
++            "image: error",
++            "import: loaded",
++            "script: loaded",
++            "worker: loaded",
++            "xhr: loaded",
++        ]
++    );
++}
++
++/// A page from a loopback address is potentially trustworthy, so it prohibits mixed content. A
++/// `blob` URL that names one of the page's blobs under another origin, "null" included, is judged
++/// by that origin, as is the blob URL of an `http` page. Contexts with an opaque origin that is not
++/// potentially trustworthy have their own blob URLs blocked: a sandboxed frame in the page, as the
++/// specifications require, and a worker started from a `data` URL, which Servo lets prohibit mixed
++/// content when a secure context starts it. These two pin current behaviour. Chromium 161 loads
++/// them: in a sandboxed (`allow-scripts`) `srcdoc` frame of a page served over `https` from
++/// 127.0.0.1 it loaded the frame's own blob URLs through `fetch()`, `XMLHttpRequest`, `import()`,
++/// script and image elements and a worker, and a worker that the page started from a `data` URL
++/// fetched its own blob URL.
++#[test]
++fn test_trustworthy_page_judges_blob_urls_by_their_serialized_origin() {
++    let servo_test = ServoTest::new();
++    let handler =
++        move |_: HyperRequest<Incoming>,
++              response: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>| {
++            *response.body_mut() = make_body(b"<!doctype html>".to_vec());
++        };
++    let (server, url) = make_server(handler);
++    let port = url.port().unwrap();
++    replace_host_table(HashMap::from([(
++        "www.example.com".to_owned(),
++        "127.0.0.1".parse().unwrap(),
++    )]));
++
++    let (webview, delegate) = load_webview(&servo_test, url.as_url().clone());
++    let (http_webview, _http_delegate) = load_webview(
++        &servo_test,
++        Url::parse(&format!("http://www.example.com:{port}/")).unwrap(),
++    );
++    let http_blob_url = format!("'{}'", create_blob_url_in_page(&servo_test, &http_webview));
++
++    let own_uuid = format!("{OWN_BLOB_URL}.split('/').pop()");
++    let in_sandboxed_frame = format!(
++        "{{ const frame = document.createElement('iframe');\
++            frame.setAttribute('sandbox', 'allow-scripts');\
++            frame.srcdoc = `<script>{}</script>`;\
++            document.body.append(frame); }}",
++        fetch_and_log(OWN_BLOB_URL)
++    );
++    let in_data_worker = format!(
++        "{{ const source = \"fetch({OWN_BLOB_URL}).then(response => response.text())\
++                .then(text => postMessage(text), error => postMessage(String(error)));\";\
++            const worker = new Worker('data:text/javascript,' + encodeURIComponent(source));\
++            worker.addEventListener('message', event => {});\
++            worker.addEventListener('error', () => {}); }}",
++        log("event.data"),
++        log("'worker start-up failed'")
++    );
++    let fetch = |url: &str| fetch_in_page(&servo_test, &webview, &delegate, url);
++    let run = |script: String| log_in_page(&servo_test, &webview, &delegate, script);
++    let results = [
++        fetch(OWN_BLOB_URL),
++        fetch(&format!("'blob:http://example.org/' + {own_uuid}")),
++        fetch(&format!("'blob:null/' + {own_uuid}")),
++        fetch(&http_blob_url),
++        run(in_sandboxed_frame),
++        run(in_data_worker),
++    ];
++    assert_eq!(
++        results,
++        [
++            "blob content",
++            MIXED_CONTENT_ERROR,
++            MIXED_CONTENT_ERROR,
++            MIXED_CONTENT_ERROR,
++            MIXED_CONTENT_ERROR,
++            MIXED_CONTENT_ERROR,
++        ]
++    );
++    assert!(http_blob_url.starts_with("'blob:http://www.example.com:"));
++    let _ = server.close();
++}

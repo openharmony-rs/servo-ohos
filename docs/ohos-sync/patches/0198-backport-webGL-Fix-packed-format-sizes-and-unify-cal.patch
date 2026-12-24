@@ -1,0 +1,247 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Euclid Ye <yezhizhenjiakang@gmail.com>
+Date: Sun, 20 Dec 2026 09:58:26 +0000
+Subject: [PATCH] backport: webGL: Fix packed format sizes and unify
+ calculation (#50985)
+
+When calculating "bytes per pixel", there was some special handling for
+certain data format, but we didn't do them for `dom/webgl`, but only for
+`webgl_thread`.
+```rust
+match data_type {
+            TexDataType::Float32UnsignedInt248Rev => 8,
+            _ if data_type.components_per_element() > 1 => data_type.element_size() as usize,
+            _ => (format.components() * data_type.element_size()) as usize,
+        }
+```
+So we first move calculation to shared crate.
+
+-------
+Then, we fix metadata for two formats, so that we can use a uniform
+formula without special casing:
+`self.element_size() * format.components() /
+self.components_per_element()`
+
+| Format | Type | Changed metadata | Old | New | Bytes/pixel |
+|---|---|---|---:|---:|---:|
+| `RGB` | `UNSIGNED_INT_5_9_9_9_REV` | `components_per_element` | 4 | 3
+| 3 -> 4 |
+| `DEPTH_STENCIL` | `FLOAT_32_UNSIGNED_INT_24_8_REV` | `element_size` |
+4 | 8 | 4 -> 8 |
+
+Testing: The existing tests `test_tex_bytes_per_pixel` now covers this,
+since it uses the shared helper.
+
+---------
+
+Signed-off-by: Euclid Ye <yezhizhenjiakang@gmail.com>
+
+Fork note: upstream cb14bb0a343, which landed on upstream main after the
+0.8.0 release branch diverged from it (not in 0.8.0 or 0.9.0). Taken
+because the backport of #50241 accepts texSubImage2D(DEPTH_STENCIL,
+FLOAT_32_UNSIGNED_INT_24_8_REV) with client data, which the base rejected
+with INVALID_ENUM, and the size check counted 4 bytes per pixel instead
+of 8, so a buffer of half the needed size reached the driver. The
+metadata fix and the shared bytes_per_pixel helper are upstream's, and
+the older flip_pixels_y of this branch gets upstream's change to use it.
+Upstream also changes tex_bytes_per_pixel and zero_initialize_texture,
+which #49436 (not on this branch) added; those hunks are left out.
+test_tex_bytes_per_pixel, which the message above names, comes from
+#49436 too: its upstream form after this change, test_bytes_per_pixel, is
+added to the tests module of webgl_thread.rs instead. Upstream's last
+hunk changes test_sized_internal_formats_resolution, another test from
+#49436, and is left out as well.
+Drop this patch at the first sync onto a release that contains #50985.
+
+Validation: release build with the QuickJS engine; `cargo nextest run --cargo-profile release -p servo-webgl` with the QuickJS cargo config passes test_bytes_per_pixel; at the tip of this series texSubImage2D(DEPTH_STENCIL, FLOAT_32_UNSIGNED_INT_24_8_REV) of a 2x2 region with a 4-element Float32Array fails with INVALID_OPERATION (accepted without this patch; INVALID_ENUM on the base), and texImage2D with the same data, which the base accepted, now fails too; the series' WPT run is described in its first patch.
+AI-assisted: Yes (agent session; backported by the agent, which left out the hunks on code this branch lacks and moved the test)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ .../dom/webgl/webgl2renderingcontext.rs       |  6 +-
+ .../script/dom/webgl/webglrenderingcontext.rs |  7 +-
+ components/shared/canvas/webgl.rs             |  9 ++-
+ components/webgl/webgl_thread.rs              | 74 ++++++++++++++++++-
+ 4 files changed, 82 insertions(+), 14 deletions(-)
+
+diff --git a/components/script/dom/webgl/webgl2renderingcontext.rs b/components/script/dom/webgl/webgl2renderingcontext.rs
+index 1864cbc24a6..d50ffb280eb 100644
+--- a/components/script/dom/webgl/webgl2renderingcontext.rs
++++ b/components/script/dom/webgl/webgl2renderingcontext.rs
+@@ -22,7 +22,7 @@ use servo_canvas_traits::webgl::WebGLError::*;
+ use servo_canvas_traits::webgl::{
+     AlphaTreatment, GLContextAttributes, InternalFormatParameter, TexComponentType, TexDataType,
+     TexFormat, WebGLCommand, WebGLContextId, WebGLResult, WebGLVersion, YAxisTreatment,
+-    webgl_channel,
++    bytes_per_pixel, webgl_channel,
+ };
+ use servo_config::pref;
+ use url::Host;
+@@ -68,8 +68,8 @@ use crate::dom::webgl::webglprogram::WebGLProgram;
+ use crate::dom::webgl::webglquery::WebGLQuery;
+ use crate::dom::webgl::webglrenderbuffer::{WebGLRenderbuffer, renderbuffer_format};
+ use crate::dom::webgl::webglrenderingcontext::{
+-    Operation, TexPixels, TexSource, VertexAttrib, WebGLRenderingContext, bytes_per_pixel,
+-    uniform_get, uniform_typed,
++    Operation, TexPixels, TexSource, VertexAttrib, WebGLRenderingContext, uniform_get,
++    uniform_typed,
+ };
+ use crate::dom::webgl::webglsampler::{WebGLSampler, WebGLSamplerValue};
+ use crate::dom::webgl::webglshader::WebGLShader;
+diff --git a/components/script/dom/webgl/webglrenderingcontext.rs b/components/script/dom/webgl/webglrenderingcontext.rs
+index 5b2e607f5ac..e653e242548 100644
+--- a/components/script/dom/webgl/webglrenderingcontext.rs
++++ b/components/script/dom/webgl/webglrenderingcontext.rs
+@@ -32,7 +32,7 @@ use servo_canvas_traits::webgl::{
+     SizedDataType, TexComponentType, TexDataType, TexFormat, TexParameter, WebGLCommand,
+     WebGLCommandBacktrace, WebGLContextId, WebGLError, WebGLFramebufferBindingRequest, WebGLMsg,
+     WebGLMsgSender, WebGLProgramId, WebGLResult, WebGLSLVersion, WebGLVersion, YAxisTreatment,
+-    webgl_channel,
++    bytes_per_pixel, webgl_channel,
+ };
+ use servo_config::pref;
+ use webrender_api::ImageKey;
+@@ -5545,11 +5545,6 @@ fn array_buffer_type_to_sized_type(type_: Type) -> Option<SizedDataType> {
+     }
+ }
+ 
+-/// The bytes one pixel of `format` and `data_type` takes in client memory.
+-pub(crate) fn bytes_per_pixel(format: TexFormat, data_type: TexDataType) -> u32 {
+-    data_type.element_size() * format.components() / data_type.components_per_element()
+-}
+-
+ /// Checks that `copyTexImage2D` may fill a texture of `destination` format from a color buffer
+ /// of `source` format (OpenGL ES 3.0.6 section 3.8.5); `InvalidOperation` otherwise. Returns the
+ /// type whose table 3.12 row is the new image's effective format, `None` for a sized destination.
+diff --git a/components/shared/canvas/webgl.rs b/components/shared/canvas/webgl.rs
+index fe02b92b5e9..d06bc67c3e2 100644
+--- a/components/shared/canvas/webgl.rs
++++ b/components/shared/canvas/webgl.rs
+@@ -1643,7 +1643,7 @@ impl TexDataType {
+             TexDataType::UnsignedInt248 => 4,
+             TexDataType::Float => 4,
+             TexDataType::HalfFloat => 2,
+-            TexDataType::Float32UnsignedInt248Rev => 4,
++            TexDataType::Float32UnsignedInt248Rev => 8,
+         }
+     }
+ 
+@@ -1662,7 +1662,7 @@ impl TexDataType {
+             TexDataType::UnsignedInt => 1,
+             TexDataType::UnsignedInt10f11f11fRev => 3,
+             TexDataType::UnsignedInt2101010Rev => 4,
+-            TexDataType::UnsignedInt5999Rev => 4,
++            TexDataType::UnsignedInt5999Rev => 3,
+             TexDataType::UnsignedInt248 => 2,
+             TexDataType::Float => 1,
+             TexDataType::HalfFloat => 1,
+@@ -1683,6 +1683,11 @@ impl TexDataType {
+     }
+ }
+ 
++/// Returns the bytes one pixel of `format` and `data_type` takes in client memory.
++pub fn bytes_per_pixel(format: TexFormat, data_type: TexDataType) -> u32 {
++    data_type.element_size() * format.components() / data_type.components_per_element()
++}
++
+ #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, MallocSizeOf, PartialEq, Serialize)]
+ pub enum AlphaTreatment {
+     Premultiply,
+diff --git a/components/webgl/webgl_thread.rs b/components/webgl/webgl_thread.rs
+index 59edf1a2438..5f494fb6918 100644
+--- a/components/webgl/webgl_thread.rs
++++ b/components/webgl/webgl_thread.rs
+@@ -44,7 +44,7 @@ use servo_canvas_traits::webgl::{
+     WebGLCreateContextResult, WebGLFramebufferBindingRequest, WebGLFramebufferId, WebGLMsg,
+     WebGLMsgSender, WebGLProgramId, WebGLQueryId, WebGLRenderbufferId, WebGLSLVersion,
+     WebGLSamplerId, WebGLShaderId, WebGLSyncId, WebGLTextureId, WebGLVersion, WebGLVertexArrayId,
+-    YAxisTreatment,
++    YAxisTreatment, bytes_per_pixel,
+ };
+ use surfman::chains::{PreserveBuffer, SwapChains, SwapChainsAPI};
+ use surfman::{
+@@ -3372,8 +3372,7 @@ fn flip_pixels_y(
+     unpacking_alignment: usize,
+     pixels: Vec<u8>,
+ ) -> Vec<u8> {
+-    let cpp = (data_type.element_size() * format.components() / data_type.components_per_element())
+-        as usize;
++    let cpp = bytes_per_pixel(format, data_type) as usize;
+ 
+     let stride = (width * cpp + unpacking_alignment - 1) & !(unpacking_alignment - 1);
+ 
+@@ -3553,6 +3552,75 @@ mod tests {
+ 
+     use super::*;
+ 
++    #[test]
++    fn test_bytes_per_pixel() {
++        // Standard uncompressed formats
++        assert_eq!(
++            bytes_per_pixel(TexFormat::RGBA, TexDataType::UnsignedByte),
++            4
++        );
++        assert_eq!(
++            bytes_per_pixel(TexFormat::RGB, TexDataType::UnsignedByte),
++            3
++        );
++        assert_eq!(bytes_per_pixel(TexFormat::RG, TexDataType::UnsignedByte), 2);
++        assert_eq!(
++            bytes_per_pixel(TexFormat::Red, TexDataType::UnsignedByte),
++            1
++        );
++        assert_eq!(bytes_per_pixel(TexFormat::RGBA, TexDataType::Float), 16);
++        assert_eq!(bytes_per_pixel(TexFormat::RGBA, TexDataType::HalfFloat), 8);
++        assert_eq!(
++            bytes_per_pixel(TexFormat::DepthComponent, TexDataType::UnsignedShort),
++            2
++        );
++        assert_eq!(
++            bytes_per_pixel(TexFormat::DepthComponent, TexDataType::UnsignedInt),
++            4
++        );
++        assert_eq!(
++            bytes_per_pixel(TexFormat::DepthComponent, TexDataType::Float),
++            4
++        );
++
++        // Packed types
++        assert_eq!(
++            bytes_per_pixel(TexFormat::RGB, TexDataType::UnsignedShort565),
++            2
++        );
++        assert_eq!(
++            bytes_per_pixel(TexFormat::RGBA, TexDataType::UnsignedShort4444),
++            2
++        );
++        assert_eq!(
++            bytes_per_pixel(TexFormat::RGBA, TexDataType::UnsignedShort5551),
++            2
++        );
++        assert_eq!(
++            bytes_per_pixel(TexFormat::RGB, TexDataType::UnsignedInt10f11f11fRev),
++            4
++        );
++        assert_eq!(
++            bytes_per_pixel(TexFormat::RGBA, TexDataType::UnsignedInt2101010Rev),
++            4
++        );
++        assert_eq!(
++            bytes_per_pixel(TexFormat::RGB, TexDataType::UnsignedInt5999Rev),
++            4
++        );
++        assert_eq!(
++            bytes_per_pixel(TexFormat::DepthStencil, TexDataType::UnsignedInt248),
++            4
++        );
++        assert_eq!(
++            bytes_per_pixel(
++                TexFormat::DepthStencil,
++                TexDataType::Float32UnsignedInt248Rev
++            ),
++            8
++        );
++    }
++
+     #[test]
+     fn test_image_to_tex_image_data_float_range() {
+         let formats = [

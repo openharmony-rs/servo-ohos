@@ -1,0 +1,152 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Maxim Gorin <code@mxmgorin.dev>
+Date: Thu, 17 Dec 2026 14:26:16 +0000
+Subject: [PATCH] backport: webgl: Pack DOM sources for UNSIGNED_INT_*_REV
+ types (#50712)
+
+This makes `texImage2D` and `texImage3D` upload DOM sources as
+`UNSIGNED_INT_2_10_10_10_REV` and `UNSIGNED_INT_10F_11F_11F_REV`.
+
+Testing: 3 tests that previously hit `unreachable!` no longer crash; 1
+of them still fails because of an unrelated issue.
+Fixes #42368
+
+Signed-off-by: Maxim Gorin <code@mxmgorin.dev>
+
+Fork note: upstream a2e35b24660, which landed on upstream main after the
+0.8.0 release branch diverged from it (not in 0.8.0 or 0.9.0). Taken
+with the backports of #50490, #50581, #50590 and #50654 before it: WebGL 2
+accepts RGB10_A2 with RGBA/UNSIGNED_INT_2_10_10_10_REV and
+R11F_G11F_B10F with RGB/UNSIGNED_INT_10F_11F_11F_REV for DOM sources in
+texImage2D and texSubImage2D, and the WebGL thread had no conversion for
+them and panicked (unreachable!), on the base as well. On this branch
+image_to_tex_image_data takes and returns a Vec instead of the Cow that
+#50875 (not on this branch) introduced, so the two new arms convert the
+pixels in place without to_mut(), and the unit test passes the Vec
+directly; it is added at the end of the tests module of webgl_thread.rs.
+The rest of the code is upstream's. Upstream deletes the expectation
+files of the two tex-2d tests, which pass there; here they get
+`expected: ERROR` like the other tex-2d tests in
+conformance2/textures/image (see the backport of #50490): they no longer
+crash, every subtest they run passes, and they stop with a TypeError at
+their first texSubImage2D call with a width, a height and a
+TexImageSource (#50280, not on this branch). The tex-image-10bpc.html
+expectation is upstream's.
+Drop this patch at the first sync onto a release that contains #50712.
+
+Validation: release build with the QuickJS engine; `cargo nextest run --cargo-profile release -p servo-webgl` with the QuickJS cargo config passes test_image_to_tex_image_data_packed_rev; a page that uploads ImageData (200, 100, 50, 255) with texImage2D and texSubImage2D into RGB10_A2 and R11F_G11F_B10F images with these types, one servoshell per case, panicked the WebGL thread in all four cases without this patch and on the base, and at the tip of this series reads back 200, 100, 50, 255 and 0.781, 0.391, 0.195; the two tex-2d tests end with ERROR instead of CRASH with all 16 subtests passing each, and tex-image-10bpc.html completes with only #1 failing; the series' WPT run is described in its first patch.
+AI-assisted: Yes (agent session; backported by the agent, which adapted the conversion to the Vec form and replaced the deleted expectation files)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ components/webgl/webgl_thread.rs              | 54 +++++++++++++++++++
+ ...-rgb-unsigned_int_10f_11f_11f_rev.html.ini |  4 +-
+ ...-rgba-unsigned_int_2_10_10_10_rev.html.ini |  4 +-
+ .../textures/misc/tex-image-10bpc.html.ini    |  3 +-
+ 4 files changed, 58 insertions(+), 7 deletions(-)
+
+diff --git a/components/webgl/webgl_thread.rs b/components/webgl/webgl_thread.rs
+index 44c70fd5f59..59edf1a2438 100644
+--- a/components/webgl/webgl_thread.rs
++++ b/components/webgl/webgl_thread.rs
+@@ -3135,6 +3135,26 @@ fn image_to_tex_image_data(
+             pixels.truncate(pixel_count * 2);
+             pixels
+         },
++        // The packed `_REV` types hold the first component in the lowest bits.
++        (TexFormat::RGBA, TexDataType::UnsignedInt2101010Rev) => {
++            for rgba8 in pixels.chunks_mut(4) {
++                let p = rescale_unorm8(rgba8[0], 10) |
++                    (rescale_unorm8(rgba8[1], 10) << 10) |
++                    (rescale_unorm8(rgba8[2], 10) << 20) |
++                    (rescale_unorm8(rgba8[3], 2) << 30);
++                NativeEndian::write_u32(rgba8, p);
++            }
++            pixels
++        },
++        (TexFormat::RGB, TexDataType::UnsignedInt10f11f11fRev) => {
++            for rgba8 in pixels.chunks_mut(4) {
++                let p = unorm8_to_ufloat_bits(rgba8[0], 6) |
++                    (unorm8_to_ufloat_bits(rgba8[1], 6) << 11) |
++                    (unorm8_to_ufloat_bits(rgba8[2], 5) << 22);
++                NativeEndian::write_u32(rgba8, p);
++            }
++            pixels
++        },
+         (TexFormat::RGBA, TexDataType::Float) => {
+             let mut rgbaf32 = Vec::<u8>::with_capacity(pixel_count * 16);
+             for rgba8 in pixels.chunks(4) {
+@@ -3290,6 +3310,20 @@ fn unorm8_to_float(value: u8) -> f32 {
+     value as f32 / u8::MAX as f32
+ }
+ 
++/// Rescales an 8-bit normalized value to `bits` bits, rounded to nearest.
++fn rescale_unorm8(value: u8, bits: u32) -> u32 {
++    let max = u8::MAX as u32;
++    (value as u32 * ((1 << bits) - 1) + max / 2) / max
++}
++
++/// Encodes an 8-bit normalized value as an unsigned float with the half-float exponent and
++/// `mantissa_bits` mantissa bits, rounded to nearest.
++fn unorm8_to_ufloat_bits(value: u8, mantissa_bits: u32) -> u32 {
++    let half = f16::from_f32(unorm8_to_float(value)).to_bits() as u32;
++    let dropped_bits = f16::MANTISSA_DIGITS - 1 - mantissa_bits;
++    (half + (1 << (dropped_bits - 1))) >> dropped_bits
++}
++
+ fn premultiply_inplace(format: TexFormat, data_type: TexDataType, pixels: &mut [u8]) {
+     match (format, data_type) {
+         (TexFormat::RGBA, TexDataType::UnsignedByte) => {
+@@ -3553,4 +3587,24 @@ mod tests {
+             );
+         }
+     }
++
++    #[test]
++    fn test_image_to_tex_image_data_packed_rev() {
++        let rgba8 = vec![255, 0, 128, 255];
++        let packed = |format, data_type| {
++            let bytes =
++                image_to_tex_image_data(PixelFormat::RGBA8, format, data_type, rgba8.clone());
++            NativeEndian::read_u32(&bytes)
++        };
++
++        assert_eq!(
++            packed(TexFormat::RGBA, TexDataType::UnsignedInt2101010Rev),
++            1023 | (514 << 20) | (3 << 30)
++        );
++        // 255 and 128 encode as 1.0 and 0.5: exponent 15 and 14, mantissa 0.
++        assert_eq!(
++            packed(TexFormat::RGB, TexDataType::UnsignedInt10f11f11fRev),
++            (15 << 6) | ((14 << 5) << 22)
++        );
++    }
+ }
+diff --git a/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-r11f_g11f_b10f-rgb-unsigned_int_10f_11f_11f_rev.html.ini b/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-r11f_g11f_b10f-rgb-unsigned_int_10f_11f_11f_rev.html.ini
+index 2b7f1935e4a..f71d4d84f86 100644
+--- a/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-r11f_g11f_b10f-rgb-unsigned_int_10f_11f_11f_rev.html.ini
++++ b/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-r11f_g11f_b10f-rgb-unsigned_int_10f_11f_11f_rev.html.ini
+@@ -1,4 +1,2 @@
+ [tex-2d-r11f_g11f_b10f-rgb-unsigned_int_10f_11f_11f_rev.html]
+-  expected:
+-    if os == "linux": CRASH
+-    if os == "mac": CRASH
++  expected: ERROR
+diff --git a/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rgb10_a2-rgba-unsigned_int_2_10_10_10_rev.html.ini b/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rgb10_a2-rgba-unsigned_int_2_10_10_10_rev.html.ini
+index 1fb4147d3e6..e5575b1a750 100644
+--- a/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rgb10_a2-rgba-unsigned_int_2_10_10_10_rev.html.ini
++++ b/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rgb10_a2-rgba-unsigned_int_2_10_10_10_rev.html.ini
+@@ -1,4 +1,2 @@
+ [tex-2d-rgb10_a2-rgba-unsigned_int_2_10_10_10_rev.html]
+-  expected:
+-    if os == "linux": CRASH
+-    if os == "mac": CRASH
++  expected: ERROR
+diff --git a/tests/wpt/webgl/meta/conformance2/textures/misc/tex-image-10bpc.html.ini b/tests/wpt/webgl/meta/conformance2/textures/misc/tex-image-10bpc.html.ini
+index fb24ac042ad..3ddfa428f4a 100644
+--- a/tests/wpt/webgl/meta/conformance2/textures/misc/tex-image-10bpc.html.ini
++++ b/tests/wpt/webgl/meta/conformance2/textures/misc/tex-image-10bpc.html.ini
+@@ -1,2 +1,3 @@
+ [tex-image-10bpc.html]
+-  expected: CRASH
++  [WebGL test #1]
++    expected: FAIL

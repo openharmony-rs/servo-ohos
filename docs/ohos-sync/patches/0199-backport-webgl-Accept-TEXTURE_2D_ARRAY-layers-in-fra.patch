@@ -1,0 +1,531 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Maxim Gorin <code@mxmgorin.dev>
+Date: Fri, 13 Nov 2026 21:53:35 +0000
+Subject: [PATCH] backport: webgl: Accept TEXTURE_2D_ARRAY layers in
+ framebufferTextureLayer (#49902)
+
+This makes `framebufferTextureLayer` accept `TEXTURE_2D_ARRAY` layers,
+including the last valid mipmap level and layer, and update the
+framebuffer status after attaching a layer, as required by the [OpenGL
+ES 3.0
+spec](https://registry.khronos.org/OpenGL/specs/es/3.0/es_spec_3.0.pdf#page=221)
+(4.4.2.4). Previously, it checked for `TEXTURE_2D` instead, causing
+array layers to be rejected with `INVALID_OPERATION`. It also failed to
+update the framebuffer status after attaching a layer.
+
+`checkFramebufferStatus` now returns `FRAMEBUFFER_UNSUPPORTED` for
+[mismatched depth and stencil
+images](https://registry.khronos.org/webgl/specs/latest/2.0/#FBO_ATTACHMENTS)
+and [shared color attachment
+images](https://registry.khronos.org/webgl/specs/latest/2.0/#FRAMEBUFFER_COLOR_ATTACHMENTS).
+
+`framebufferTextureLayer` now also generates `INVALID_OPERATION` on an
+[opaque WebXR
+framebuffer](https://immersive-web.github.io/webxr/#opaque-framebuffer),
+like `framebufferTexture2D`.
+
+Testing: More conformance tests now pass.
+Part of #37738.
+
+Signed-off-by: Maxim Gorin <code@mxmgorin.dev>
+
+Fork note: upstream 23b0581548c, which landed on upstream main after the
+0.8.0 release branch diverged from it (not in 0.8.0; 0.9.0 has it). The
+code is upstream's, unchanged. framebufferTextureLayer did not clear the
+recorded attachment when a layer was detached, accepted TEXTURE_2D
+textures instead of TEXTURE_2D_ARRAY ones and did not update the
+framebuffer status, and one image attached at two color attachment
+points was reported complete. The fork patches at the end of this series
+compute framebuffer statuses from the recorded attachments again when an
+extension is enabled and make more float formats color-renderable, so
+they rely on this patch. The expectation changes are upstream's, plus
+one: copy-texture-image-webgl-specific.html.ini loses #2 to #4. With the
+status updated after framebufferTextureLayer, the test's first
+framebuffer is complete, so the test now reaches copyTexSubImage3D, which
+Servo does not expose (it is commented out in
+WebGL2RenderingContext.webidl), and stops there with "not a function":
+its three completeness failures are gone and its failed
+successfullyParsed check moves from #4 to #1. Less of the test runs; no
+copy succeeds that failed before. Upstream's WPT sync #49945, two days
+after #49902, made the same change to that file.
+Drop this patch at the first sync onto a release that contains #49902.
+
+Validation: the code is the same as upstream's (`git show` of both, compared with `git patch-id`). Release build with the QuickJS engine on a desktop GL host; over the 23 WebGL 2 conformance test files that contain framebufferTextureLayer (context/methods-2.html only checks that the method exists), this patch against its parent: framebuffer-texture-layer #3, #5, #6 and #10 to #18, blitframebuffer-test #9, framebuffer-unsupported #4 and #7 to #10, tex-unpack-params #13 to #16, 16 subtests of framebuffer-mismatched-attachment-targets and 30 of framebuffer-render-to-layer change from FAIL to PASS, which are the entries upstream removes; these last two tests run 18 and 360 more subtests, which pass, and after the renumbering framebuffer-render-to-layer #534 and #541 fail, as upstream expects; copy-texture-image-webgl-specific changes as described above. With this patch all 23 files match their expectations. The series' WPT run is described in the backport of #49404.
+AI-assisted: Yes (agent session; backported by the agent, which added one expectation change)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ .../script/dom/webgl/webglframebuffer.rs      | 93 ++++++++++++++++---
+ .../framebuffer-texture-layer.html.ini        | 36 -------
+ .../rendering/blitframebuffer-test.html.ini   |  3 -
+ ...fer-mismatched-attachment-targets.html.ini | 48 ----------
+ .../framebuffer-render-to-layer.html.ini      | 88 +-----------------
+ .../framebuffer-unsupported.html.ini          | 15 ---
+ ...copy-texture-image-webgl-specific.html.ini |  9 --
+ .../textures/misc/tex-unpack-params.html.ini  | 12 ---
+ 8 files changed, 80 insertions(+), 224 deletions(-)
+ delete mode 100644 tests/wpt/webgl/meta/conformance2/renderbuffers/framebuffer-texture-layer.html.ini
+ delete mode 100644 tests/wpt/webgl/meta/conformance2/rendering/framebuffer-mismatched-attachment-targets.html.ini
+ delete mode 100644 tests/wpt/webgl/meta/conformance2/rendering/framebuffer-unsupported.html.ini
+
+diff --git a/components/script/dom/webgl/webglframebuffer.rs b/components/script/dom/webgl/webglframebuffer.rs
+index 4a68c26904d..2b0d7e912ad 100644
+--- a/components/script/dom/webgl/webglframebuffer.rs
++++ b/components/script/dom/webgl/webglframebuffer.rs
+@@ -44,6 +44,10 @@ enum WebGLFramebufferAttachment {
+     Texture {
+         texture: Dom<WebGLTexture>,
+         level: i32,
++        /// Cube face or texture target, so faces count as distinct images.
++        target: u32,
++        /// Array or 3D slice; `None` for a 2D or cube face image.
++        layer: Option<i32>,
+     },
+ }
+ 
+@@ -62,6 +66,31 @@ impl WebGLFramebufferAttachment {
+         }
+     }
+ 
++    /// Whether both hold one image: a renderbuffer, or one level, face and layer of a texture.
++    fn is_same_image(&self, other: &Self) -> bool {
++        use WebGLFramebufferAttachment::{Renderbuffer, Texture};
++        match (self, other) {
++            (Renderbuffer(a), Renderbuffer(b)) => a.id() == b.id(),
++            (
++                Texture {
++                    texture: a,
++                    level: level_a,
++                    target: target_a,
++                    layer: layer_a,
++                },
++                Texture {
++                    texture: b,
++                    level: level_b,
++                    target: target_b,
++                    layer: layer_b,
++                },
++            ) => {
++                a.id() == b.id() && level_a == level_b && target_a == target_b && layer_a == layer_b
++            },
++            _ => false,
++        }
++    }
++
+     fn root(&self) -> WebGLFramebufferAttachmentRoot {
+         match self {
+             WebGLFramebufferAttachment::Renderbuffer(rb) => {
+@@ -316,6 +345,7 @@ impl WebGLFramebuffer {
+             Some(WebGLFramebufferAttachment::Texture {
+                 texture: att_tex,
+                 level,
++                ..
+             }) => match att_tex.image_info_at_face(0, *level as u32) {
+                 Some(info) => (
+                     Some(info.internal_format().as_gl_constant()),
+@@ -345,6 +375,23 @@ impl WebGLFramebuffer {
+         Ok(())
+     }
+ 
++    /// Whether one image sits behind two color attachment points, which WebGL 2 reports as
++    /// `FRAMEBUFFER_UNSUPPORTED`.
++    fn has_shared_color_image(&self) -> bool {
++        self.colors.iter().enumerate().any(|(i, slot)| {
++            let slot = slot.borrow();
++            let Some(att) = slot.as_ref() else {
++                return false;
++            };
++            self.colors[..i].iter().any(|earlier| {
++                earlier
++                    .borrow()
++                    .as_ref()
++                    .is_some_and(|earlier| earlier.is_same_image(att))
++            })
++        })
++    }
++
+     pub(crate) fn update_status(&self) {
+         let z = self.depth.borrow();
+         let s = self.stencil.borrow();
+@@ -377,14 +424,11 @@ impl WebGLFramebuffer {
+             // DEPTH_STENCIL_ATTACHMENT generates an INVALID_OPERATION error.
+             // -- WebGL 2.0 spec, 4.1.5 Framebuffer Object Attachments
+             WebGLVersion::WebGL2 => {
+-                use WebGLFramebufferAttachment::{Renderbuffer, Texture};
+-                match (&*z, &*s) {
+-                    (Some(Renderbuffer(a)), Some(Renderbuffer(b))) => a.id() == b.id(),
+-                    (Some(Texture { texture: a, .. }), Some(Texture { texture: b, .. })) => {
+-                        a.id() == b.id()
+-                    },
+-                    _ => !has_z || !has_s,
+-                }
++                let depth_stencil_match = match (&*z, &*s) {
++                    (Some(z), Some(s)) => z.is_same_image(s),
++                    _ => true,
++                };
++                depth_stencil_match && !self.has_shared_color_image()
+             },
+         };
+         if !is_supported {
+@@ -737,7 +781,9 @@ impl WebGLFramebuffer {
+                         Some(rb.id()),
+                     ));
+                 },
+-                WebGLFramebufferAttachment::Texture { ref texture, level } => {
++                WebGLFramebufferAttachment::Texture {
++                    ref texture, level, ..
++                } => {
+                     texture.attach_to_framebuffer(self);
+                     webgl_object.send_command(WebGLCommand::FramebufferTexture2D(
+                         self.target.get().unwrap(),
+@@ -782,7 +828,7 @@ impl WebGLFramebuffer {
+             WebGLFramebufferAttachment::Renderbuffer(rb) => {
+                 TexFormat::from_gl_constant(rb.internal_format())
+             },
+-            WebGLFramebufferAttachment::Texture { texture, level } => {
++            WebGLFramebufferAttachment::Texture { texture, level, .. } => {
+                 let info = texture.image_info_at_face(0, *level as u32)?;
+                 Some(match info.data_type() {
+                     Some(data_type) => info.internal_format().effective_internal_format(data_type),
+@@ -866,6 +912,8 @@ impl WebGLFramebuffer {
+                 *binding.borrow_mut() = Some(WebGLFramebufferAttachment::Texture {
+                     texture: Dom::from_ref(texture),
+                     level,
++                    target: textarget,
++                    layer: None,
+                 });
+                 self.mirror_alias(binding, attachment);
+                 texture.attach_to_framebuffer(self);
+@@ -901,6 +949,10 @@ impl WebGLFramebuffer {
+         level: i32,
+         layer: i32,
+     ) -> WebGLResult<()> {
++        // Opaque framebuffers cannot have their attachments changed
++        // https://immersive-web.github.io/webxr/#opaque-framebuffer
++        self.validate_transparent()?;
++
+         let binding = self
+             .attachment_binding(attachment)
+             .ok_or(WebGLError::InvalidEnum)?;
+@@ -911,28 +963,32 @@ impl WebGLFramebuffer {
+ 
+         let tex_id = match texture {
+             Some(texture) => {
+-                let (max_level, max_layer) = match texture.target() {
+-                    Some(constants::TEXTURE_3D) => (
++                let (target, max_level, max_layer) = match texture.target() {
++                    Some(target @ constants::TEXTURE_3D) => (
++                        target,
+                         context.limits().max_3d_texture_size.ilog2(),
+                         context.limits().max_3d_texture_size - 1,
+                     ),
+-                    Some(constants::TEXTURE_2D) => (
++                    Some(target @ constants::TEXTURE_2D_ARRAY) => (
++                        target,
+                         context.limits().max_tex_size.ilog2(),
+                         context.limits().max_array_texture_layers - 1,
+                     ),
+                     _ => return Err(WebGLError::InvalidOperation),
+                 };
+ 
+-                if level < 0 || level as u32 >= max_level {
++                if level < 0 || level as u32 > max_level {
+                     return Err(WebGLError::InvalidValue);
+                 }
+-                if layer < 0 || layer as u32 >= max_layer {
++                if layer < 0 || layer as u32 > max_layer {
+                     return Err(WebGLError::InvalidValue);
+                 }
+ 
+                 *binding.borrow_mut() = Some(WebGLFramebufferAttachment::Texture {
+                     texture: Dom::from_ref(texture),
+                     level,
++                    target,
++                    layer: Some(layer),
+                 });
+                 self.mirror_alias(binding, attachment);
+                 texture.attach_to_framebuffer(self);
+@@ -949,6 +1005,13 @@ impl WebGLFramebuffer {
+             level,
+             layer,
+         ));
++
++        if texture.is_none() {
++            self.detach_binding(binding, attachment)?;
++        }
++
++        self.update_status();
++        self.is_initialized.set(false);
+         Ok(())
+     }
+ 
+diff --git a/tests/wpt/webgl/meta/conformance2/renderbuffers/framebuffer-texture-layer.html.ini b/tests/wpt/webgl/meta/conformance2/renderbuffers/framebuffer-texture-layer.html.ini
+deleted file mode 100644
+index c43b35cb201..00000000000
+--- a/tests/wpt/webgl/meta/conformance2/renderbuffers/framebuffer-texture-layer.html.ini
++++ /dev/null
+@@ -1,36 +0,0 @@
+-[framebuffer-texture-layer.html]
+-  [WebGL test #3]
+-    expected: FAIL
+-
+-  [WebGL test #5]
+-    expected: FAIL
+-
+-  [WebGL test #6]
+-    expected: FAIL
+-
+-  [WebGL test #10]
+-    expected: FAIL
+-
+-  [WebGL test #11]
+-    expected: FAIL
+-
+-  [WebGL test #12]
+-    expected: FAIL
+-
+-  [WebGL test #13]
+-    expected: FAIL
+-
+-  [WebGL test #14]
+-    expected: FAIL
+-
+-  [WebGL test #15]
+-    expected: FAIL
+-
+-  [WebGL test #16]
+-    expected: FAIL
+-
+-  [WebGL test #17]
+-    expected: FAIL
+-
+-  [WebGL test #18]
+-    expected: FAIL
+diff --git a/tests/wpt/webgl/meta/conformance2/rendering/blitframebuffer-test.html.ini b/tests/wpt/webgl/meta/conformance2/rendering/blitframebuffer-test.html.ini
+index c67f52b1b69..a7507e2deef 100644
+--- a/tests/wpt/webgl/meta/conformance2/rendering/blitframebuffer-test.html.ini
++++ b/tests/wpt/webgl/meta/conformance2/rendering/blitframebuffer-test.html.ini
+@@ -17,9 +17,6 @@
+   [WebGL test #6]
+     expected: FAIL
+ 
+-  [WebGL test #9]
+-    expected: FAIL
+-
+   [WebGL test #11]
+     expected: FAIL
+ 
+diff --git a/tests/wpt/webgl/meta/conformance2/rendering/framebuffer-mismatched-attachment-targets.html.ini b/tests/wpt/webgl/meta/conformance2/rendering/framebuffer-mismatched-attachment-targets.html.ini
+deleted file mode 100644
+index c90534f8e4b..00000000000
+--- a/tests/wpt/webgl/meta/conformance2/rendering/framebuffer-mismatched-attachment-targets.html.ini
++++ /dev/null
+@@ -1,48 +0,0 @@
+-[framebuffer-mismatched-attachment-targets.html]
+-  [WebGL test #25]
+-    expected: FAIL
+-
+-  [WebGL test #29]
+-    expected: FAIL
+-
+-  [WebGL test #54]
+-    expected: FAIL
+-
+-  [WebGL test #58]
+-    expected: FAIL
+-
+-  [WebGL test #83]
+-    expected: FAIL
+-
+-  [WebGL test #87]
+-    expected: FAIL
+-
+-  [WebGL test #115]
+-    expected: FAIL
+-
+-  [WebGL test #119]
+-    expected: FAIL
+-
+-  [WebGL test #120]
+-    expected: FAIL
+-
+-  [WebGL test #124]
+-    expected: FAIL
+-
+-  [WebGL test #125]
+-    expected: FAIL
+-
+-  [WebGL test #129]
+-    expected: FAIL
+-
+-  [WebGL test #130]
+-    expected: FAIL
+-
+-  [WebGL test #134]
+-    expected: FAIL
+-
+-  [WebGL test #138]
+-    expected: FAIL
+-
+-  [WebGL test #142]
+-    expected: FAIL
+diff --git a/tests/wpt/webgl/meta/conformance2/rendering/framebuffer-render-to-layer.html.ini b/tests/wpt/webgl/meta/conformance2/rendering/framebuffer-render-to-layer.html.ini
+index 7a2ee288305..dab368cc689 100644
+--- a/tests/wpt/webgl/meta/conformance2/rendering/framebuffer-render-to-layer.html.ini
++++ b/tests/wpt/webgl/meta/conformance2/rendering/framebuffer-render-to-layer.html.ini
+@@ -1,26 +1,5 @@
+ [framebuffer-render-to-layer.html]
+-  [WebGL test #403]
+-    expected: FAIL
+-
+-  [WebGL test #405]
+-    expected: FAIL
+-
+-  [WebGL test #407]
+-    expected: FAIL
+-
+-  [WebGL test #409]
+-    expected: FAIL
+-
+-  [WebGL test #411]
+-    expected: FAIL
+-
+-  [WebGL test #417]
+-    expected: FAIL
+-
+-  [WebGL test #419]
+-    expected: FAIL
+-
+-  [WebGL test #421]
++  [WebGL test #541]
+     expected: FAIL
+ 
+   [WebGL test #224]
+@@ -35,68 +14,5 @@
+   [WebGL test #386]
+     expected: FAIL
+ 
+-  [WebGL test #413]
+-    expected: FAIL
+-
+-  [WebGL test #415]
+-    expected: FAIL
+-
+-  [WebGL test #423]
+-    expected: FAIL
+-
+-  [WebGL test #680]
+-    expected: FAIL
+-
+-  [WebGL test #682]
+-    expected: FAIL
+-
+-  [WebGL test #684]
+-    expected: FAIL
+-
+-  [WebGL test #686]
+-    expected: FAIL
+-
+-  [WebGL test #688]
+-    expected: FAIL
+-
+-  [WebGL test #690]
+-    expected: FAIL
+-
+-  [WebGL test #692]
+-    expected: FAIL
+-
+-  [WebGL test #694]
+-    expected: FAIL
+-
+-  [WebGL test #696]
+-    expected: FAIL
+-
+-  [WebGL test #981]
+-    expected: FAIL
+-
+-  [WebGL test #983]
+-    expected: FAIL
+-
+-  [WebGL test #985]
+-    expected: FAIL
+-
+-  [WebGL test #987]
+-    expected: FAIL
+-
+-  [WebGL test #989]
+-    expected: FAIL
+-
+-  [WebGL test #991]
+-    expected: FAIL
+-
+-  [WebGL test #993]
+-    expected: FAIL
+-
+-  [WebGL test #995]
+-    expected: FAIL
+-
+-  [WebGL test #997]
+-    expected: FAIL
+-
+-  [WebGL test #999]
++  [WebGL test #534]
+     expected: FAIL
+diff --git a/tests/wpt/webgl/meta/conformance2/rendering/framebuffer-unsupported.html.ini b/tests/wpt/webgl/meta/conformance2/rendering/framebuffer-unsupported.html.ini
+deleted file mode 100644
+index 0385f4ab2b7..00000000000
+--- a/tests/wpt/webgl/meta/conformance2/rendering/framebuffer-unsupported.html.ini
++++ /dev/null
+@@ -1,15 +0,0 @@
+-[framebuffer-unsupported.html]
+-  [WebGL test #4]
+-    expected: FAIL
+-
+-  [WebGL test #7]
+-    expected: FAIL
+-
+-  [WebGL test #8]
+-    expected: FAIL
+-
+-  [WebGL test #9]
+-    expected: FAIL
+-
+-  [WebGL test #10]
+-    expected: FAIL
+diff --git a/tests/wpt/webgl/meta/conformance2/textures/misc/copy-texture-image-webgl-specific.html.ini b/tests/wpt/webgl/meta/conformance2/textures/misc/copy-texture-image-webgl-specific.html.ini
+index 93efe03e785..547269a7757 100644
+--- a/tests/wpt/webgl/meta/conformance2/textures/misc/copy-texture-image-webgl-specific.html.ini
++++ b/tests/wpt/webgl/meta/conformance2/textures/misc/copy-texture-image-webgl-specific.html.ini
+@@ -2,12 +2,3 @@
+   expected: ERROR
+   [WebGL test #1]
+     expected: FAIL
+-
+-  [WebGL test #2]
+-    expected: FAIL
+-
+-  [WebGL test #3]
+-    expected: FAIL
+-
+-  [WebGL test #4]
+-    expected: FAIL
+diff --git a/tests/wpt/webgl/meta/conformance2/textures/misc/tex-unpack-params.html.ini b/tests/wpt/webgl/meta/conformance2/textures/misc/tex-unpack-params.html.ini
+index b46adb9e615..24de257ec0f 100644
+--- a/tests/wpt/webgl/meta/conformance2/textures/misc/tex-unpack-params.html.ini
++++ b/tests/wpt/webgl/meta/conformance2/textures/misc/tex-unpack-params.html.ini
+@@ -1,16 +1,4 @@
+ [tex-unpack-params.html]
+   expected: ERROR
+-  [WebGL test #13]
+-    expected: FAIL
+-
+-  [WebGL test #14]
+-    expected: FAIL
+-
+-  [WebGL test #15]
+-    expected: FAIL
+-
+-  [WebGL test #16]
+-    expected: FAIL
+-
+   [WebGL test #17]
+     expected: FAIL

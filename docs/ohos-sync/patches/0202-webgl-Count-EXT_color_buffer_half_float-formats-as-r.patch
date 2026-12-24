@@ -1,0 +1,1307 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jonathan Schwender <schwenderjonathan@gmail.com>
+Date: Wed, 23 Dec 2026 09:24:40 +0000
+Subject: [PATCH] webgl: Count EXT_color_buffer_half_float formats as
+ renderable in WebGL 2
+
+In WebGL 2, EXT_color_buffer_half_float makes R16F, RG16F and RGBA16F
+color-renderable, but not RGB16F. Framebuffer completeness only accepted
+the float formats of EXT_color_buffer_float, so a WebGL 2 page that
+enabled only EXT_color_buffer_half_float got incomplete framebuffers for
+R16F, RG16F and RGBA16F textures. In WebGL 2, renderbufferStorage and
+getInternalformatParameter accepted RGBA16F and RGB16F and rejected R16F
+and RG16F with INVALID_ENUM; they now accept the three color-renderable
+formats and reject RGB16F, as the WebGL 2 part of the extension's
+conformance test expects (this tree runs that test as WebGL 1 only,
+since it creates its context without a version; the new test below
+checks WebGL 2). The formats come from one list for each extension,
+those of EXT_color_buffer_float including those of
+EXT_color_buffer_half_float.
+
+Whether the GL implementation renders to these formats was inferred from
+the GL version and extension strings, which do not guarantee it:
+GL_EXT_color_buffer_half_float only promises that one of its formats can
+be rendered to, and a desktop GL context below 3.0 need not render to
+any. When it creates a context, the WebGL thread now allocates each of
+R16F, RG16F, RGB16F, RGBA16F, R32F, RG32F, RGBA32F and R11F_G11F_B10F as
+a 1x1 texture and as a 1x1 renderbuffer, attaches it to a framebuffer of
+its own and records whether that framebuffer is complete; it then
+restores the framebuffer, texture and renderbuffer bindings and clears
+the errors of the formats GL rejects. The result comes back with the
+context, and one function decides from it, the WebGL version and the
+enabled extensions what is offered, accepted and color-renderable; a
+format that did not render both ways is not offered:
+- WebGL 2 offers EXT_color_buffer_float where all seven of its formats
+  render, and EXT_color_buffer_half_float where R16F, RG16F and RGBA16F
+  do; WebGL 2 has half-float textures in core, so it no longer needs the
+  half-float texture extensions of WebGL 1.
+- WebGL 1 offers EXT_color_buffer_half_float where OES_texture_half_float
+  is supported and RGBA16F renders, and OES_texture_half_float enables it
+  implicitly there. With either, textures of type HALF_FLOAT_OES are
+  color-renderable as RGBA, and as RGB on desktop GL where RGB16F
+  renders; RGB16F, which the extension makes optional, is not offered on
+  OpenGL ES. Completeness used to count such RGB and RGBA textures
+  whatever the GL implementation renders to.
+- In both versions, the completeness of a texture image of a half-float
+  type now depends on its effective format, whatever format it records:
+  in WebGL 2 an unsized RGB copy of an RGBA16F image, which is RGB16F,
+  was complete, and with only EXT_color_buffer_half_float enabled this
+  patch would have made it reachable; a WebGL 2 RGBA image of type
+  HALF_FLOAT is complete only with one of the extensions.
+- WebGL 1 renderbufferStorage keeps accepting RGBA16F_EXT and RGB16F_EXT
+  whenever one of the two extensions is enabled, and WebGL 1 completeness
+  still does not count such renderbuffers, as before: WebGL 1 readPixels
+  accepts only RGBA/UNSIGNED_BYTE, which cannot read a floating-point
+  buffer, so a complete half-float renderbuffer would send reads to GL
+  that OpenGL ES rejects, while the RGBA/FLOAT read the extension allows
+  still gives INVALID_OPERATION. Complete textures of type HALF_FLOAT_OES
+  already reach GL with such reads, as before this patch.
+
+The context creation result carries the measured formats. On the
+hardware GPU driver and on Mesa llvmpipe here, every format renders both
+ways, for WebGL 1 and WebGL 2 contexts, so both versions offer the same
+extensions as before; context creation takes no measurably longer.
+
+This builds on the backports of #50232, which introduced
+EXT_color_buffer_float with its list of formats and the renderbuffer
+format checks, and of #50994, which offers EXT_color_buffer_half_float
+in both WebGL versions. Half-float uploads on OpenGL ES rely on the
+backport of #50831, which covers WebGL 2 only; WebGL 1 half-float
+uploads on OpenGL ES still use the sized format that the driver rejects
+(fixed upstream by #50847, not in this series). The tests below
+allocate with texStorage2D and renderbufferStorage and do not upload.
+The effective format of the attached face comes from the previous patch.
+
+Testing: color-buffer-half-float-webgl2.html clears and reads back R16F,
+RG16F and RGBA16F textures and renderbuffers with only
+EXT_color_buffer_half_float (missing green and blue read as zero, a
+missing alpha as one), checks the renderbuffer sample counts, that an
+RGB16F texture allocates but is not complete and RGB16F renderbuffers
+are rejected, that the 32-bit and packed float formats stay unrenderable,
+clears and reads back every format with the two extensions together,
+enabled in either order, and checks that unsized RGBA and RGB copies of
+an RGBA16F image are and are not color-renderable with each extension.
+color-buffer-half-float-webgl1.html checks that RGBA16F_EXT
+renderbuffers are complete and RGB16F_EXT ones complete where accepted
+with EXT_color_buffer_half_float or OES_texture_half_float, which fails
+as expected, that an RGBA16F_EXT renderbuffer is not read as
+RGBA/UNSIGNED_BYTE, that an RGBA texture of type HALF_FLOAT_OES is
+complete, and reads an RGBA16F_EXT renderbuffer back as RGBA/FLOAT,
+which fails as expected.
+Unit tests in tests/unit/script/webgl_extensions.rs cover the decision
+for WebGL 1 and WebGL 2: every format renderable, only the three
+half-float formats, only RGBA16F, textures without renderbuffers, all
+but R11F_G11F_B10F, none, desktop GL with and without RGB16F, OpenGL ES,
+without OES_texture_half_float, each extension enabled alone and both,
+and OES_texture_half_float as the implicit enabler. Further tests list
+what a context offers for several combinations of measured formats and
+GL extension strings on desktop GL and OpenGL ES.
+
+Validation: release build with the QuickJS engine on a desktop GL host; at the tip of this series the 14 subtests of color-buffer-half-float-webgl2.html pass, and color-buffer-half-float-webgl1.html passes its three subtests for RGBA/HALF_FLOAT_OES textures and byte reads of RGBA16F_EXT renderbuffers and fails its five others as expected, with a hardware GPU driver and with Mesa llvmpipe. At the parent of this patch all WebGL 2 subtests but two fail (R16F, RG16F and RGBA16F images are incomplete or rejected, RGB16F renderbuffers are accepted, and the unsized RGB copy of an RGBA16F image is complete with EXT_color_buffer_float); the 32-bit and packed float one and the unsized RGBA copy with EXT_color_buffer_float pass. The WebGL 1 test gives the same results there as at the tip; an earlier version of this patch, which made WebGL 1 half-float renderbuffers complete, failed its two byte-read subtests, the reads reaching GL. `./mach test-unit --release --js-engine quickjs -p script webgl` passes the 17 new unit tests. When creating WebGL 1 and WebGL 2 contexts, the WebGL thread found all eight formats renderable as textures and as renderbuffers with both drivers, in three repeated runs with llvmpipe, so both versions offer the same extensions as before; no OpenGL ES driver was available, so the OpenGL ES rules ran only in the unit tests. The series' WPT run is described in the backport of #49404.
+AI-assisted: Yes (agent session; change and tests written by the agent)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ .../extensions/ext/extcolorbufferfloat.rs     |   3 +-
+ .../extensions/ext/extcolorbufferhalffloat.rs |  13 +-
+ .../script/dom/webgl/extensions/extensions.rs | 127 +++++++-
+ components/script/dom/webgl/extensions/mod.rs |   3 +
+ .../script/dom/webgl/webglframebuffer.rs      |  38 ++-
+ .../script/dom/webgl/webglrenderbuffer.rs     |   7 +-
+ .../script/dom/webgl/webglrenderingcontext.rs |   1 +
+ components/script/test.rs                     |  35 ++-
+ components/shared/canvas/webgl.rs             |  61 ++++
+ components/webgl/webgl_thread.rs              | 105 ++++++-
+ tests/unit/script/webgl_extensions.rs         | 283 +++++++++++++++++-
+ tests/wpt/mozilla/meta/MANIFEST.json          |  14 +
+ .../color-buffer-half-float-webgl1.html.ini   |  15 +
+ .../webgl/color-buffer-half-float-webgl1.html |  90 ++++++
+ .../webgl/color-buffer-half-float-webgl2.html | 139 +++++++++
+ 15 files changed, 904 insertions(+), 30 deletions(-)
+ create mode 100644 tests/wpt/mozilla/meta/mozilla/webgl/color-buffer-half-float-webgl1.html.ini
+ create mode 100644 tests/wpt/mozilla/tests/mozilla/webgl/color-buffer-half-float-webgl1.html
+ create mode 100644 tests/wpt/mozilla/tests/mozilla/webgl/color-buffer-half-float-webgl2.html
+
+diff --git a/components/script/dom/webgl/extensions/ext/extcolorbufferfloat.rs b/components/script/dom/webgl/extensions/ext/extcolorbufferfloat.rs
+index 4a46e825e3a..5b30323972a 100644
+--- a/components/script/dom/webgl/extensions/ext/extcolorbufferfloat.rs
++++ b/components/script/dom/webgl/extensions/ext/extcolorbufferfloat.rs
+@@ -48,8 +48,7 @@ impl WebGLExtension for EXTColorBufferFloat {
+     }
+ 
+     fn is_supported(ext: &WebGLExtensions) -> bool {
+-        // Core in desktop GL 3.0; GLES needs the extension.
+-        !ext.is_gles() || ext.supports_gl_extension("GL_EXT_color_buffer_float")
++        ext.float_color_buffer_policy().float_available
+     }
+ 
+     fn enable(_ext: &WebGLExtensions) {}
+diff --git a/components/script/dom/webgl/extensions/ext/extcolorbufferhalffloat.rs b/components/script/dom/webgl/extensions/ext/extcolorbufferhalffloat.rs
+index 7ba362682d1..72d9e970f03 100644
+--- a/components/script/dom/webgl/extensions/ext/extcolorbufferhalffloat.rs
++++ b/components/script/dom/webgl/extensions/ext/extcolorbufferhalffloat.rs
+@@ -7,11 +7,20 @@ use js::context::JSContext;
+ use script_bindings::reflector::{Reflector, reflect_dom_object};
+ 
+ use super::{WebGLExtension, WebGLExtensionAvailability, WebGLExtensions};
++use crate::dom::bindings::codegen::Bindings::WebGL2RenderingContextBinding::WebGL2RenderingContextConstants as constants;
+ use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::DomRoot;
+-use crate::dom::webgl::extensions::oestexturehalffloat::OESTextureHalfFloat;
+ use crate::dom::webgl::webglrenderingcontext::WebGLRenderingContext;
+ 
++/// Half-float internal formats this extension makes color-renderable in WebGL 2; RGB16F is not
++/// one of them.
++pub(crate) const WEBGL2_COLOR_RENDERABLE_FORMATS: &[u32] =
++    &[constants::R16F, constants::RG16F, constants::RGBA16F];
++
++/// Half-float internal formats this extension makes color-renderable in WebGL 1: RGBA16F_EXT,
++/// and RGB16F_EXT, which the extension makes optional.
++pub(crate) const WEBGL1_COLOR_RENDERABLE_FORMATS: &[u32] = &[constants::RGBA16F, constants::RGB16F];
++
+ #[dom_struct]
+ pub(crate) struct EXTColorBufferHalfFloat {
+     reflector_: Reflector,
+@@ -36,7 +45,7 @@ impl WebGLExtension for EXTColorBufferHalfFloat {
+     }
+ 
+     fn is_supported(ext: &WebGLExtensions) -> bool {
+-        OESTextureHalfFloat::is_supported(ext)
++        ext.float_color_buffer_policy().half_float_available
+     }
+ 
+     fn enable(_ext: &WebGLExtensions) {}
+diff --git a/components/script/dom/webgl/extensions/extensions.rs b/components/script/dom/webgl/extensions/extensions.rs
+index 2da2916dabe..827488d6434 100644
+--- a/components/script/dom/webgl/extensions/extensions.rs
++++ b/components/script/dom/webgl/extensions/extensions.rs
+@@ -9,7 +9,9 @@ use js::context::JSContext;
+ use malloc_size_of::MallocSizeOf;
+ use rustc_hash::{FxHashMap, FxHashSet};
+ use script_bindings::str::DOMString;
+-use servo_canvas_traits::webgl::{GlType, TexFormat, WebGLSLVersion, WebGLVersion};
++use servo_canvas_traits::webgl::{
++    FloatColorBufferSupport, GlType, TexFormat, WebGLSLVersion, WebGLVersion,
++};
+ type GLenum = u32;
+ 
+ use js::rust::MutableHandleObject;
+@@ -182,6 +184,9 @@ pub(crate) struct WebGLExtensions {
+     webgl_version: WebGLVersion,
+     #[no_trace]
+     api_type: GlType,
++    /// The float color formats the GL implementation renders to.
++    #[no_trace]
++    float_color_buffers: FloatColorBufferSupport,
+     #[no_trace]
+     glsl_version: WebGLSLVersion,
+ }
+@@ -190,6 +195,7 @@ impl WebGLExtensions {
+     pub(crate) fn new(
+         webgl_version: WebGLVersion,
+         api_type: GlType,
++        float_color_buffers: FloatColorBufferSupport,
+         glsl_version: WebGLSLVersion,
+     ) -> WebGLExtensions {
+         Self {
+@@ -197,6 +203,7 @@ impl WebGLExtensions {
+             features: DomRefCell::new(WebGLExtensionFeatures::new(webgl_version)),
+             webgl_version,
+             api_type,
++            float_color_buffers,
+             glsl_version,
+         }
+     }
+@@ -459,18 +466,33 @@ impl WebGLExtensions {
+         self.glsl_version >= min_glsl_version
+     }
+ 
+-    pub(crate) fn is_half_float_buffer_renderable(&self) -> bool {
+-        self.is_enabled::<EXTColorBufferHalfFloat>() || self.is_enabled::<OESTextureHalfFloat>()
++    /// Returns what the float color buffer extensions offer in this context.
++    pub(crate) fn float_color_buffer_policy(&self) -> FloatColorBufferPolicy {
++        float_color_buffer_policy(
++            self.float_color_buffers,
++            self.webgl_version,
++            self.is_gles(),
++            OESTextureHalfFloat::is_supported(self),
++            EnabledFloatExtensions {
++                half_float_textures: self.is_enabled::<OESTextureHalfFloat>(),
++                half_float_color_buffers: self.is_enabled::<EXTColorBufferHalfFloat>(),
++                float_color_buffers: self.is_enabled::<EXTColorBufferFloat>(),
++            },
++        )
++    }
++
++    /// Returns the sized formats with which WebGL 1 texture images of type `HALF_FLOAT_OES` are
++    /// color-renderable; empty on WebGL 2.
++    pub(crate) fn webgl1_half_float_color_formats(&self) -> &'static [u32] {
++        self.float_color_buffer_policy()
++            .webgl1_half_float_texture_formats
+     }
+ 
+-    /// Returns the formats EXT_color_buffer_float makes color-renderable;
+-    /// empty unless it is enabled on WebGL 2.
++    /// Returns the float formats that the enabled color buffer extensions make color-renderable
++    /// on WebGL 2: those of EXT_color_buffer_float, which include the ones of
++    /// EXT_color_buffer_half_float; empty on WebGL 1.
+     pub(crate) fn color_buffer_float_formats(&self) -> &'static [u32] {
+-        if self.webgl_version == WebGLVersion::WebGL2 && self.is_enabled::<EXTColorBufferFloat>() {
+-            ext::extcolorbufferfloat::COLOR_RENDERABLE_FORMATS
+-        } else {
+-            &[]
+-        }
++        self.float_color_buffer_policy().webgl2_formats
+     }
+ 
+     pub(crate) fn effective_type(&self, type_: u32) -> u32 {
+@@ -503,3 +525,88 @@ impl WebGLExtensions {
+ // Helper structs
+ #[derive(Eq, Hash, MallocSizeOf, PartialEq)]
+ struct TexFormatType(TexFormat, u32);
++
++/// The enabled extensions that decide which float images are color-renderable.
++#[derive(Clone, Copy, Debug, Default)]
++pub struct EnabledFloatExtensions {
++    /// OES_texture_half_float, which enables EXT_color_buffer_half_float implicitly in WebGL 1.
++    pub half_float_textures: bool,
++    /// EXT_color_buffer_half_float.
++    pub half_float_color_buffers: bool,
++    /// EXT_color_buffer_float.
++    pub float_color_buffers: bool,
++}
++
++/// What the float color buffer extensions offer in a context.
++#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
++pub struct FloatColorBufferPolicy {
++    /// Whether EXT_color_buffer_float is offered.
++    pub float_available: bool,
++    /// Whether EXT_color_buffer_half_float is offered.
++    pub half_float_available: bool,
++    /// The sized formats that are color-renderable in WebGL 2, and that renderbufferStorage and
++    /// getInternalformatParameter accept: those of EXT_color_buffer_float, which include those
++    /// of EXT_color_buffer_half_float.
++    pub webgl2_formats: &'static [u32],
++    /// The sized formats with which WebGL 1 texture images of type `HALF_FLOAT_OES` are
++    /// color-renderable: RGBA16F, and on desktop GL RGB16F, which the extension makes optional.
++    pub webgl1_half_float_texture_formats: &'static [u32],
++    /// Whether WebGL 1 renderbufferStorage accepts RGBA16F_EXT and RGB16F_EXT. Such
++    /// renderbuffers are never color-renderable.
++    pub webgl1_half_float_renderbuffers: bool,
++}
++
++/// Decides what the float color buffer extensions offer from the float color formats that the GL
++/// implementation renders to, the WebGL version, whether the GL implementation is OpenGL ES,
++/// whether OES_texture_half_float is supported and which extensions are enabled. A format that
++/// GL did not render to, as a texture and as a renderbuffer, is not offered.
++pub fn float_color_buffer_policy(
++    support: FloatColorBufferSupport,
++    webgl_version: WebGLVersion,
++    is_gles: bool,
++    half_float_textures_supported: bool,
++    enabled: EnabledFloatExtensions,
++) -> FloatColorBufferPolicy {
++    let float_formats = ext::extcolorbufferfloat::COLOR_RENDERABLE_FORMATS;
++    let half_float_formats = ext::extcolorbufferhalffloat::WEBGL2_COLOR_RENDERABLE_FORMATS;
++    match webgl_version {
++        WebGLVersion::WebGL2 => {
++            let float_available = support.renders_to_all(float_formats);
++            let half_float_available = support.renders_to_all(half_float_formats);
++            let webgl2_formats = if enabled.float_color_buffers && float_available {
++                float_formats
++            } else if enabled.half_float_color_buffers && half_float_available {
++                half_float_formats
++            } else {
++                &[]
++            };
++            FloatColorBufferPolicy {
++                float_available,
++                half_float_available,
++                webgl2_formats,
++                ..Default::default()
++            }
++        },
++        WebGLVersion::WebGL1 => {
++            let formats = ext::extcolorbufferhalffloat::WEBGL1_COLOR_RENDERABLE_FORMATS;
++            let half_float_available =
++                half_float_textures_supported && support.renders_to_all(&formats[..1]);
++            let renderable = half_float_available &&
++                (enabled.half_float_color_buffers || enabled.half_float_textures);
++            let webgl1_half_float_texture_formats = if !renderable {
++                &[]
++            } else if !is_gles && support.renders_to_texture(formats[1]) {
++                formats
++            } else {
++                &formats[..1]
++            };
++            FloatColorBufferPolicy {
++                half_float_available,
++                webgl1_half_float_texture_formats,
++                webgl1_half_float_renderbuffers: enabled.half_float_color_buffers ||
++                    enabled.half_float_textures,
++                ..Default::default()
++            }
++        },
++    }
++}
+diff --git a/components/script/dom/webgl/extensions/mod.rs b/components/script/dom/webgl/extensions/mod.rs
+index d1ad39f60f4..81a1a09260e 100644
+--- a/components/script/dom/webgl/extensions/mod.rs
++++ b/components/script/dom/webgl/extensions/mod.rs
+@@ -11,3 +11,6 @@ mod wrapper;
+ pub(crate) use self::ext::*;
+ pub(crate) use self::extension::{WebGLExtension, WebGLExtensionAvailability};
+ pub(crate) use self::extensions::WebGLExtensions;
++pub use self::extensions::{
++    EnabledFloatExtensions, FloatColorBufferPolicy, float_color_buffer_policy,
++};
+diff --git a/components/script/dom/webgl/webglframebuffer.rs b/components/script/dom/webgl/webglframebuffer.rs
+index 460ec6599a6..d71c13e0121 100644
+--- a/components/script/dom/webgl/webglframebuffer.rs
++++ b/components/script/dom/webgl/webglframebuffer.rs
+@@ -13,9 +13,9 @@ use script_bindings::cell::DomRefCell;
+ use script_bindings::reflector::reflect_dom_object;
+ use script_bindings::weakref::WeakRef;
+ use servo_canvas_traits::webgl::{
+-    TexComponentType, TexFormat, WebGLCommand, WebGLError, WebGLFramebufferBindingRequest,
+-    WebGLFramebufferId, WebGLRenderbufferId, WebGLResult, WebGLTextureId, WebGLVersion,
+-    webgl_channel,
++    TexComponentType, TexDataType, TexFormat, WebGLCommand, WebGLError,
++    WebGLFramebufferBindingRequest, WebGLFramebufferId, WebGLRenderbufferId, WebGLResult,
++    WebGLTextureId, WebGLVersion, webgl_channel,
+ };
+ #[cfg(feature = "webxr")]
+ use webxr_api::Viewport;
+@@ -100,6 +100,13 @@ impl WebGLFramebufferAttachment {
+         }
+     }
+ 
++    /// Whether the attached image is a texture image specified with a half-float type, which
++    /// can record an unsized format.
++    fn is_half_float_texture(&self) -> bool {
++        self.texture_image()
++            .is_some_and(|info| info.data_type() == Some(TexDataType::HalfFloat))
++    }
++
+     /// Whether both hold one image: a renderbuffer, or one level, face and layer of a texture.
+     fn is_same_image(&self, other: &Self) -> bool {
+         use WebGLFramebufferAttachment::{Renderbuffer, Texture};
+@@ -571,6 +578,19 @@ impl WebGLFramebuffer {
+             .map_or(empty_color_constrains, |context| {
+                 context.extension_manager().color_buffer_float_formats()
+             });
++        // The sized formats a texture image of a half-float type can have to be color-renderable.
++        let half_float_texture_constraints = match self.webgl_version {
++            WebGLVersion::WebGL1 => {
++                self.upcast()
++                    .context()
++                    .map_or(empty_color_constrains, |context| {
++                        context
++                            .extension_manager()
++                            .webgl1_half_float_color_formats()
++                    })
++            },
++            WebGLVersion::WebGL2 => float_color_constraints,
++        };
+         let color_constraints = webgl1_color_constraints
+             .iter()
+             .chain(extra_color_constraints.iter())
+@@ -579,6 +599,18 @@ impl WebGLFramebuffer {
+         let has_c = self.colors.iter().any(|att| att.borrow().is_some());
+         for attachment in self.colors.iter() {
+             let attachment = attachment.borrow();
++            // A half-float texture image can record an unsized format, which the list accepts;
++            // it is color-renderable only if its effective format is.
++            if let Some(att) = attachment.as_ref() &&
++                att.is_half_float_texture() &&
++                !att.effective_format().is_some_and(|format| {
++                    half_float_texture_constraints.contains(&format.as_gl_constant())
++                })
++            {
++                return self
++                    .status
++                    .set(constants::FRAMEBUFFER_INCOMPLETE_ATTACHMENT);
++            }
+             let constraints = color_constraints.clone();
+             if let Err(errnum) =
+                 self.check_attachment_constraints(&attachment, constraints, &mut fb_size)
+diff --git a/components/script/dom/webgl/webglrenderbuffer.rs b/components/script/dom/webgl/webglrenderbuffer.rs
+index e8a1e5e188f..31987bab371 100644
+--- a/components/script/dom/webgl/webglrenderbuffer.rs
++++ b/components/script/dom/webgl/webglrenderbuffer.rs
+@@ -326,10 +326,13 @@ pub(crate) fn renderbuffer_format(
+             internal_format
+         },
+         EXTColorBufferHalfFloatConstants::RGBA16F_EXT |
+-        EXTColorBufferHalfFloatConstants::RGB16F_EXT => {
++        EXTColorBufferHalfFloatConstants::RGB16F_EXT
++            if webgl_version == WebGLVersion::WebGL1 =>
++        {
+             if !context
+                 .extension_manager()
+-                .is_half_float_buffer_renderable()
++                .float_color_buffer_policy()
++                .webgl1_half_float_renderbuffers
+             {
+                 return Err(WebGLError::InvalidEnum);
+             }
+diff --git a/components/script/dom/webgl/webglrenderingcontext.rs b/components/script/dom/webgl/webglrenderingcontext.rs
+index dd725ce083d..1d78bbe7648 100644
+--- a/components/script/dom/webgl/webglrenderingcontext.rs
++++ b/components/script/dom/webgl/webglrenderingcontext.rs
+@@ -275,6 +275,7 @@ impl WebGLRenderingContext {
+                 extension_manager: WebGLExtensions::new(
+                     webgl_version,
+                     ctx_data.api_type,
++                    ctx_data.float_color_buffers,
+                     ctx_data.glsl_version,
+                 ),
+                 capabilities: Default::default(),
+diff --git a/components/script/test.rs b/components/script/test.rs
+index 0bdd68587dd..50b3bbe1191 100644
+--- a/components/script/test.rs
++++ b/components/script/test.rs
+@@ -107,11 +107,17 @@ pub mod unminify {
+ 
+ #[cfg(feature = "webgl")]
+ pub mod webgl {
+-    pub use glow::{HALF_FLOAT, HALF_FLOAT_OES};
++    pub use glow::{
++        HALF_FLOAT, HALF_FLOAT_OES, R11F_G11F_B10F, R16F, R32F, RG16F, RG32F, RGB16F, RGBA16F,
++        RGBA32F,
++    };
+     use servo_canvas_traits::webgl::WebGLSLVersion;
+-    pub use servo_canvas_traits::webgl::{GlType, WebGLVersion};
++    pub use servo_canvas_traits::webgl::{FloatColorBufferSupport, GlType, WebGLVersion};
+ 
+     use crate::dom::webgl::extensions::WebGLExtensions;
++    pub use crate::dom::webgl::extensions::{
++        EnabledFloatExtensions, FloatColorBufferPolicy, float_color_buffer_policy,
++    };
+ 
+     /// Returns the data type an upload of `type_` sends to a GL context listing `gl_extensions`.
+     #[cfg_attr(crown, expect(crown::unrooted_must_root))]
+@@ -121,10 +127,31 @@ pub mod webgl {
+         gl_extensions: &str,
+         type_: u32,
+     ) -> u32 {
+-        // Upload types do not depend on the GLSL version.
++        // Upload types do not depend on the GLSL version or the renderable formats.
+         let glsl_version = WebGLSLVersion { major: 0, minor: 0 };
+-        let extensions = WebGLExtensions::new(webgl_version, api_type, glsl_version);
++        let extensions = WebGLExtensions::new(
++            webgl_version,
++            api_type,
++            FloatColorBufferSupport::default(),
++            glsl_version,
++        );
+         extensions.init_once(|| gl_extensions.to_owned());
+         extensions.effective_type(type_)
+     }
++
++    /// Returns the names of the WebGL extensions that a context offers on a GL implementation
++    /// of `api_type` that lists `gl_extensions` and renders to `float_color_buffers`.
++    #[cfg_attr(crown, expect(crown::unrooted_must_root))]
++    pub fn supported_extensions(
++        webgl_version: WebGLVersion,
++        api_type: GlType,
++        float_color_buffers: FloatColorBufferSupport,
++        gl_extensions: &str,
++    ) -> Vec<&'static str> {
++        let glsl_version = WebGLSLVersion { major: 3, minor: 0 };
++        let extensions =
++            WebGLExtensions::new(webgl_version, api_type, float_color_buffers, glsl_version);
++        extensions.init_once(|| gl_extensions.to_owned());
++        extensions.get_supported_extensions()
++    }
+ }
+diff --git a/components/shared/canvas/webgl.rs b/components/shared/canvas/webgl.rs
+index 3066ea357a9..aeba0e5d388 100644
+--- a/components/shared/canvas/webgl.rs
++++ b/components/shared/canvas/webgl.rs
+@@ -164,10 +164,71 @@ pub struct WebGLCreateContextResult {
+     pub limits: GLLimits,
+     /// The GLSL version supported by the context.
+     pub glsl_version: WebGLSLVersion,
++    /// The float color formats the context renders to.
++    pub float_color_buffers: FloatColorBufferSupport,
+     /// The GL API used by the context.
+     pub api_type: GlType,
+ }
+ 
++/// The float color formats that a GL context rendered to when it was created and each format was
++/// tried: as a 1x1 texture and as a 1x1 renderbuffer attached to a framebuffer that had to be
++/// complete.
++#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, MallocSizeOf, PartialEq, Serialize)]
++pub struct FloatColorBufferSupport {
++    /// The formats that are renderable as textures, one bit per entry of `FORMATS`.
++    pub textures: u8,
++    /// The formats that are renderable as renderbuffers, one bit per entry of `FORMATS`.
++    pub renderbuffers: u8,
++}
++
++impl FloatColorBufferSupport {
++    /// The formats that are tried, with the unsized format of their texture uploads.
++    pub const FORMATS: [(u32, u32); 8] = [
++        (gl::R16F, gl::RED),
++        (gl::RG16F, gl::RG),
++        (gl::RGB16F, gl::RGB),
++        (gl::RGBA16F, gl::RGBA),
++        (gl::R32F, gl::RED),
++        (gl::RG32F, gl::RG),
++        (gl::RGBA32F, gl::RGBA),
++        (gl::R11F_G11F_B10F, gl::RGB),
++    ];
++
++    fn bit(format: u32) -> u8 {
++        Self::FORMATS
++            .iter()
++            .position(|&(sized, _)| sized == format)
++            .map_or(0, |index| 1 << index)
++    }
++
++    /// Records whether `format` is renderable as a texture and as a renderbuffer.
++    pub fn set(&mut self, format: u32, texture: bool, renderbuffer: bool) {
++        if texture {
++            self.textures |= Self::bit(format);
++        }
++        if renderbuffer {
++            self.renderbuffers |= Self::bit(format);
++        }
++    }
++
++    pub fn renders_to_texture(&self, format: u32) -> bool {
++        let bit = Self::bit(format);
++        bit != 0 && self.textures & bit != 0
++    }
++
++    pub fn renders_to_renderbuffer(&self, format: u32) -> bool {
++        let bit = Self::bit(format);
++        bit != 0 && self.renderbuffers & bit != 0
++    }
++
++    /// Whether every one of `formats` is renderable both as a texture and as a renderbuffer.
++    pub fn renders_to_all(&self, formats: &[u32]) -> bool {
++        formats
++            .iter()
++            .all(|&format| self.renders_to_texture(format) && self.renders_to_renderbuffer(format))
++    }
++}
++
+ /// Defines the WebGL version
+ #[derive(Clone, Copy, Debug, Deserialize, Eq, MallocSizeOf, PartialEq, PartialOrd, Serialize)]
+ pub enum WebGLVersion {
+diff --git a/components/webgl/webgl_thread.rs b/components/webgl/webgl_thread.rs
+index 201d8712f34..43da9268289 100644
+--- a/components/webgl/webgl_thread.rs
++++ b/components/webgl/webgl_thread.rs
+@@ -39,12 +39,12 @@ use servo_canvas_traits::webgl;
+ use servo_canvas_traits::webgl::WebXRCommand;
+ use servo_canvas_traits::webgl::{
+     ActiveAttribInfo, ActiveUniformBlockInfo, ActiveUniformInfo, AlphaTreatment,
+-    GLContextAttributes, GLLimits, GlType, InternalFormatIntVec, ProgramLinkInfo, TexComponentType,
+-    TexDataType, TexFormat, WebGLBufferId, WebGLChan, WebGLCommand, WebGLCommandBacktrace,
+-    WebGLContextId, WebGLCreateContextResult, WebGLFramebufferBindingRequest, WebGLFramebufferId,
+-    WebGLMsg, WebGLMsgSender, WebGLProgramId, WebGLQueryId, WebGLRenderbufferId, WebGLSLVersion,
+-    WebGLSamplerId, WebGLShaderId, WebGLSyncId, WebGLTextureId, WebGLVersion, WebGLVertexArrayId,
+-    YAxisTreatment, bytes_per_pixel,
++    FloatColorBufferSupport, GLContextAttributes, GLLimits, GlType, InternalFormatIntVec,
++    ProgramLinkInfo, TexComponentType, TexDataType, TexFormat, WebGLBufferId, WebGLChan,
++    WebGLCommand, WebGLCommandBacktrace, WebGLContextId, WebGLCreateContextResult,
++    WebGLFramebufferBindingRequest, WebGLFramebufferId, WebGLMsg, WebGLMsgSender, WebGLProgramId,
++    WebGLQueryId, WebGLRenderbufferId, WebGLSLVersion, WebGLSamplerId, WebGLShaderId, WebGLSyncId,
++    WebGLTextureId, WebGLVersion, WebGLVertexArrayId, YAxisTreatment, bytes_per_pixel,
+ };
+ use surfman::chains::{PreserveBuffer, SwapChains, SwapChainsAPI};
+ use surfman::{
+@@ -355,6 +355,98 @@ impl WebGLThread {
+         }
+     }
+ 
++    /// Finds out which float color formats the current context renders to: for each format, a
++    /// 1x1 texture and a 1x1 renderbuffer are allocated and attached to a framebuffer of its own,
++    /// which has to be complete. The formats GL rejects leave errors, which are cleared; the
++    /// framebuffer, texture and renderbuffer bindings are restored.
++    fn float_color_buffer_support(gl: &Gl) -> FloatColorBufferSupport {
++        let mut support = FloatColorBufferSupport::default();
++        // GL records one error per kind; a lost context could report one on every call.
++        let clear_errors = || {
++            for _ in 0..8 {
++                if unsafe { gl.get_error() } == gl::NO_ERROR {
++                    break;
++                }
++            }
++        };
++        unsafe {
++            clear_errors();
++            let framebuffer = gl.get_parameter_framebuffer(gl::FRAMEBUFFER_BINDING);
++            let texture = gl.get_parameter_texture(gl::TEXTURE_BINDING_2D);
++            let renderbuffer = gl.get_parameter_renderbuffer(gl::RENDERBUFFER_BINDING);
++            let Ok(probe) = gl.create_framebuffer() else {
++                return support;
++            };
++            gl.bind_framebuffer(gl::FRAMEBUFFER, Some(probe));
++            let is_complete = || {
++                gl.get_error() == gl::NO_ERROR &&
++                    gl.check_framebuffer_status(gl::FRAMEBUFFER) == gl::FRAMEBUFFER_COMPLETE
++            };
++            for (format, unsized_format) in FloatColorBufferSupport::FORMATS {
++                let mut renders_to_texture = false;
++                if let Ok(probe_texture) = gl.create_texture() {
++                    gl.bind_texture(gl::TEXTURE_2D, Some(probe_texture));
++                    gl.tex_image_2d(
++                        gl::TEXTURE_2D,
++                        0,
++                        format as i32,
++                        1,
++                        1,
++                        0,
++                        unsized_format,
++                        gl::FLOAT,
++                        PixelUnpackData::Slice(None),
++                    );
++                    gl.framebuffer_texture_2d(
++                        gl::FRAMEBUFFER,
++                        gl::COLOR_ATTACHMENT0,
++                        gl::TEXTURE_2D,
++                        Some(probe_texture),
++                        0,
++                    );
++                    renders_to_texture = is_complete();
++                    gl.framebuffer_texture_2d(
++                        gl::FRAMEBUFFER,
++                        gl::COLOR_ATTACHMENT0,
++                        gl::TEXTURE_2D,
++                        None,
++                        0,
++                    );
++                    gl.delete_texture(probe_texture);
++                }
++                clear_errors();
++                let mut renders_to_renderbuffer = false;
++                if let Ok(probe_renderbuffer) = gl.create_renderbuffer() {
++                    gl.bind_renderbuffer(gl::RENDERBUFFER, Some(probe_renderbuffer));
++                    gl.renderbuffer_storage(gl::RENDERBUFFER, format, 1, 1);
++                    gl.framebuffer_renderbuffer(
++                        gl::FRAMEBUFFER,
++                        gl::COLOR_ATTACHMENT0,
++                        gl::RENDERBUFFER,
++                        Some(probe_renderbuffer),
++                    );
++                    renders_to_renderbuffer = is_complete();
++                    gl.framebuffer_renderbuffer(
++                        gl::FRAMEBUFFER,
++                        gl::COLOR_ATTACHMENT0,
++                        gl::RENDERBUFFER,
++                        None,
++                    );
++                    gl.delete_renderbuffer(probe_renderbuffer);
++                }
++                clear_errors();
++                support.set(format, renders_to_texture, renders_to_renderbuffer);
++            }
++            gl.bind_framebuffer(gl::FRAMEBUFFER, framebuffer);
++            gl.delete_framebuffer(probe);
++            gl.bind_texture(gl::TEXTURE_2D, texture);
++            gl.bind_renderbuffer(gl::RENDERBUFFER, renderbuffer);
++            clear_errors();
++        }
++        debug!("Float color buffer support: {support:?}");
++        support
++    }
++
+     /// Handles a generic WebGLMsg message
+     fn handle_msg(&mut self, msg: WebGLMsg, webgl_chan: &WebGLChan) -> bool {
+         trace!("processing {:?}", msg);
+@@ -381,6 +473,7 @@ impl WebGLThread {
+                             sender: WebGLMsgSender::new(id, webgl_chan.clone()),
+                             limits,
+                             glsl_version,
++                            float_color_buffers: Self::float_color_buffer_support(&data.gl),
+                             api_type,
+                         }
+                     }))
+diff --git a/tests/unit/script/webgl_extensions.rs b/tests/unit/script/webgl_extensions.rs
+index 13496b6f22a..d27514d8281 100644
+--- a/tests/unit/script/webgl_extensions.rs
++++ b/tests/unit/script/webgl_extensions.rs
+@@ -2,7 +2,11 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+-use script::test::webgl::{GlType, HALF_FLOAT, HALF_FLOAT_OES, WebGLVersion, effective_type};
++use script::test::webgl::{
++    EnabledFloatExtensions, FloatColorBufferPolicy, FloatColorBufferSupport, GlType, HALF_FLOAT,
++    HALF_FLOAT_OES, R11F_G11F_B10F, R16F, R32F, RG16F, RG32F, RGB16F, RGBA16F, RGBA32F,
++    WebGLVersion, effective_type, float_color_buffer_policy, supported_extensions,
++};
+ use style::thread_state::{self, ThreadState};
+ 
+ #[test]
+@@ -16,3 +20,280 @@ fn webgl2_half_float_upload_on_gles_with_oes_texture_half_float() {
+     );
+     assert_eq!(type_, HALF_FLOAT);
+ }
++
++const HALF_FLOAT_FORMATS: &[u32] = &[R16F, RG16F, RGBA16F];
++const FLOAT_FORMATS: &[u32] = &[R16F, RG16F, RGBA16F, R32F, RG32F, RGBA32F, R11F_G11F_B10F];
++
++/// A GL implementation that renders to `textures` as textures and to `renderbuffers` as
++/// renderbuffers.
++fn support(textures: &[u32], renderbuffers: &[u32]) -> FloatColorBufferSupport {
++    let mut support = FloatColorBufferSupport::default();
++    for &format in textures {
++        support.set(format, true, false);
++    }
++    for &format in renderbuffers {
++        support.set(format, false, true);
++    }
++    support
++}
++
++/// A GL implementation that renders to every float format, such as desktop GL 3.0.
++fn renders_to_everything() -> FloatColorBufferSupport {
++    let all = [FLOAT_FORMATS, &[RGB16F]].concat();
++    support(&all, &all)
++}
++
++/// An OpenGL ES 3.0 implementation with only GL_EXT_color_buffer_half_float, which renders to
++/// the three half-float formats, and to RGB16F textures.
++fn renders_to_half_floats() -> FloatColorBufferSupport {
++    support(&[R16F, RG16F, RGB16F, RGBA16F], HALF_FLOAT_FORMATS)
++}
++
++fn enabled(
++    half_float_textures: bool,
++    half_float_color_buffers: bool,
++    float_color_buffers: bool,
++) -> EnabledFloatExtensions {
++    EnabledFloatExtensions {
++        half_float_textures,
++        half_float_color_buffers,
++        float_color_buffers,
++    }
++}
++
++fn webgl2(
++    support: FloatColorBufferSupport,
++    enabled: EnabledFloatExtensions,
++) -> FloatColorBufferPolicy {
++    float_color_buffer_policy(support, WebGLVersion::WebGL2, true, true, enabled)
++}
++
++fn webgl1(
++    support: FloatColorBufferSupport,
++    is_gles: bool,
++    enabled: EnabledFloatExtensions,
++) -> FloatColorBufferPolicy {
++    float_color_buffer_policy(support, WebGLVersion::WebGL1, is_gles, true, enabled)
++}
++
++#[test]
++fn webgl2_policy_with_every_float_format() {
++    let none = webgl2(renders_to_everything(), enabled(false, false, false));
++    assert!(none.float_available && none.half_float_available);
++    assert!(none.webgl2_formats.is_empty());
++    let half = webgl2(renders_to_everything(), enabled(false, true, false));
++    assert_eq!(half.webgl2_formats, HALF_FLOAT_FORMATS);
++    let float = webgl2(renders_to_everything(), enabled(false, false, true));
++    assert_eq!(float.webgl2_formats, FLOAT_FORMATS);
++    // The enabled set decides, whichever extension was enabled first.
++    let both = webgl2(renders_to_everything(), enabled(false, true, true));
++    assert_eq!(both.webgl2_formats, FLOAT_FORMATS);
++    // OES_texture_half_float does not exist in WebGL 2.
++    let oes = webgl2(renders_to_everything(), enabled(true, false, false));
++    assert!(oes.webgl2_formats.is_empty());
++    for policy in [none, half, float, both, oes] {
++        assert!(policy.webgl1_half_float_texture_formats.is_empty());
++        assert!(!policy.webgl1_half_float_renderbuffers);
++    }
++}
++
++#[test]
++fn webgl2_policy_with_only_half_float_formats() {
++    let policy = webgl2(renders_to_half_floats(), enabled(false, true, false));
++    assert!(policy.half_float_available);
++    assert!(!policy.float_available);
++    assert_eq!(policy.webgl2_formats, HALF_FLOAT_FORMATS);
++    // A float extension that was not offered does not add formats.
++    let policy = webgl2(renders_to_half_floats(), enabled(false, true, true));
++    assert_eq!(policy.webgl2_formats, HALF_FLOAT_FORMATS);
++}
++
++#[test]
++fn webgl2_policy_without_every_half_float_format() {
++    // GL_EXT_color_buffer_half_float only promises one renderable format.
++    let only_rgba = support(&[RGBA16F], &[RGBA16F]);
++    let policy = webgl2(only_rgba, enabled(false, true, false));
++    assert!(!policy.half_float_available);
++    assert!(!policy.float_available);
++    assert!(policy.webgl2_formats.is_empty());
++}
++
++#[test]
++fn webgl2_policy_without_renderbuffers() {
++    let textures_only = support(&[FLOAT_FORMATS, &[RGB16F]].concat(), &[]);
++    let policy = webgl2(textures_only, enabled(false, true, true));
++    assert!(!policy.half_float_available);
++    assert!(!policy.float_available);
++    assert!(policy.webgl2_formats.is_empty());
++}
++
++#[test]
++fn webgl2_policy_without_one_float_format() {
++    let without_packed = support(&FLOAT_FORMATS[..6], &FLOAT_FORMATS[..6]);
++    let policy = webgl2(without_packed, enabled(false, true, true));
++    assert!(policy.half_float_available);
++    assert!(!policy.float_available);
++    assert_eq!(policy.webgl2_formats, HALF_FLOAT_FORMATS);
++}
++
++#[test]
++fn webgl2_policy_when_nothing_renders() {
++    let policy = webgl2(
++        FloatColorBufferSupport::default(),
++        enabled(false, true, true),
++    );
++    assert_eq!(policy, FloatColorBufferPolicy::default());
++}
++
++#[test]
++fn webgl1_policy_on_desktop_gl() {
++    let none = webgl1(renders_to_everything(), false, enabled(false, false, false));
++    assert!(none.half_float_available);
++    assert!(!none.float_available);
++    assert!(none.webgl1_half_float_texture_formats.is_empty());
++    assert!(!none.webgl1_half_float_renderbuffers);
++    // Explicitly, and implicitly through OES_texture_half_float.
++    for enabled in [
++        enabled(false, true, false),
++        enabled(true, false, false),
++        enabled(true, true, false),
++    ] {
++        let policy = webgl1(renders_to_everything(), false, enabled);
++        assert_eq!(policy.webgl1_half_float_texture_formats, [RGBA16F, RGB16F]);
++        assert!(policy.webgl1_half_float_renderbuffers);
++        assert!(policy.webgl2_formats.is_empty());
++    }
++}
++
++#[test]
++fn webgl1_policy_on_desktop_gl_without_rgb16f() {
++    let without_rgb = support(&[RGBA16F], &[RGBA16F]);
++    let policy = webgl1(without_rgb, false, enabled(true, false, false));
++    assert_eq!(policy.webgl1_half_float_texture_formats, [RGBA16F]);
++}
++
++#[test]
++fn webgl1_policy_on_gles() {
++    // RGB16F, which the extension makes optional, is not offered on OpenGL ES.
++    let policy = webgl1(renders_to_everything(), true, enabled(true, false, false));
++    assert_eq!(policy.webgl1_half_float_texture_formats, [RGBA16F]);
++    let policy = webgl1(renders_to_half_floats(), true, enabled(false, true, false));
++    assert_eq!(policy.webgl1_half_float_texture_formats, [RGBA16F]);
++}
++
++#[test]
++fn webgl1_policy_without_half_float_textures() {
++    let policy = float_color_buffer_policy(
++        renders_to_everything(),
++        WebGLVersion::WebGL1,
++        false,
++        false,
++        enabled(false, false, false),
++    );
++    assert!(!policy.half_float_available);
++}
++
++#[test]
++fn webgl1_policy_when_rgba16f_does_not_render() {
++    // A texture without a renderbuffer is not enough, and nothing becomes renderable through
++    // OES_texture_half_float; renderbufferStorage still accepts the two formats, as it did
++    // before the formats were measured, but they are never complete.
++    for support in [
++        support(&[RGBA16F, RGB16F], &[]),
++        FloatColorBufferSupport::default(),
++    ] {
++        let policy = webgl1(support, false, enabled(true, false, false));
++        assert!(!policy.half_float_available);
++        assert!(policy.webgl1_half_float_texture_formats.is_empty());
++        assert!(policy.webgl1_half_float_renderbuffers);
++    }
++}
++
++const HALF_FLOAT_TEXTURES: &str = "OES_texture_half_float";
++const HALF_FLOAT_COLOR_BUFFERS: &str = "EXT_color_buffer_half_float";
++const FLOAT_COLOR_BUFFERS: &str = "EXT_color_buffer_float";
++
++/// Returns which of the half-float texture and the float and half-float color buffer extensions
++/// a WebGL 1 and a WebGL 2 context offer on the given GL implementation.
++fn float_extensions(
++    api_type: GlType,
++    float_color_buffers: FloatColorBufferSupport,
++    gl_extensions: &str,
++) -> [Vec<&'static str>; 2] {
++    thread_state::initialize(ThreadState::SCRIPT);
++    [WebGLVersion::WebGL1, WebGLVersion::WebGL2].map(|webgl_version| {
++        let supported =
++            supported_extensions(webgl_version, api_type, float_color_buffers, gl_extensions);
++        [
++            HALF_FLOAT_TEXTURES,
++            HALF_FLOAT_COLOR_BUFFERS,
++            FLOAT_COLOR_BUFFERS,
++        ]
++        .into_iter()
++        .filter(|name| supported.contains(name))
++        .collect()
++    })
++}
++
++#[test]
++fn float_color_buffers_on_desktop_gl() {
++    let [webgl1, webgl2] = float_extensions(
++        GlType::Gl,
++        renders_to_everything(),
++        "GL_ARB_half_float_pixel GL_ARB_texture_float",
++    );
++    assert_eq!(webgl1, [HALF_FLOAT_TEXTURES, HALF_FLOAT_COLOR_BUFFERS]);
++    assert_eq!(webgl2, [HALF_FLOAT_COLOR_BUFFERS, FLOAT_COLOR_BUFFERS]);
++}
++
++#[test]
++fn float_color_buffers_on_desktop_gl_that_renders_to_no_float_format() {
++    let [webgl1, webgl2] = float_extensions(
++        GlType::Gl,
++        FloatColorBufferSupport::default(),
++        "GL_ARB_half_float_pixel",
++    );
++    assert_eq!(webgl1, [HALF_FLOAT_TEXTURES]);
++    assert!(webgl2.is_empty());
++}
++
++#[test]
++fn float_color_buffers_on_gles_with_half_float_color_buffers() {
++    let [webgl1, webgl2] = float_extensions(
++        GlType::Gles,
++        renders_to_half_floats(),
++        "GL_OES_texture_half_float GL_EXT_color_buffer_half_float",
++    );
++    assert_eq!(webgl1, [HALF_FLOAT_TEXTURES, HALF_FLOAT_COLOR_BUFFERS]);
++    assert_eq!(webgl2, [HALF_FLOAT_COLOR_BUFFERS]);
++}
++
++#[test]
++fn float_color_buffers_on_gles_with_only_rgba16f() {
++    let [webgl1, webgl2] = float_extensions(
++        GlType::Gles,
++        support(&[RGBA16F], &[RGBA16F]),
++        "GL_OES_texture_half_float GL_EXT_color_buffer_half_float",
++    );
++    assert_eq!(webgl1, [HALF_FLOAT_TEXTURES, HALF_FLOAT_COLOR_BUFFERS]);
++    assert!(webgl2.is_empty());
++}
++
++#[test]
++fn float_color_buffers_on_gles_that_renders_to_no_float_format() {
++    let [webgl1, webgl2] = float_extensions(
++        GlType::Gles,
++        FloatColorBufferSupport::default(),
++        "GL_OES_texture_half_float",
++    );
++    assert_eq!(webgl1, [HALF_FLOAT_TEXTURES]);
++    assert!(webgl2.is_empty());
++}
++
++#[test]
++fn float_color_buffers_on_gles_without_half_float_textures() {
++    let [webgl1, webgl2] = float_extensions(GlType::Gles, renders_to_everything(), "");
++    // WebGL 1 has no half-float textures without one of their extensions.
++    assert!(webgl1.is_empty());
++    assert_eq!(webgl2, [HALF_FLOAT_COLOR_BUFFERS, FLOAT_COLOR_BUFFERS]);
++}
+diff --git a/tests/wpt/mozilla/meta/MANIFEST.json b/tests/wpt/mozilla/meta/MANIFEST.json
+index e5c0679d2f3..d25d41e5694 100644
+--- a/tests/wpt/mozilla/meta/MANIFEST.json
++++ b/tests/wpt/mozilla/meta/MANIFEST.json
+@@ -15647,6 +15647,20 @@
+        {}
+       ]
+      ],
++     "color-buffer-half-float-webgl1.html": [
++      "0db3ee7acf082c210b57f0376bbe502b58dbc9ab",
++      [
++       null,
++       {}
++      ]
++     ],
++     "color-buffer-half-float-webgl2.html": [
++      "b9d7969b0b87b458cfe102a307f23f9f53ad60dd",
++      [
++       null,
++       {}
++      ]
++     ],
+      "context-creation-error.html": [
+       "296bc918032200b6b1d88ff77abdccf502660fa2",
+       [
+diff --git a/tests/wpt/mozilla/meta/mozilla/webgl/color-buffer-half-float-webgl1.html.ini b/tests/wpt/mozilla/meta/mozilla/webgl/color-buffer-half-float-webgl1.html.ini
+new file mode 100644
+index 00000000000..77d926dd253
+--- /dev/null
++++ b/tests/wpt/mozilla/meta/mozilla/webgl/color-buffer-half-float-webgl1.html.ini
+@@ -0,0 +1,15 @@
++[color-buffer-half-float-webgl1.html]
++  [RGBA16F_EXT renderbuffer with EXT_color_buffer_half_float]
++    expected: FAIL
++
++  [RGBA16F_EXT renderbuffer with OES_texture_half_float]
++    expected: FAIL
++
++  [RGB16F_EXT renderbuffer with EXT_color_buffer_half_float]
++    expected: FAIL
++
++  [RGB16F_EXT renderbuffer with OES_texture_half_float]
++    expected: FAIL
++
++  [RGBA16F_EXT renderbuffer read back as RGBA/FLOAT]
++    expected: FAIL
+diff --git a/tests/wpt/mozilla/tests/mozilla/webgl/color-buffer-half-float-webgl1.html b/tests/wpt/mozilla/tests/mozilla/webgl/color-buffer-half-float-webgl1.html
+new file mode 100644
+index 00000000000..0db3ee7acf0
+--- /dev/null
++++ b/tests/wpt/mozilla/tests/mozilla/webgl/color-buffer-half-float-webgl1.html
+@@ -0,0 +1,90 @@
++<!doctype html>
++<meta charset="utf-8">
++<title>WebGL 1 half-float color buffers of EXT_color_buffer_half_float</title>
++<link rel="help" href="https://registry.khronos.org/webgl/extensions/EXT_color_buffer_half_float/">
++<script src="/resources/testharness.js"></script>
++<script src="/resources/testharnessreport.js"></script>
++<script>
++const RGBA16F_EXT = 0x881A;
++const RGB16F_EXT = 0x881B;
++const HALF_FLOAT_OES = 0x8D61;
++
++// A WebGL 1 context with EXTENSION enabled, which must make half-float color buffers renderable.
++function context(extension) {
++  const gl = document.createElement("canvas").getContext("webgl");
++  assert_true(!!gl, "WebGL context");
++  assert_implements_optional(gl.getSupportedExtensions().includes("EXT_color_buffer_half_float"), "EXT_color_buffer_half_float");
++  assert_true(!!gl.getExtension(extension), extension);
++  return gl;
++}
++
++// Allocates a 1x1 renderbuffer and attaches it; returns the storage error and the status.
++function renderbufferFramebuffer(gl, internalFormat) {
++  const rb = gl.createRenderbuffer();
++  gl.bindRenderbuffer(gl.RENDERBUFFER, rb);
++  gl.renderbufferStorage(gl.RENDERBUFFER, internalFormat, 1, 1);
++  const error = gl.getError();
++  gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer());
++  gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, rb);
++  return [error, gl.checkFramebufferStatus(gl.FRAMEBUFFER)];
++}
++
++for (const extension of ["EXT_color_buffer_half_float", "OES_texture_half_float"]) {
++  test(function() {
++    const gl = context(extension);
++    assert_array_equals(renderbufferFramebuffer(gl, RGBA16F_EXT), [gl.NO_ERROR, gl.FRAMEBUFFER_COMPLETE]);
++    gl.clearColor(0.25, 0.5, 0.75, 1);
++    gl.clear(gl.COLOR_BUFFER_BIT);
++    assert_equals(gl.getError(), gl.NO_ERROR, "clear");
++  }, `RGBA16F_EXT renderbuffer with ${extension}`);
++
++  test(function() {
++    const gl = context(extension);
++    // RGB16F_EXT is optional, but if it is accepted it must be complete.
++    const [error, status] = renderbufferFramebuffer(gl, RGB16F_EXT);
++    if (error == gl.NO_ERROR) {
++      assert_equals(status, gl.FRAMEBUFFER_COMPLETE);
++    } else {
++      assert_equals(error, gl.INVALID_ENUM);
++    }
++  }, `RGB16F_EXT renderbuffer with ${extension}`);
++
++  test(function() {
++    const gl = context(extension);
++    renderbufferFramebuffer(gl, RGBA16F_EXT);
++    gl.clearColor(0.25, 0.5, 0.75, 1);
++    gl.clear(gl.COLOR_BUFFER_BIT);
++    gl.getError();
++    // RGBA/UNSIGNED_BYTE cannot read a floating-point color buffer.
++    const pixel = new Uint8Array(4).fill(7);
++    gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
++    assert_not_equals(gl.getError(), gl.NO_ERROR, "readPixels");
++    assert_array_equals(Array.from(pixel), [7, 7, 7, 7]);
++  }, `RGBA16F_EXT renderbuffer is not read as RGBA/UNSIGNED_BYTE with ${extension}`);
++}
++
++test(function() {
++  const gl = context("OES_texture_half_float");
++  const texture = gl.createTexture();
++  gl.bindTexture(gl.TEXTURE_2D, texture);
++  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, HALF_FLOAT_OES, null);
++  gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer());
++  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
++  assert_equals(gl.checkFramebufferStatus(gl.FRAMEBUFFER), gl.FRAMEBUFFER_COMPLETE);
++  gl.clearColor(0.25, 0.5, 0.75, 1);
++  gl.clear(gl.COLOR_BUFFER_BIT);
++  assert_equals(gl.getError(), gl.NO_ERROR, "clear");
++}, "RGBA/HALF_FLOAT_OES texture with OES_texture_half_float");
++
++test(function() {
++  const gl = context("EXT_color_buffer_half_float");
++  assert_array_equals(renderbufferFramebuffer(gl, RGBA16F_EXT), [gl.NO_ERROR, gl.FRAMEBUFFER_COMPLETE]);
++  gl.clearColor(0.25, 0.5, 0.75, 1);
++  gl.clear(gl.COLOR_BUFFER_BIT);
++  assert_equals(gl.getError(), gl.NO_ERROR, "clear");
++  const pixel = new Float32Array(4);
++  gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.FLOAT, pixel);
++  assert_equals(gl.getError(), gl.NO_ERROR, "readPixels");
++  assert_array_equals(Array.from(pixel), [0.25, 0.5, 0.75, 1]);
++}, "RGBA16F_EXT renderbuffer read back as RGBA/FLOAT");
++</script>
+diff --git a/tests/wpt/mozilla/tests/mozilla/webgl/color-buffer-half-float-webgl2.html b/tests/wpt/mozilla/tests/mozilla/webgl/color-buffer-half-float-webgl2.html
+new file mode 100644
+index 00000000000..b9d7969b0b8
+--- /dev/null
++++ b/tests/wpt/mozilla/tests/mozilla/webgl/color-buffer-half-float-webgl2.html
+@@ -0,0 +1,139 @@
++<!doctype html>
++<meta charset="utf-8">
++<title>EXT_color_buffer_half_float alone makes R16F, RG16F and RGBA16F color-renderable in WebGL 2</title>
++<link rel="help" href="https://registry.khronos.org/webgl/extensions/EXT_color_buffer_half_float/">
++<script src="/resources/testharness.js"></script>
++<script src="/resources/testharnessreport.js"></script>
++<script>
++const CLEAR_COLOR = [0.25, 0.5, 0.75, 0.5];
++const HALF_FLOAT_FORMATS = { R16F: 1, RG16F: 2, RGBA16F: 4 };
++const FLOAT_FORMATS = { R32F: 1, RG32F: 2, RGBA32F: 4, R11F_G11F_B10F: 3 };
++
++function context(extensions) {
++  const gl = document.createElement("canvas").getContext("webgl2");
++  assert_true(!!gl, "WebGL 2 context");
++  for (const extension of extensions) {
++    assert_implements_optional(!!gl.getExtension(extension), extension);
++  }
++  return gl;
++}
++
++function textureFramebuffer(gl, internalFormat) {
++  gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
++  gl.texStorage2D(gl.TEXTURE_2D, 1, internalFormat, 1, 1);
++  assert_equals(gl.getError(), gl.NO_ERROR, "texStorage2D");
++  gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer());
++  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, gl.getParameter(gl.TEXTURE_BINDING_2D), 0);
++  return gl.checkFramebufferStatus(gl.FRAMEBUFFER);
++}
++
++function renderbufferFramebuffer(gl, internalFormat) {
++  const rb = gl.createRenderbuffer();
++  gl.bindRenderbuffer(gl.RENDERBUFFER, rb);
++  gl.renderbufferStorage(gl.RENDERBUFFER, internalFormat, 1, 1);
++  assert_equals(gl.getError(), gl.NO_ERROR, "renderbufferStorage");
++  gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer());
++  gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, rb);
++  return gl.checkFramebufferStatus(gl.FRAMEBUFFER);
++}
++
++// Clears the bound framebuffer and reads it back; missing green and blue read as zero, a missing
++// alpha as one.
++function checkClear(gl, components) {
++  gl.clearColor(...CLEAR_COLOR);
++  gl.clear(gl.COLOR_BUFFER_BIT);
++  const pixel = new Float32Array(4);
++  gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.FLOAT, pixel);
++  assert_equals(gl.getError(), gl.NO_ERROR, "clear and readPixels");
++  const expected = CLEAR_COLOR.map((value, i) => i < components ? value : i == 3 ? 1 : 0);
++  assert_array_equals(Array.from(pixel), expected, "pixel");
++}
++
++function checkSamples(gl, internalFormat) {
++  const samples = gl.getInternalformatParameter(gl.RENDERBUFFER, internalFormat, gl.SAMPLES);
++  assert_equals(gl.getError(), gl.NO_ERROR, "SAMPLES query");
++  assert_true(samples instanceof Int32Array, "SAMPLES is an Int32Array");
++  for (let i = 0; i < samples.length; i++) {
++    assert_greater_than(samples[i], 0, "sample count");
++    if (i > 0) {
++      assert_less_than(samples[i], samples[i - 1], "sample counts descend");
++    }
++  }
++}
++
++for (const [format, components] of Object.entries(HALF_FLOAT_FORMATS)) {
++  test(function() {
++    const gl = context(["EXT_color_buffer_half_float"]);
++    assert_equals(textureFramebuffer(gl, gl[format]), gl.FRAMEBUFFER_COMPLETE, "status");
++    checkClear(gl, components);
++  }, `${format} texture with EXT_color_buffer_half_float`);
++
++  test(function() {
++    const gl = context(["EXT_color_buffer_half_float"]);
++    assert_equals(renderbufferFramebuffer(gl, gl[format]), gl.FRAMEBUFFER_COMPLETE, "status");
++    checkSamples(gl, gl[format]);
++    checkClear(gl, components);
++  }, `${format} renderbuffer with EXT_color_buffer_half_float`);
++}
++
++test(function() {
++  const gl = context(["EXT_color_buffer_half_float"]);
++  assert_not_equals(textureFramebuffer(gl, gl.RGB16F), gl.FRAMEBUFFER_COMPLETE, "texture status");
++  gl.bindRenderbuffer(gl.RENDERBUFFER, gl.createRenderbuffer());
++  gl.renderbufferStorage(gl.RENDERBUFFER, gl.RGB16F, 1, 1);
++  assert_equals(gl.getError(), gl.INVALID_ENUM, "renderbufferStorage");
++  assert_equals(gl.getInternalformatParameter(gl.RENDERBUFFER, gl.RGB16F, gl.SAMPLES), null, "SAMPLES");
++  assert_equals(gl.getError(), gl.INVALID_ENUM, "SAMPLES error");
++}, "RGB16F with EXT_color_buffer_half_float");
++
++test(function() {
++  const gl = context(["EXT_color_buffer_half_float"]);
++  gl.bindRenderbuffer(gl.RENDERBUFFER, gl.createRenderbuffer());
++  for (const format of Object.keys(FLOAT_FORMATS)) {
++    assert_equals(textureFramebuffer(gl, gl[format]), gl.FRAMEBUFFER_INCOMPLETE_ATTACHMENT, `${format} texture`);
++    gl.renderbufferStorage(gl.RENDERBUFFER, gl[format], 1, 1);
++    assert_equals(gl.getError(), gl.INVALID_ENUM, `${format} renderbuffer`);
++  }
++}, "32-bit and packed float formats with only EXT_color_buffer_half_float");
++
++for (const extensions of [
++  ["EXT_color_buffer_half_float", "EXT_color_buffer_float"],
++  ["EXT_color_buffer_float", "EXT_color_buffer_half_float"],
++]) {
++  test(function() {
++    const gl = context(extensions);
++    for (const [format, components] of Object.entries({ ...HALF_FLOAT_FORMATS, ...FLOAT_FORMATS })) {
++      assert_equals(textureFramebuffer(gl, gl[format]), gl.FRAMEBUFFER_COMPLETE, `${format} texture`);
++      checkClear(gl, components);
++      assert_equals(renderbufferFramebuffer(gl, gl[format]), gl.FRAMEBUFFER_COMPLETE, `${format} renderbuffer`);
++      checkClear(gl, components);
++    }
++    assert_not_equals(textureFramebuffer(gl, gl.RGB16F), gl.FRAMEBUFFER_COMPLETE, "RGB16F texture");
++    gl.renderbufferStorage(gl.RENDERBUFFER, gl.RGB16F, 1, 1);
++    assert_equals(gl.getError(), gl.INVALID_ENUM, "RGB16F renderbuffer");
++  }, `${extensions.join(" then ")}`);
++}
++
++// copyTexImage2D with an unsized format from an RGBA16F image gives an image whose effective
++// format is RGB16F or RGBA16F (OpenGL ES 3.0.6 section 3.8.5).
++for (const extension of ["EXT_color_buffer_half_float", "EXT_color_buffer_float"]) {
++  for (const [unsized, renderable] of [["RGBA", true], ["RGB", false]]) {
++    test(function() {
++      const gl = context([extension]);
++      assert_equals(textureFramebuffer(gl, gl.RGBA16F), gl.FRAMEBUFFER_COMPLETE, "source status");
++      gl.clearColor(...CLEAR_COLOR);
++      gl.clear(gl.COLOR_BUFFER_BIT);
++      const copy = gl.createTexture();
++      gl.bindTexture(gl.TEXTURE_2D, copy);
++      gl.copyTexImage2D(gl.TEXTURE_2D, 0, gl[unsized], 0, 0, 1, 1, 0);
++      assert_equals(gl.getError(), gl.NO_ERROR, "copyTexImage2D");
++      gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer());
++      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, copy, 0);
++      const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
++      assert_equals(status, renderable ? gl.FRAMEBUFFER_COMPLETE : gl.FRAMEBUFFER_INCOMPLETE_ATTACHMENT, "status");
++      gl.clear(gl.COLOR_BUFFER_BIT);
++      assert_equals(gl.getError(), renderable ? gl.NO_ERROR : gl.INVALID_FRAMEBUFFER_OPERATION, "clear");
++    }, `Unsized ${unsized} copy of an RGBA16F image with ${extension}`);
++  }
++}
++</script>

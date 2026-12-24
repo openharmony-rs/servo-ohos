@@ -1,0 +1,2342 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jonathan Schwender <schwenderjonathan@gmail.com>
+Date: Wed, 23 Dec 2026 09:24:39 +0000
+Subject: [PATCH] webgl: Use the read framebuffer as the source of WebGL 2
+ reads
+
+readPixels and the IMPLEMENTATION_COLOR_READ_FORMAT and
+IMPLEMENTATION_COLOR_READ_TYPE queries read from the framebuffer bound to
+READ_FRAMEBUFFER (OpenGL ES 3.0.6 section 4.3.2), which WebGL 2 binds
+separately from the draw framebuffer. Servo checked the draw framebuffer
+instead: its completeness, whether it had a color attachment, the format
+and type pairs it accepts and the size the read was clipped to. With two
+different framebuffers bound, a complete read framebuffer could not be
+read while the draw framebuffer was incomplete or had only a depth image,
+an incomplete read framebuffer was read without an error, pixels inside
+the read framebuffer were skipped and pixels outside it were overwritten
+when the two sizes differed, and an RGBA8 read framebuffer rejected
+RGBA/UNSIGNED_BYTE while an RGBA32F framebuffer was bound for drawing.
+
+readPixels into an array, readPixels into a pixel pack buffer and the
+two queries now share one validation of the read framebuffer: it must be
+complete (INVALID_FRAMEBUFFER_OPERATION; the queries keep returning null
+with INVALID_OPERATION), its read buffer must have an image
+(INVALID_OPERATION), and the accepted pairs and the size come from that
+image. readPixels also rejects a complete multisampled framebuffer bound
+for reading with INVALID_OPERATION, which until now only GL reported; the
+canvas stays readable. An array read is clipped to the read framebuffer;
+a read into a pixel pack buffer is skipped when it lies wholly outside it
+and otherwise sent as requested, leaving the pixels outside to GL, which
+the Mesa drivers tested do not write.
+
+Once a read has passed validation, the uninitialized attachments of a
+read framebuffer that is not bound for drawing are cleared the way
+blitFramebuffer does, by binding it for drawing and restoring the draw
+binding. That clear, which drawing uses too, cleared every color
+attachment selected by the draw buffers with one glClear once any
+attachment was new, and marked every attachment initialized: an image
+already written was cleared, an image no draw buffer selected or one
+attached while RASTERIZER_DISCARD was enabled was marked initialized
+without being cleared, and an integer image was cleared with glClear,
+whose result is undefined for it. Now each uninitialized image is
+cleared on its own: in WebGL 2 the draw buffers select only the images
+to clear and ClearBufferfv, ClearBufferiv or ClearBufferuiv clears each
+one by the component type of its format, with scissor test and
+rasterizer discard disabled and the write masks set, and all of that
+state is restored afterwards; only the images cleared are marked
+initialized. WebGL 1 has one color attachment, which it still clears
+with glClear. For drawing this means that attaching a new image no
+longer clears the written ones, and that the images not selected by the
+draw buffers are initialized as well.
+
+The read framebuffer's status, size and initialization have to be
+current for this:
+- renderbufferStorage notified the renderbuffer's last framebuffer before
+  recording the new size, and reset the initialization of the draw
+  framebuffer only. So a renderbuffer attached to a framebuffer bound
+  only to READ_FRAMEBUFFER and then allocated stayed incomplete, which
+  with this patch's read check alone would have failed reads with
+  INVALID_FRAMEBUFFER_OPERATION; a re-allocated one kept its old size and
+  was read without being cleared; one re-allocated with a size of zero
+  stayed complete. The renderbuffer now records its size first and
+  updates the framebuffer it was last attached to and the framebuffers
+  bound for drawing and for reading, and only after a successful request.
+- A framebuffer also forgot its initialization only for the renderbuffer
+  it was last attached to: binding a framebuffer whose renderbuffer had
+  been allocated again through another framebuffer read the old pixels.
+  Binding a framebuffer now checks its attachments' initialization again.
+- Defining a texture image or copying into it updated the framebuffer
+  the texture was last attached to and the draw binding, texStorage
+  updated only the former and generateMipmap neither. A texture attached
+  to separate read and draw framebuffers left the read framebuffer
+  incomplete or with its old size. All of these now update the last
+  framebuffer and both bound ones in one place.
+- A framebuffer was complete with a renderbuffer without storage next to
+  another image, also when enabling an extension later makes that image
+  renderable, and with a texture layer outside the attached image.
+  Completeness now requires storage for every renderbuffer and a layer
+  inside the image; texture storage keeps the layer count of array
+  textures and generated mipmaps record their depth for that.
+- The format, size and completeness of a cube map attachment came from
+  its positive X face, whatever face was attached. They now come from
+  the attached face.
+
+A canvas resize re-bound the draw framebuffer with FRAMEBUFFER, which
+also moved GL's read binding to it, and did not restore a read
+framebuffer; with the surface backend here, the resize itself replaces a
+read binding to an explicit framebuffer with the canvas. With separate
+bindings, readPixels then read the draw framebuffer or the canvas. Each
+binding is now restored with its own target.
+
+Deleting a framebuffer cleared only the draw binding, and it bound the
+default framebuffer to the target of the framebuffer's last bind call
+rather than to the binding being cleared:
+- The read binding kept the deleted framebuffer. With the pairs taken
+  from the read binding, readPixels from the default framebuffer after
+  deleting an integer framebuffer bound to FRAMEBUFFER would have
+  rejected RGBA/UNSIGNED_BYTE; before this patch the pairs came from the
+  draw binding, which deletion did reset.
+- Deleting a framebuffer bound to FRAMEBUFFER while another one was
+  bound to READ_FRAMEBUFFER moved GL's read binding to the default
+  framebuffer, so readPixels read the canvas although
+  READ_FRAMEBUFFER_BINDING still named the other framebuffer.
+- Deleting a framebuffer bound to DRAW_FRAMEBUFFER and then to
+  READ_FRAMEBUFFER by separate calls never bound the default framebuffer
+  for drawing: GL's draw binding fell back to framebuffer 0, which is not
+  the canvas when the canvas is backed by a framebuffer object, and the
+  alpha masking of a canvas without alpha was not restored. With the two
+  calls the other way round, the read binding had the same problem.
+- Deleting a framebuffer that was already deleted compared its GL name
+  with the name of the draw binding. GL can give that name to a new
+  framebuffer, which then lost its binding; if the deleted framebuffer
+  had never been bound, the script thread panicked on its missing target.
+Deleting a deleted framebuffer now does nothing, and otherwise each
+binding to the framebuffer is reset, with DRAW_FRAMEBUFFER (FRAMEBUFFER
+in WebGL 1) and READ_FRAMEBUFFER as the targets, as OpenGL ES 3.0
+section 4.4.1 requires.
+
+getParameter(DRAW_BUFFERi) read the draw buffers of the read binding,
+and the read buffer for the default framebuffer. It now reads the draw
+binding and the default framebuffer's draw buffer; otherwise deleting a
+framebuffer bound only for reading would have turned DRAW_BUFFER0 into
+BACK while drawing still went to the draw framebuffer.
+
+The WebGL 1 read path is unchanged, but WebGL 1 shares the deletion,
+storage, texture update, completeness and initialization changes. Three
+readers still use the draw framebuffer while GL reads the read
+framebuffer: copyTexImage2D and copyTexSubImage2D validate and initialize
+it, and copyTexImage2D takes the source format from it (their code is
+shared with WebGL 1), and the canvas snapshot behind toDataURL,
+drawImage and texImage2D with the canvas (get_image_data) validates it
+and clips to its size, although it should read the drawing buffer
+whatever is bound.
+
+The pairs and the effective attachment formats come from the backport
+of #49404 earlier in this series; the float read test relies on
+EXT_color_buffer_float from the backport of #50232. The backport of
+#50255 makes the first clearBuffer* call on a new attachment initialize
+it first, which reading a separately bound framebuffer relies on: before
+it, that read cleared the pixels clearBuffer* had written. The
+initialization itself predates this patch; the deletion changes do not
+depend on any of these.
+
+Testing: Six new tests. read-pixels-read-framebuffer.html records the
+implementation pair of normalized, float, integer and second-attachment
+read framebuffers and checks that the draw binding does not change it,
+reads each with its required pair, and covers the deletion cases, the
+default framebuffer's independent read and draw buffers, reading it
+after readBuffer(NONE), and canvas resizes with separate bindings.
+read-pixels-incomplete-read-framebuffer.html covers both completeness
+permutations with both destinations and both queries, and a
+multisampled read framebuffer. read-pixels-read-framebuffer-size.html
+reads a wider and a narrower read framebuffer at non-zero origins into
+an array and a pixel pack buffer, reads into a pixel pack buffer across
+both edges and with skipped pixels, checks the binding and contents of a
+draw framebuffer and of the canvas as draw framebuffer, and allocates a
+renderbuffer of a framebuffer bound only to READ_FRAMEBUFFER after
+attaching it, larger, smaller and with a size of zero.
+delete-framebuffer-twice.html deletes a deleted framebuffer while a new
+one is bound, in WebGL 1 and WebGL 2.
+read-framebuffer-initialization.html reads back the first clearBufferfv
+and clearBufferuiv of a renderbuffer into an array and a pixel pack
+buffer with only READ_FRAMEBUFFER bound, checks with the framebuffer
+bound for reading only and for both that a written attachment survives
+the initialization of a new one, and that a new attachment is
+initialized while no draw buffer selects it and while RASTERIZER_DISCARD
+is enabled, checks the same for drawing, reads a renderbuffer shared by
+two framebuffers and allocated again while neither is bound, and
+allocates, defines, resizes and generates the mipmaps of a texture
+attached to separate read and draw framebuffers. Re-allocated
+renderbuffers are filled red first, which the GL drivers tested keep.
+framebuffer-attached-image.html checks renderbuffers without storage or
+of size zero next to a complete attachment (also in WebGL 1 and with an
+extension enabled), texture layers inside and outside the attached
+image, a cube face defined without the positive X face, a larger face
+than the positive X face, and the read pair of an RGBA32F face.
+draw-buffers.html passes one more subtest.
+
+Validation: release build with the QuickJS engine on a desktop GL host; at the tip of this series the 60 subtests of the six new tests pass, with a hardware GPU driver and with Mesa llvmpipe. At the parent of this patch 9 of the 10 subtests of read-pixels-read-framebuffer (all but the readBuffer(NONE) one), all four of read-pixels-incomplete-read-framebuffer, six of the nine of read-pixels-read-framebuffer-size (the new renderbuffers read as zero on this driver either way, and the larger one fits the canvas size), 14 of the 19 of read-framebuffer-initialization (the first clearBufferfv is read through the draw binding there, and three of the texture changes reach both framebuffers) and 11 of the 16 of framebuffer-attached-image (the others are controls that hold before this patch) fail, and delete-framebuffer-twice crashes: the driver gives a deleted framebuffer's name to the next framebuffer created, and the script thread panics on the missing target, as on the series' base. Over the conformance2 renderbuffers and rendering directories and the WebGL 1 renderbuffer tests, the only difference between the parent and this patch is draw-buffers.html #23, which now passes, with each driver (framebuffer-to-texture #9 flips intermittently). The series' WPT run is described in the backport of #49404.
+AI-assisted: Yes (agent session; change and tests written by the agent)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ .../dom/webgl/webgl2renderingcontext.rs       | 155 +++++++-----
+ .../script/dom/webgl/webglframebuffer.rs      | 181 +++++++++----
+ .../script/dom/webgl/webglrenderbuffer.rs     |  24 +-
+ .../script/dom/webgl/webglrenderingcontext.rs |  80 +++---
+ components/script/dom/webgl/webgltexture.rs   |  49 +++-
+ components/shared/canvas/webgl.rs             |  11 +-
+ components/webgl/webgl_thread.rs              |  82 +++++-
+ tests/wpt/mozilla/meta/MANIFEST.json          |  42 +++
+ .../webgl/delete-framebuffer-twice.html       |  59 +++++
+ .../webgl/framebuffer-attached-image.html     | 150 +++++++++++
+ .../read-framebuffer-initialization.html      | 233 +++++++++++++++++
+ ...ad-pixels-incomplete-read-framebuffer.html | 123 +++++++++
+ .../read-pixels-read-framebuffer-size.html    | 195 ++++++++++++++
+ .../webgl/read-pixels-read-framebuffer.html   | 239 ++++++++++++++++++
+ .../rendering/draw-buffers.html.ini           |   3 -
+ 15 files changed, 1441 insertions(+), 185 deletions(-)
+ create mode 100644 tests/wpt/mozilla/tests/mozilla/webgl/delete-framebuffer-twice.html
+ create mode 100644 tests/wpt/mozilla/tests/mozilla/webgl/framebuffer-attached-image.html
+ create mode 100644 tests/wpt/mozilla/tests/mozilla/webgl/read-framebuffer-initialization.html
+ create mode 100644 tests/wpt/mozilla/tests/mozilla/webgl/read-pixels-incomplete-read-framebuffer.html
+ create mode 100644 tests/wpt/mozilla/tests/mozilla/webgl/read-pixels-read-framebuffer-size.html
+ create mode 100644 tests/wpt/mozilla/tests/mozilla/webgl/read-pixels-read-framebuffer.html
+
+diff --git a/components/script/dom/webgl/webgl2renderingcontext.rs b/components/script/dom/webgl/webgl2renderingcontext.rs
+index 93b889df348..1852a70991c 100644
+--- a/components/script/dom/webgl/webgl2renderingcontext.rs
++++ b/components/script/dom/webgl/webgl2renderingcontext.rs
+@@ -134,6 +134,17 @@ struct ReadPixelsSizes {
+     size: usize,
+ }
+ 
++/// The framebuffer that a read takes its pixels from.
++struct ReadSource {
++    /// The framebuffer bound to `READ_FRAMEBUFFER` and its width and height; `None` for the
++    /// default framebuffer, whose size is only queried when a read needs it.
++    framebuffer: Option<(DomRoot<WebGLFramebuffer>, (i32, i32))>,
++    /// The `format`/`type` pairs `readPixels` accepts: first the one OpenGL ES 3.0.6 section
++    /// 4.3.2 requires for the read buffer's component type, then the implementation-chosen pair
++    /// (table 3.15).
++    accepted: &'static [(u32, u32)],
++}
++
+ impl WebGL2RenderingContext {
+     fn new_inherited(base: &WebGLRenderingContext) -> WebGL2RenderingContext {
+         let samplers = (0..base.limits().max_combined_texture_image_units)
+@@ -373,37 +384,90 @@ impl WebGL2RenderingContext {
+         }
+     }
+ 
+-    /// Returns the `format`/`type` pairs accepted by `readPixels` for the current read buffer:
+-    /// first, the one required by OpenGL ES 3.0.6 section 4.3.2 for its component type, then
+-    /// the implementation-chosen pair (table 3.15); `InvalidOperation` if it has no image.
+-    fn accepted_read_pixels_format_types(&self) -> WebGLResult<&'static [(u32, u32)]> {
+-        let Some(fb) = self.base.get_draw_framebuffer_slot().get() else {
++    /// Validates the framebuffer bound to `READ_FRAMEBUFFER` as the source of a read (OpenGL ES
++    /// 3.0.6 section 4.3.2): `InvalidFramebufferOperation` if it is incomplete, `InvalidOperation`
++    /// if its read buffer has no image.
++    fn read_source(&self) -> WebGLResult<ReadSource> {
++        let Some(fb) = self.base.get_read_framebuffer_slot().get() else {
+             if self.default_fb_readbuffer.get() == constants::NONE {
+                 return Err(InvalidOperation);
+             }
+-            return Ok(&[(constants::RGBA, constants::UNSIGNED_BYTE)]);
++            return Ok(ReadSource {
++                framebuffer: None,
++                accepted: &[(constants::RGBA, constants::UNSIGNED_BYTE)],
++            });
+         };
++        if fb.check_status() != constants::FRAMEBUFFER_COMPLETE {
++            return Err(InvalidFramebufferOperation);
++        }
+         if fb.attachment(fb.read_buffer()).is_none() {
+             return Err(InvalidOperation);
+         }
+-        // An opaque framebuffer's color image is an RGBA8 texture allocated outside of script.
+-        let Some(format) = fb.attachment_effective_format(fb.read_buffer()) else {
+-            return Ok(&[(constants::RGBA, constants::UNSIGNED_BYTE)]);
+-        };
+-        Ok(match format.component_type().ok_or(InvalidOperation)? {
+-            TexComponentType::UnsignedNormalized if format == TexFormat::RGB10A2 => &[
+-                (constants::RGBA, constants::UNSIGNED_BYTE),
+-                (constants::RGBA, constants::UNSIGNED_INT_2_10_10_10_REV),
+-            ],
+-            TexComponentType::UnsignedNormalized | TexComponentType::SignedNormalized => {
+-                &[(constants::RGBA, constants::UNSIGNED_BYTE)]
++        let size = fb.size().ok_or(InvalidOperation)?;
++        let accepted: &'static [(u32, u32)] = match fb.attachment_effective_format(fb.read_buffer())
++        {
++            // An opaque framebuffer's color image is an RGBA8 texture allocated outside of script.
++            None => &[(constants::RGBA, constants::UNSIGNED_BYTE)],
++            Some(format) => match format.component_type().ok_or(InvalidOperation)? {
++                TexComponentType::UnsignedNormalized if format == TexFormat::RGB10A2 => &[
++                    (constants::RGBA, constants::UNSIGNED_BYTE),
++                    (constants::RGBA, constants::UNSIGNED_INT_2_10_10_10_REV),
++                ],
++                TexComponentType::UnsignedNormalized | TexComponentType::SignedNormalized => {
++                    &[(constants::RGBA, constants::UNSIGNED_BYTE)]
++                },
++                TexComponentType::Float => &[(constants::RGBA, constants::FLOAT)],
++                TexComponentType::SignedInt => &[(constants::RGBA_INTEGER, constants::INT)],
++                TexComponentType::UnsignedInt => {
++                    &[(constants::RGBA_INTEGER, constants::UNSIGNED_INT)]
++                },
+             },
+-            TexComponentType::Float => &[(constants::RGBA, constants::FLOAT)],
+-            TexComponentType::SignedInt => &[(constants::RGBA_INTEGER, constants::INT)],
+-            TexComponentType::UnsignedInt => &[(constants::RGBA_INTEGER, constants::UNSIGNED_INT)],
++        };
++        Ok(ReadSource {
++            framebuffer: Some((fb, size)),
++            accepted,
+         })
+     }
+ 
++    /// Validates the read source of `readPixels`, which cannot read a multisampled framebuffer
++    /// (`InvalidOperation`).
++    fn read_pixels_source(&self) -> WebGLResult<ReadSource> {
++        let source = self.read_source()?;
++        if source
++            .framebuffer
++            .as_ref()
++            .is_some_and(|(fb, _)| fb.is_multisampled())
++        {
++            return Err(InvalidOperation);
++        }
++        Ok(source)
++    }
++
++    /// Returns the width and height of the read source.
++    fn read_source_size(&self, source: &ReadSource) -> (i32, i32) {
++        match &source.framebuffer {
++            Some((_, size)) => *size,
++            None => (
++                self.base.DrawingBufferWidth(),
++                self.base.DrawingBufferHeight(),
++            ),
++        }
++    }
++
++    /// Clears the uninitialized attachments of the read source, once a read has passed
++    /// validation and is about to be sent.
++    fn initialize_read_source(&self, source: &ReadSource) {
++        let Some((fb, _)) = &source.framebuffer else {
++            return;
++        };
++        match self.base.get_draw_framebuffer_slot().get() {
++            Some(draw_fb) if draw_fb == *fb => {
++                fb.check_status_for_rendering();
++            },
++            draw_fb => fb.initialize_for_reading(draw_fb.as_deref()),
++        }
++    }
++
+     fn calc_read_pixel_formats(
+         &self,
+         pixel_type: u32,
+@@ -528,17 +592,12 @@ impl WebGL2RenderingContext {
+         dst: &mut ArrayBufferView,
+         dst_elem_offset: u32,
+     ) {
+-        handle_potential_webgl_error!(self.base, self.base.validate_read_framebuffer(), return);
++        let source = handle_potential_webgl_error!(self.base, self.read_pixels_source(), return);
+ 
+         if self.bound_pixel_pack_buffer.get().is_some() {
+             return self.base.webgl_error(InvalidOperation);
+         }
+ 
+-        let accepted = match self.accepted_read_pixels_format_types() {
+-            Ok(accepted) => accepted,
+-            Err(error) => return self.base.webgl_error(error),
+-        };
+-
+         let dst_byte_offset = {
+             let dst_elem_size = dst.get_array_type().byte_size().unwrap();
+             dst_elem_offset as usize * dst_elem_size
+@@ -558,7 +617,7 @@ impl WebGL2RenderingContext {
+         if !allowed_array_types.contains(&dst_array_type) {
+             return self.base.webgl_error(InvalidOperation);
+         }
+-        if !accepted.contains(&(format, pixel_type)) {
++        if !source.accepted.contains(&(format, pixel_type)) {
+             return self.base.webgl_error(InvalidOperation);
+         }
+ 
+@@ -586,13 +645,7 @@ impl WebGL2RenderingContext {
+                 margin_top * row_stride
+         };
+         let src_rect = {
+-            let (fb_width, fb_height) = handle_potential_webgl_error!(
+-                self.base,
+-                self.base
+-                    .get_current_framebuffer_size()
+-                    .ok_or(InvalidOperation),
+-                return
+-            );
++            let (fb_width, fb_height) = self.read_source_size(&source);
+             let src_origin = Point2D::new(x, y);
+             let src_size = Size2D::new(width as u32, height as u32);
+             let fb_size = Size2D::new(fb_width as u32, fb_height as u32);
+@@ -611,6 +664,7 @@ impl WebGL2RenderingContext {
+             return
+         );
+ 
++        self.initialize_read_source(&source);
+         let (sender, receiver) = generic_channel::channel().unwrap();
+         self.base.send_command(WebGLCommand::ReadPixels(
+             src_rect, format, pixel_type, sender,
+@@ -1029,10 +1083,6 @@ impl WebGL2RenderingContext {
+             data: data.into_shared_memory().into(),
+         });
+         // TODO: Hint/tex_parameter
+-
+-        if let Some(fb) = self.base.bound_draw_framebuffer() {
+-            fb.invalidate_texture(texture);
+-        }
+     }
+ }
+ 
+@@ -1120,12 +1170,8 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
+             constants::IMPLEMENTATION_COLOR_READ_FORMAT |
+             constants::IMPLEMENTATION_COLOR_READ_TYPE => {
+                 // The WebGL spec makes an incomplete framebuffer INVALID_OPERATION here.
+-                let (format, pixel_type) = match self
+-                    .base
+-                    .validate_framebuffer()
+-                    .and_then(|()| self.accepted_read_pixels_format_types())
+-                {
+-                    Ok(accepted) => accepted[accepted.len() - 1],
++                let (format, pixel_type) = match self.read_source() {
++                    Ok(source) => source.accepted[source.accepted.len() - 1],
+                     Err(_) => {
+                         self.base.webgl_error(InvalidOperation);
+                         return rval.set(NullValue());
+@@ -1232,13 +1278,13 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
+                 return;
+             },
+             constants::DRAW_BUFFER0..=constants::DRAW_BUFFER15 => {
+-                let buffer = match self.base.get_read_framebuffer_slot().get() {
++                let buffer = match self.base.get_draw_framebuffer_slot().get() {
+                     Some(fb) => {
+                         let idx = parameter - constants::DRAW_BUFFER0;
+                         fb.draw_buffer_i(idx as usize)
+                     },
+                     None if parameter == constants::DRAW_BUFFER0 => {
+-                        self.default_fb_readbuffer.get()
++                        self.default_fb_drawbuffer.get()
+                     },
+                     None => constants::NONE,
+                 };
+@@ -2366,16 +2412,12 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
+         pixel_type: u32,
+         dst_byte_offset: i64,
+     ) {
+-        handle_potential_webgl_error!(self.base, self.base.validate_read_framebuffer(), return);
++        let source = handle_potential_webgl_error!(self.base, self.read_pixels_source(), return);
+ 
+         let dst = match self.bound_pixel_pack_buffer.get() {
+             Some(buffer) => buffer,
+             None => return self.base.webgl_error(InvalidOperation),
+         };
+-        let accepted = match self.accepted_read_pixels_format_types() {
+-            Ok(accepted) => accepted,
+-            Err(error) => return self.base.webgl_error(error),
+-        };
+ 
+         if dst_byte_offset < 0 {
+             return self.base.webgl_error(InvalidValue);
+@@ -2396,7 +2438,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
+             .byte_size()
+             .expect("readPixels pixel types map to scalar array types") *
+             elements_per_pixel;
+-        if !accepted.contains(&(format, pixel_type)) {
++        if !source.accepted.contains(&(format, pixel_type)) {
+             return self.base.webgl_error(InvalidOperation);
+         }
+ 
+@@ -2414,13 +2456,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
+         }
+ 
+         {
+-            let (fb_width, fb_height) = handle_potential_webgl_error!(
+-                self.base,
+-                self.base
+-                    .get_current_framebuffer_size()
+-                    .ok_or(InvalidOperation),
+-                return
+-            );
++            let (fb_width, fb_height) = self.read_source_size(&source);
+             let src_origin = Point2D::new(x, y);
+             let src_size = Size2D::new(width as u32, height as u32);
+             let fb_size = Size2D::new(fb_width as u32, fb_height as u32);
+@@ -2430,6 +2466,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
+         }
+         let src_rect = Rect::new(Point2D::new(x, y), Size2D::new(width, height));
+ 
++        self.initialize_read_source(&source);
+         self.base.send_command(WebGLCommand::PixelStorei(
+             constants::PACK_ALIGNMENT,
+             self.base.get_texture_packing_alignment() as _,
+diff --git a/components/script/dom/webgl/webglframebuffer.rs b/components/script/dom/webgl/webglframebuffer.rs
+index c92775a9023..460ec6599a6 100644
+--- a/components/script/dom/webgl/webglframebuffer.rs
++++ b/components/script/dom/webgl/webglframebuffer.rs
+@@ -26,10 +26,11 @@ use crate::dom::bindings::reflector::DomGlobal;
+ #[cfg(feature = "webxr")]
+ use crate::dom::bindings::root::MutNullableDom;
+ use crate::dom::bindings::root::{Dom, DomRoot};
++use crate::dom::webgl::validations::types::TexImageTarget;
+ use crate::dom::webgl::webglobject::WebGLObject;
+ use crate::dom::webgl::webglrenderbuffer::WebGLRenderbuffer;
+ use crate::dom::webgl::webglrenderingcontext::{Operation, WebGLRenderingContext};
+-use crate::dom::webgl::webgltexture::WebGLTexture;
++use crate::dom::webgl::webgltexture::{ImageInfo, WebGLTexture};
+ #[cfg(feature = "webxr")]
+ use crate::dom::xrsession::XRSession;
+ 
+@@ -67,6 +68,38 @@ impl WebGLFramebufferAttachment {
+         }
+     }
+ 
++    /// Returns the attached image of a texture: the attached level of the cube face or texture
++    /// target it was attached with; `None` for a renderbuffer or an undefined image.
++    fn texture_image(&self) -> Option<ImageInfo> {
++        match self {
++            WebGLFramebufferAttachment::Renderbuffer(_) => None,
++            WebGLFramebufferAttachment::Texture {
++                texture,
++                level,
++                target,
++                ..
++            } => texture
++                .image_info_for_target(&TexImageTarget::from_gl_constant(*target)?, *level as u32),
++        }
++    }
++
++    /// Returns the effective internal format of the attached image: the sized format it was
++    /// created with, or the sized format of its unsized format and type.
++    fn effective_format(&self) -> Option<TexFormat> {
++        match self {
++            WebGLFramebufferAttachment::Renderbuffer(rb) => {
++                TexFormat::from_gl_constant(rb.internal_format())
++            },
++            WebGLFramebufferAttachment::Texture { .. } => {
++                let info = self.texture_image()?;
++                Some(match info.data_type() {
++                    Some(data_type) => info.internal_format().effective_internal_format(data_type),
++                    None => info.internal_format(),
++                })
++            },
++        }
++    }
++
+     /// Whether both hold one image: a renderbuffer, or one level, face and layer of a texture.
+     fn is_same_image(&self, other: &Self) -> bool {
+         use WebGLFramebufferAttachment::{Renderbuffer, Texture};
+@@ -287,6 +320,9 @@ impl WebGLFramebuffer {
+             // changed if its attachments were resized or deleted while
+             // we've been unbound.
+             self.update_status();
++            // An attached renderbuffer can also have been allocated again while unbound, through
++            // another framebuffer it is attached to.
++            self.is_initialized.set(false);
+         }
+ 
+         self.target.set(Some(target));
+@@ -349,22 +385,23 @@ impl WebGLFramebuffer {
+         mut constraints: impl Iterator<Item = &'a u32>,
+         fb_size: &mut Option<(i32, i32)>,
+     ) -> Result<(), u32> {
+-        // Get the size of this attachment.
++        // Get the size of this attachment. Every attachment needs an image (OpenGL ES 3.0.6
++        // section 4.4.4.1): storage for a renderbuffer, and for a texture the attached level of
++        // its face, with the attached layer inside it.
+         let (format, size) = match attachment {
+-            Some(WebGLFramebufferAttachment::Renderbuffer(att_rb)) => {
+-                (Some(att_rb.internal_format()), att_rb.size())
+-            },
+-            Some(WebGLFramebufferAttachment::Texture {
+-                texture: att_tex,
+-                level,
+-                ..
+-            }) => match att_tex.image_info_at_face(0, *level as u32) {
+-                Some(info) => (
+-                    Some(info.internal_format().as_gl_constant()),
+-                    Some((info.width() as i32, info.height() as i32)),
+-                ),
++            Some(WebGLFramebufferAttachment::Renderbuffer(att_rb)) => match att_rb.size() {
++                Some(size) => (Some(att_rb.internal_format()), Some(size)),
+                 None => return Err(constants::FRAMEBUFFER_INCOMPLETE_ATTACHMENT),
+             },
++            Some(att @ WebGLFramebufferAttachment::Texture { layer, .. }) => {
++                match att.texture_image() {
++                    Some(info) if layer.is_none_or(|layer| (layer as u32) < info.depth()) => (
++                        Some(info.internal_format().as_gl_constant()),
++                        Some((info.width() as i32, info.height() as i32)),
++                    ),
++                    _ => return Err(constants::FRAMEBUFFER_INCOMPLETE_ATTACHMENT),
++                }
++            },
+             None => (None, None),
+         };
+ 
+@@ -589,6 +626,17 @@ impl WebGLFramebuffer {
+             .any(|attachment| attachment.borrow().is_some())
+     }
+ 
++    /// Whether a renderbuffer with samples is attached.
++    pub(crate) fn is_multisampled(&self) -> bool {
++        self.colors
++            .iter()
++            .chain([&self.depth, &self.stencil, &self.depthstencil])
++            .any(|attachment| match &*attachment.borrow() {
++                Some(WebGLFramebufferAttachment::Renderbuffer(rb)) => rb.samples() > 0,
++                _ => false,
++            })
++    }
++
+     pub(crate) fn check_status_for_rendering(&self) -> CompleteForRendering {
+         let result = self.check_status();
+         if result != constants::FRAMEBUFFER_COMPLETE {
+@@ -603,37 +651,9 @@ impl WebGLFramebuffer {
+         }
+ 
+         if !self.is_initialized.get() {
+-            let attachments = [
+-                (&self.depth, constants::DEPTH_BUFFER_BIT),
+-                (&self.stencil, constants::STENCIL_BUFFER_BIT),
+-                (
+-                    &self.depthstencil,
+-                    constants::DEPTH_BUFFER_BIT | constants::STENCIL_BUFFER_BIT,
+-                ),
+-            ];
+-            let colors = self
+-                .colors
+-                .iter()
+-                .map(|attachment| (attachment, constants::COLOR_BUFFER_BIT));
+-            // Collect every bit before marking: in WebGL 2 one image can fill two slots.
+-            let mut clear_bits = 0;
+-            for (attachment, bits) in attachments.into_iter().chain(colors.clone()) {
+-                if let Some(ref att) = *attachment.borrow() &&
+-                    att.needs_initialization()
+-                {
+-                    clear_bits |= bits;
+-                }
+-            }
+-            for (attachment, _) in attachments.into_iter().chain(colors) {
+-                if let Some(ref att) = *attachment.borrow() {
+-                    att.mark_initialized();
+-                }
+-            }
+-
+             if let Some(context) = self.upcast().context() {
+-                context.initialize_framebuffer(clear_bits);
++                self.initialize(&context);
+             }
+-
+             self.is_initialized.set(true);
+         }
+ 
+@@ -644,6 +664,65 @@ impl WebGLFramebuffer {
+         CompleteForRendering::Complete
+     }
+ 
++    /// Clears the attached images that are not initialized, while this framebuffer is bound for
++    /// drawing: each color image through its own attachment point, whatever the draw buffers
++    /// select, and none of the images that are already initialized. Marks the cleared images.
++    fn initialize(&self, context: &WebGLRenderingContext) {
++        let needs_initialization = |slot: &DomRefCell<Option<WebGLFramebufferAttachment>>| {
++            slot.borrow()
++                .as_ref()
++                .is_some_and(WebGLFramebufferAttachment::needs_initialization)
++        };
++        // Collect before marking: in WebGL 2 one image can fill the depth and the stencil slot.
++        let depth_slots = [&self.depth, &self.stencil, &self.depthstencil];
++        let depth = needs_initialization(&self.depth) || needs_initialization(&self.depthstencil);
++        let stencil =
++            needs_initialization(&self.stencil) || needs_initialization(&self.depthstencil);
++        let depth_slots: Vec<_> = depth_slots
++            .into_iter()
++            .filter(|slot| needs_initialization(slot))
++            .collect();
++        // ClearBuffer* reaches a color attachment through the draw buffer of the same index.
++        let color_slots: Vec<_> = self
++            .colors
++            .iter()
++            .enumerate()
++            .take(context.limits().max_draw_buffers as usize)
++            .filter(|(_, slot)| needs_initialization(slot))
++            .collect();
++        if !depth && !stencil && color_slots.is_empty() {
++            return;
++        }
++        let color = color_slots
++            .iter()
++            .map(|(index, slot)| {
++                let component_type = slot
++                    .borrow()
++                    .as_ref()
++                    .and_then(WebGLFramebufferAttachment::effective_format)
++                    .and_then(TexFormat::component_type)
++                    .unwrap_or(TexComponentType::UnsignedNormalized);
++                (*index as u32, component_type)
++            })
++            .collect();
++        for slot in depth_slots
++            .into_iter()
++            .chain(color_slots.into_iter().map(|(_, slot)| slot))
++        {
++            if let Some(att) = &*slot.borrow() {
++                att.mark_initialized();
++            }
++        }
++        let draw_buffers = (self.webgl_version == WebGLVersion::WebGL2)
++            .then(|| self.color_draw_buffers.borrow().clone());
++        context.send_command(WebGLCommand::InitializeFramebuffer {
++            color,
++            depth,
++            stencil,
++            draw_buffers,
++        });
++    }
++
+     /// Clears the uninitialized attachments of this framebuffer, which is bound for reading only.
+     /// Clearing requires a draw binding, so the `draw_framebuffer` binding is restored afterwards.
+     pub(crate) fn initialize_for_reading(&self, draw_framebuffer: Option<&WebGLFramebuffer>) {
+@@ -836,18 +915,10 @@ impl WebGLFramebuffer {
+     /// format it was created with, or the sized format corresponding to its unsized format
+     /// and type; `None` if no image is bound or script does not track its format.
+     pub(crate) fn attachment_effective_format(&self, attachment: u32) -> Option<TexFormat> {
+-        match self.attachment_binding(attachment)?.borrow().as_ref()? {
+-            WebGLFramebufferAttachment::Renderbuffer(rb) => {
+-                TexFormat::from_gl_constant(rb.internal_format())
+-            },
+-            WebGLFramebufferAttachment::Texture { texture, level, .. } => {
+-                let info = texture.image_info_at_face(0, *level as u32)?;
+-                Some(match info.data_type() {
+-                    Some(data_type) => info.internal_format().effective_internal_format(data_type),
+-                    None => info.internal_format(),
+-                })
+-            },
+-        }
++        self.attachment_binding(attachment)?
++            .borrow()
++            .as_ref()?
++            .effective_format()
+     }
+ 
+     pub(crate) fn texture2d(
+diff --git a/components/script/dom/webgl/webglrenderbuffer.rs b/components/script/dom/webgl/webglrenderbuffer.rs
+index 09760352085..e8a1e5e188f 100644
+--- a/components/script/dom/webgl/webglrenderbuffer.rs
++++ b/components/script/dom/webgl/webglrenderbuffer.rs
+@@ -85,6 +85,8 @@ pub(crate) struct WebGLRenderbuffer {
+     ever_bound: Cell<bool>,
+     size: Cell<Option<(i32, i32)>>,
+     internal_format: Cell<Option<u32>>,
++    /// The sample count of the last storage request; 0 for a single-sampled renderbuffer.
++    samples: Cell<i32>,
+     is_initialized: Cell<bool>,
+     attached_framebuffer: MutNullableDom<WebGLFramebuffer>,
+     droppable: DroppableWebGLRenderbuffer,
+@@ -97,6 +99,7 @@ impl WebGLRenderbuffer {
+             ever_bound: Cell::new(false),
+             internal_format: Cell::new(None),
+             size: Cell::new(None),
++            samples: Cell::new(0),
+             is_initialized: Cell::new(false),
+             attached_framebuffer: Default::default(),
+             droppable: DroppableWebGLRenderbuffer {
+@@ -145,6 +148,10 @@ impl WebGLRenderbuffer {
+         self.internal_format.get().unwrap_or(constants::RGBA4)
+     }
+ 
++    pub(crate) fn samples(&self) -> i32 {
++        self.samples.get()
++    }
++
+     pub(crate) fn mark_initialized(&self) {
+         self.is_initialized.set(true);
+     }
+@@ -204,10 +211,21 @@ impl WebGLRenderbuffer {
+         }
+ 
+         self.internal_format.set(Some(internal_format));
++        self.samples.set(sample_count);
+         self.is_initialized.set(false);
++        self.size.set(Some((width, height)));
+ 
+-        if let Some(fb) = self.attached_framebuffer.get() {
+-            fb.update_status();
++        // The framebuffer it was last attached to and the bound ones; other framebuffers update
++        // their status and initialization when bound.
++        for fb in self.attached_framebuffer.get().into_iter().chain(
++            [
++                context.get_draw_framebuffer_slot().get(),
++                context.get_read_framebuffer_slot().get(),
++            ]
++            .into_iter()
++            .flatten(),
++        ) {
++            fb.invalidate_renderbuffer(self);
+         }
+ 
+         let command = match sample_count {
+@@ -226,8 +244,6 @@ impl WebGLRenderbuffer {
+             ),
+         };
+         self.upcast().send_command(command);
+-
+-        self.size.set(Some((width, height)));
+         Ok(())
+     }
+ 
+diff --git a/components/script/dom/webgl/webglrenderingcontext.rs b/components/script/dom/webgl/webglrenderingcontext.rs
+index 6f647c297ca..dd725ce083d 100644
+--- a/components/script/dom/webgl/webglrenderingcontext.rs
++++ b/components/script/dom/webgl/webglrenderingcontext.rs
+@@ -474,10 +474,6 @@ impl WebGLRenderingContext {
+         Ok(Cow::Owned(block))
+     }
+ 
+-    pub(crate) fn bound_draw_framebuffer(&self) -> Option<DomRoot<WebGLFramebuffer>> {
+-        self.bound_draw_framebuffer.get()
+-    }
+-
+     pub(crate) fn current_vao(&self, cx: &mut JSContext) -> DomRoot<WebGLVertexArrayObjectOES> {
+         self.current_vao.or_init(|| {
+             DomRoot::from_ref(
+@@ -1029,10 +1025,6 @@ impl WebGLRenderingContext {
+                 });
+             },
+         }
+-
+-        if let Some(fb) = self.bound_draw_framebuffer.get() {
+-            fb.invalidate_texture(texture);
+-        }
+     }
+ 
+     #[allow(clippy::too_many_arguments)]
+@@ -1465,17 +1457,6 @@ impl WebGLRenderingContext {
+         }
+     }
+ 
+-    pub(crate) fn initialize_framebuffer(&self, clear_bits: u32) {
+-        if clear_bits == 0 {
+-            return;
+-        }
+-        self.send_command(WebGLCommand::InitializeFramebuffer {
+-            color: clear_bits & constants::COLOR_BUFFER_BIT != 0,
+-            depth: clear_bits & constants::DEPTH_BUFFER_BIT != 0,
+-            stencil: clear_bits & constants::STENCIL_BUFFER_BIT != 0,
+-        });
+-    }
+-
+     pub(crate) fn extension_manager(&self) -> &WebGLExtensions {
+         &self.extension_manager
+     }
+@@ -1691,6 +1672,22 @@ impl WebGLRenderingContext {
+         &self.bound_read_framebuffer
+     }
+ 
++    /// Returns each framebuffer binding with the target that binds it alone: DRAW_FRAMEBUFFER
++    /// (FRAMEBUFFER in WebGL 1, which has only this binding) and READ_FRAMEBUFFER.
++    fn framebuffer_bindings(&self) -> [(u32, &MutNullableDom<WebGLFramebuffer>); 2] {
++        let draw_target = match self.webgl_version() {
++            WebGLVersion::WebGL1 => constants::FRAMEBUFFER,
++            WebGLVersion::WebGL2 => WebGL2RenderingContextConstants::DRAW_FRAMEBUFFER,
++        };
++        [
++            (draw_target, &self.bound_draw_framebuffer),
++            (
++                WebGL2RenderingContextConstants::READ_FRAMEBUFFER,
++                &self.bound_read_framebuffer,
++            ),
++        ]
++    }
++
+     pub(crate) fn validate_new_framebuffer_binding(
+         &self,
+         framebuffer: Option<&WebGLFramebuffer>,
+@@ -1750,10 +1747,11 @@ impl WebGLRenderingContext {
+             self.bound_renderbuffer.get().ok_or(InvalidOperation),
+             return
+         );
+-        handle_potential_webgl_error!(self, rb.storage(samples, internal_format, width, height));
+-        if let Some(fb) = self.bound_draw_framebuffer.get() {
+-            fb.invalidate_renderbuffer(&rb);
+-        }
++        handle_potential_webgl_error!(
++            self,
++            rb.storage(samples, internal_format, width, height),
++            return
++        );
+ 
+         // FIXME: https://github.com/servo/servo/issues/13710
+     }
+@@ -1823,10 +1821,6 @@ impl WebGLRenderingContext {
+             size: Size2D::new(width, height),
+             data: data.into(),
+         });
+-
+-        if let Some(fb) = self.bound_draw_framebuffer.get() {
+-            fb.invalidate_texture(&texture);
+-        }
+     }
+ 
+     #[allow(clippy::too_many_arguments)]
+@@ -2184,12 +2178,14 @@ impl CanvasContext for WebGLRenderingContext {
+             ));
+         }
+ 
+-        // Bound framebuffer must not change when the canvas is resized.
++        // Bound framebuffers must not change when the canvas is resized.
+         // Right now surfman generates a new FBO on resize.
+-        // Send a command to re-bind the framebuffer, if any.
+-        if let Some(fbo) = self.bound_draw_framebuffer.get() {
+-            let id = WebGLFramebufferBindingRequest::Explicit(fbo.id());
+-            self.send_command(WebGLCommand::BindFramebuffer(constants::FRAMEBUFFER, id));
++        // Send commands to re-bind the framebuffers, if any, each to its own target.
++        for (target, slot) in self.framebuffer_bindings() {
++            if let Some(fbo) = slot.get() {
++                let id = WebGLFramebufferBindingRequest::Explicit(fbo.id());
++                self.send_command(WebGLCommand::BindFramebuffer(target, id));
++            }
+         }
+     }
+ 
+@@ -3105,10 +3101,6 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
+         );
+ 
+         self.send_command(msg);
+-
+-        if let Some(framebuffer) = self.bound_draw_framebuffer.get() {
+-            framebuffer.invalidate_texture(&texture);
+-        }
+     }
+ 
+     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.8>
+@@ -3383,14 +3375,14 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
+             if let Err(error) = self.validate_ownership(framebuffer) {
+                 return self.webgl_error(error);
+             }
+-            if let Some(bound_object) = self.bound_draw_framebuffer.get() &&
+-                bound_object.id() == framebuffer.id()
+-            {
+-                self.bound_draw_framebuffer.set(None);
+-                self.send_command(WebGLCommand::BindFramebuffer(
+-                    framebuffer.target().unwrap(),
+-                    WebGLFramebufferBindingRequest::Default,
+-                ));
++            // Deleting it again has no effect; GL may have given its name to a new framebuffer.
++            if framebuffer.is_deleted() {
++                return;
++            }
++            for (target, slot) in self.framebuffer_bindings() {
++                if slot.get().is_some_and(|bound| &*bound == framebuffer) {
++                    self.bind_framebuffer_to(target, None, slot);
++                }
+             }
+             framebuffer.delete(Operation::Infallible)
+         }
+diff --git a/components/script/dom/webgl/webgltexture.rs b/components/script/dom/webgl/webgltexture.rs
+index 62f3a7767d4..2c592d21d6f 100644
+--- a/components/script/dom/webgl/webgltexture.rs
++++ b/components/script/dom/webgl/webgltexture.rs
+@@ -256,15 +256,33 @@ impl WebGLTexture {
+         let face_index = self.face_index_for_target(&target);
+         self.set_image_infos_at_level_and_face(level, face_index, image_info);
+ 
+-        if let Some(fb) = self.attached_framebuffer.get() {
+-            fb.update_status();
+-        }
++        self.update_framebuffers();
+ 
+         self.update_size();
+ 
+         Ok(())
+     }
+ 
++    /// Updates the status of the framebuffers that can have an image of this texture attached
++    /// after its images changed: the framebuffer it was last attached to and the framebuffers
++    /// bound for drawing and for reading. Other framebuffers update their status when bound.
++    fn update_framebuffers(&self) {
++        let bound = self.upcast().context().map(|context| {
++            [
++                context.get_draw_framebuffer_slot().get(),
++                context.get_read_framebuffer_slot().get(),
++            ]
++        });
++        for framebuffer in self
++            .attached_framebuffer
++            .get()
++            .into_iter()
++            .chain(bound.into_iter().flatten().flatten())
++        {
++            framebuffer.invalidate_texture(self);
++        }
++    }
++
+     pub(crate) fn generate_mipmap(&self) -> WebGLResult<()> {
+         let target = match self.target.get() {
+             Some(target) => target,
+@@ -297,7 +315,9 @@ impl WebGLTexture {
+         }
+ 
+         let last_level = self.base_mipmap_level + base_image_info.get_max_mimap_levels() - 1;
+-        self.populate_mip_chain(self.base_mipmap_level, last_level)
++        self.populate_mip_chain(self.base_mipmap_level, last_level)?;
++        self.update_framebuffers();
++        Ok(())
+     }
+ 
+     pub(crate) fn delete(&self, operation_fallibility: Operation) {
+@@ -463,6 +483,7 @@ impl WebGLTexture {
+ 
+         let mut ref_width = base_image_info.width;
+         let mut ref_height = base_image_info.height;
++        let mut ref_depth = base_image_info.depth;
+ 
+         if ref_width == 0 || ref_height == 0 {
+             return Err(WebGLError::InvalidOperation);
+@@ -475,11 +496,15 @@ impl WebGLTexture {
+ 
+             ref_width = cmp::max(1, ref_width / 2);
+             ref_height = cmp::max(1, ref_height / 2);
++            // The layers of an array texture are not reduced.
++            if self.target.get() == Some(constants::TEXTURE_3D) {
++                ref_depth = cmp::max(1, ref_depth / 2);
++            }
+ 
+             let image_info = ImageInfo {
+                 width: ref_width,
+                 height: ref_height,
+-                depth: 0,
++                depth: ref_depth,
+                 internal_format: base_image_info.internal_format,
+                 data_type: base_image_info.data_type,
+             };
+@@ -623,14 +648,15 @@ impl WebGLTexture {
+ 
+             width = cmp::max(1, width / 2);
+             height = cmp::max(1, height / 2);
+-            depth = cmp::max(1, depth / 2);
++            // The layers of an array texture are not reduced.
++            if target != TexImageTarget::Texture2DArray {
++                depth = cmp::max(1, depth / 2);
++            }
+         }
+ 
+         self.immutable_levels.set(Some(levels));
+ 
+-        if let Some(fb) = self.attached_framebuffer.get() {
+-            fb.update_status();
+-        }
++        self.update_framebuffers();
+ 
+         self.update_size();
+ 
+@@ -658,6 +684,11 @@ impl ImageInfo {
+         self.height
+     }
+ 
++    /// The depth of a 3D image or the layer count of an array image.
++    pub(crate) fn depth(&self) -> u32 {
++        self.depth
++    }
++
+     pub(crate) fn internal_format(&self) -> TexFormat {
+         self.internal_format
+     }
+diff --git a/components/shared/canvas/webgl.rs b/components/shared/canvas/webgl.rs
+index d06bc67c3e2..3066ea357a9 100644
+--- a/components/shared/canvas/webgl.rs
++++ b/components/shared/canvas/webgl.rs
+@@ -567,10 +567,17 @@ pub enum WebGLCommand {
+     GetActiveUniformBlockName(WebGLProgramId, u32, GenericSender<String>),
+     GetActiveUniformBlockParameter(WebGLProgramId, u32, u32, GenericSender<Vec<i32>>),
+     UniformBlockBinding(WebGLProgramId, u32, u32),
++    /// Clears images of the framebuffer bound for drawing to zero (depth to one) and leaves the
++    /// GL state as it was.
+     InitializeFramebuffer {
+-        color: bool,
++        /// The color attachments to clear, by index, with the component type of their image.
++        color: Vec<(u32, TexComponentType)>,
+         depth: bool,
+         stencil: bool,
++        /// The draw buffers of the framebuffer, to restore after clearing each color attachment
++        /// through its own draw buffer; `None` in WebGL 1, which clears its only color
++        /// attachment with `glClear`.
++        draw_buffers: Option<Vec<u32>>,
+     },
+     BeginQuery(u32, WebGLQueryId),
+     DeleteQuery(WebGLQueryId),
+@@ -1436,7 +1443,7 @@ impl TexFormat {
+ }
+ 
+ /// How a color format stores each component.
+-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+ pub enum TexComponentType {
+     UnsignedNormalized,
+     SignedNormalized,
+diff --git a/components/webgl/webgl_thread.rs b/components/webgl/webgl_thread.rs
+index 5f494fb6918..201d8712f34 100644
+--- a/components/webgl/webgl_thread.rs
++++ b/components/webgl/webgl_thread.rs
+@@ -39,10 +39,10 @@ use servo_canvas_traits::webgl;
+ use servo_canvas_traits::webgl::WebXRCommand;
+ use servo_canvas_traits::webgl::{
+     ActiveAttribInfo, ActiveUniformBlockInfo, ActiveUniformInfo, AlphaTreatment,
+-    GLContextAttributes, GLLimits, GlType, InternalFormatIntVec, ProgramLinkInfo, TexDataType,
+-    TexFormat, WebGLBufferId, WebGLChan, WebGLCommand, WebGLCommandBacktrace, WebGLContextId,
+-    WebGLCreateContextResult, WebGLFramebufferBindingRequest, WebGLFramebufferId, WebGLMsg,
+-    WebGLMsgSender, WebGLProgramId, WebGLQueryId, WebGLRenderbufferId, WebGLSLVersion,
++    GLContextAttributes, GLLimits, GlType, InternalFormatIntVec, ProgramLinkInfo, TexComponentType,
++    TexDataType, TexFormat, WebGLBufferId, WebGLChan, WebGLCommand, WebGLCommandBacktrace,
++    WebGLContextId, WebGLCreateContextResult, WebGLFramebufferBindingRequest, WebGLFramebufferId,
++    WebGLMsg, WebGLMsgSender, WebGLProgramId, WebGLQueryId, WebGLRenderbufferId, WebGLSLVersion,
+     WebGLSamplerId, WebGLShaderId, WebGLSyncId, WebGLTextureId, WebGLVersion, WebGLVertexArrayId,
+     YAxisTreatment, bytes_per_pixel,
+ };
+@@ -96,6 +96,7 @@ pub struct GLState {
+     color_write_mask: [bool; 4],
+     clear_color: (f32, f32, f32, f32),
+     scissor_test_enabled: bool,
++    rasterizer_discard_enabled: bool,
+     // The WebGL view of the stencil write mask (see comment re `color_write_mask`)
+     stencil_write_mask: (u32, u32),
+     // Kept here rather than read back: glGetIntegerv cannot return a full GLuint.
+@@ -209,6 +210,7 @@ impl Default for GLState {
+             color_write_mask: [true, true, true, true],
+             clear_color: (0., 0., 0., 0.),
+             scissor_test_enabled: false,
++            rasterizer_discard_enabled: false,
+             // GL's initial stencil writemask is all ones.
+             stencil_write_mask: (u32::MAX, u32::MAX),
+             stencil_value_mask: (u32::MAX, u32::MAX),
+@@ -1203,6 +1205,10 @@ impl WebGLImpl {
+                     state.stencil_test_enabled = false;
+                     state.restore_stencil_invariant(gl);
+                 },
++                gl::RASTERIZER_DISCARD => {
++                    state.rasterizer_discard_enabled = false;
++                    unsafe { gl.disable(cap) };
++                },
+                 _ => unsafe { gl.disable(cap) },
+             },
+             WebGLCommand::Enable(cap) => match cap {
+@@ -1218,6 +1224,10 @@ impl WebGLImpl {
+                     state.stencil_test_enabled = true;
+                     state.restore_stencil_invariant(gl);
+                 },
++                gl::RASTERIZER_DISCARD => {
++                    state.rasterizer_discard_enabled = true;
++                    unsafe { gl.enable(cap) };
++                },
+                 _ => unsafe { gl.enable(cap) },
+             },
+             WebGLCommand::FramebufferRenderbuffer(target, attachment, renderbuffertarget, rb) => {
+@@ -2465,10 +2475,18 @@ impl WebGLImpl {
+                 gl.uniform_block_binding(program_id.glow(), block_idx, block_binding)
+             },
+             WebGLCommand::InitializeFramebuffer {
++                ref color,
++                depth,
++                stencil,
++                ref draw_buffers,
++            } => Self::initialize_framebuffer(
++                gl,
++                state,
+                 color,
+                 depth,
+                 stencil,
+-            } => Self::initialize_framebuffer(gl, state, color, depth, stencil),
++                draw_buffers.as_deref(),
++            ),
+             WebGLCommand::BeginQuery(target, query_id) => {
+                 unsafe { gl.begin_query(target, query_id.glow()) };
+             },
+@@ -2611,9 +2629,15 @@ impl WebGLImpl {
+         }
+     }
+ 
+-    fn initialize_framebuffer(gl: &Gl, state: &GLState, color: bool, depth: bool, stencil: bool) {
+-        let bits = [
+-            (color, gl::COLOR_BUFFER_BIT),
++    fn initialize_framebuffer(
++        gl: &Gl,
++        state: &GLState,
++        color: &[(u32, TexComponentType)],
++        depth: bool,
++        stencil: bool,
++        draw_buffers: Option<&[u32]>,
++    ) {
++        let mut bits = [
+             (depth, gl::DEPTH_BUFFER_BIT),
+             (stencil, gl::STENCIL_BUFFER_BIT),
+         ]
+@@ -2624,6 +2648,9 @@ impl WebGLImpl {
+ 
+         unsafe {
+             gl.disable(gl::SCISSOR_TEST);
++            if state.rasterizer_discard_enabled {
++                gl.disable(gl::RASTERIZER_DISCARD);
++            }
+             gl.color_mask(true, true, true, true);
+             gl.clear_color(0., 0., 0., 0.);
+             gl.depth_mask(true);
+@@ -2631,7 +2658,44 @@ impl WebGLImpl {
+             gl.stencil_mask_separate(gl::FRONT, 0xFFFFFFFF);
+             gl.stencil_mask_separate(gl::BACK, 0xFFFFFFFF);
+             gl.clear_stencil(0);
+-            gl.clear(bits);
++            match draw_buffers {
++                // Select only the attachments to clear, each at the draw buffer of its index,
++                // so that no other image is cleared, and clear them with their component type.
++                Some(draw_buffers) if !color.is_empty() => {
++                    let count = color.iter().map(|&(index, _)| index + 1).max().unwrap_or(0);
++                    let selected: Vec<u32> = (0..count)
++                        .map(|index| {
++                            if color.iter().any(|&(i, _)| i == index) {
++                                gl::COLOR_ATTACHMENT0 + index
++                            } else {
++                                gl::NONE
++                            }
++                        })
++                        .collect();
++                    gl.draw_buffers(&selected);
++                    for &(index, component_type) in color {
++                        match component_type {
++                            TexComponentType::SignedInt => {
++                                gl.clear_buffer_i32_slice(gl::COLOR, index, &[0; 4])
++                            },
++                            TexComponentType::UnsignedInt => {
++                                gl.clear_buffer_u32_slice(gl::COLOR, index, &[0; 4])
++                            },
++                            _ => gl.clear_buffer_f32_slice(gl::COLOR, index, &[0.; 4]),
++                        }
++                    }
++                    gl.draw_buffers(draw_buffers);
++                },
++                // WebGL 1 has one color attachment, which is its draw buffer.
++                None if !color.is_empty() => bits |= gl::COLOR_BUFFER_BIT,
++                _ => {},
++            }
++            if bits != 0 {
++                gl.clear(bits);
++            }
++            if state.rasterizer_discard_enabled {
++                gl.enable(gl::RASTERIZER_DISCARD);
++            }
+         }
+ 
+         state.restore_invariant(gl);
+diff --git a/tests/wpt/mozilla/meta/MANIFEST.json b/tests/wpt/mozilla/meta/MANIFEST.json
+index d2432af9157..e5c0679d2f3 100644
+--- a/tests/wpt/mozilla/meta/MANIFEST.json
++++ b/tests/wpt/mozilla/meta/MANIFEST.json
+@@ -15654,6 +15654,20 @@
+        {}
+       ]
+      ],
++     "delete-framebuffer-twice.html": [
++      "32cb60dd26f44aedc12b8c6094bdc9a13e1d903d",
++      [
++       null,
++       {}
++      ]
++     ],
++     "framebuffer-attached-image.html": [
++      "6f6e3a39ace2a450564e491c52d75980e215498b",
++      [
++       null,
++       {}
++      ]
++     ],
+      "get-supported-extensions.html": [
+       "691535db4766536d66769408212cb13f3f64bef6",
+       [
+@@ -15681,6 +15695,34 @@
+        null,
+        {}
+       ]
++     ],
++     "read-framebuffer-initialization.html": [
++      "b5204d26dbd3b3f52f89a2618a0e9928d467cadd",
++      [
++       null,
++       {}
++      ]
++     ],
++     "read-pixels-incomplete-read-framebuffer.html": [
++      "1c44426906f3713645850cacffd1d499bb5b198e",
++      [
++       null,
++       {}
++      ]
++     ],
++     "read-pixels-read-framebuffer-size.html": [
++      "0b1333a58ea5b873706840f1921322c4305224c7",
++      [
++       null,
++       {}
++      ]
++     ],
++     "read-pixels-read-framebuffer.html": [
++      "f3220661497c4cbd9b88dc35b8ddb93e125ed05a",
++      [
++       null,
++       {}
++      ]
+      ]
+     },
+     "websocket-connection-fail.html": [
+diff --git a/tests/wpt/mozilla/tests/mozilla/webgl/delete-framebuffer-twice.html b/tests/wpt/mozilla/tests/mozilla/webgl/delete-framebuffer-twice.html
+new file mode 100644
+index 00000000000..32cb60dd26f
+--- /dev/null
++++ b/tests/wpt/mozilla/tests/mozilla/webgl/delete-framebuffer-twice.html
+@@ -0,0 +1,59 @@
++<!doctype html>
++<meta charset="utf-8">
++<title>Deleting a deleted framebuffer again leaves the bound framebuffers alone</title>
++<link rel="help" href="https://registry.khronos.org/webgl/specs/latest/1.0/#5.14.6">
++<script src="/resources/testharness.js"></script>
++<script src="/resources/testharnessreport.js"></script>
++<script>
++// GL implementations may give the name of a deleted framebuffer to the next one created, so the
++// framebuffer bound below can have the name the deleted one had.
++function framebuffer(gl) {
++  const texture = gl.createTexture();
++  gl.bindTexture(gl.TEXTURE_2D, texture);
++  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
++  const fb = gl.createFramebuffer();
++  gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
++  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
++  gl.clearColor(0, 1, 0, 1);
++  gl.clear(gl.COLOR_BUFFER_BIT);
++  return fb;
++}
++
++function readPixel(gl) {
++  const pixel = new Uint8Array(4);
++  gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
++  return Array.from(pixel);
++}
++
++test(function() {
++  const gl = document.createElement("canvas").getContext("webgl");
++  assert_true(!!gl, "WebGL context");
++  for (let i = 0; i < 3; i++) {
++    const deleted = gl.createFramebuffer();
++    gl.deleteFramebuffer(deleted);
++    const bound = framebuffer(gl);
++    gl.deleteFramebuffer(deleted);
++    assert_equals(gl.getError(), gl.NO_ERROR);
++    assert_equals(gl.getParameter(gl.FRAMEBUFFER_BINDING), bound);
++    assert_array_equals(readPixel(gl), [0, 255, 0, 255]);
++  }
++}, "WebGL 1");
++
++test(function() {
++  const gl = document.createElement("canvas").getContext("webgl2");
++  assert_true(!!gl, "WebGL 2 context");
++  for (let i = 0; i < 3; i++) {
++    const deleted = gl.createFramebuffer();
++    gl.bindFramebuffer(gl.FRAMEBUFFER, deleted);
++    gl.deleteFramebuffer(deleted);
++    const bound = framebuffer(gl);
++    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, bound);
++    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, bound);
++    gl.deleteFramebuffer(deleted);
++    assert_equals(gl.getError(), gl.NO_ERROR);
++    assert_equals(gl.getParameter(gl.READ_FRAMEBUFFER_BINDING), bound);
++    assert_equals(gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING), bound);
++    assert_array_equals(readPixel(gl), [0, 255, 0, 255]);
++  }
++}, "WebGL 2");
++</script>
+diff --git a/tests/wpt/mozilla/tests/mozilla/webgl/framebuffer-attached-image.html b/tests/wpt/mozilla/tests/mozilla/webgl/framebuffer-attached-image.html
+new file mode 100644
+index 00000000000..6f6e3a39ace
+--- /dev/null
++++ b/tests/wpt/mozilla/tests/mozilla/webgl/framebuffer-attached-image.html
+@@ -0,0 +1,150 @@
++<!doctype html>
++<meta charset="utf-8">
++<title>Framebuffer completeness and reads use the attached image: its storage, face and layer</title>
++<link rel="help" href="https://registry.khronos.org/OpenGL/specs/es/3.0/es_spec_3.0.pdf#nameddest=subsubsection.4.4.4.1">
++<script src="/resources/testharness.js"></script>
++<script src="/resources/testharnessreport.js"></script>
++<script>
++function context(version = "webgl2") {
++  const gl = document.createElement("canvas").getContext(version);
++  assert_true(!!gl, `${version} context`);
++  return gl;
++}
++
++function texture2d(gl, internalFormat) {
++  const texture = gl.createTexture();
++  gl.bindTexture(gl.TEXTURE_2D, texture);
++  gl.texStorage2D(gl.TEXTURE_2D, 1, internalFormat, 1, 1);
++  return texture;
++}
++
++for (const [name, allocate] of [
++  ["without storage", () => {}],
++  ["of size zero", gl => gl.renderbufferStorage(gl.RENDERBUFFER, gl.RGBA8, 0, 0)],
++]) {
++  test(function() {
++    const gl = context();
++    gl.bindRenderbuffer(gl.RENDERBUFFER, gl.createRenderbuffer());
++    allocate(gl);
++    gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer());
++    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, gl.getParameter(gl.RENDERBUFFER_BINDING));
++    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, texture2d(gl, gl.RGBA8), 0);
++    assert_not_equals(gl.checkFramebufferStatus(gl.FRAMEBUFFER), gl.FRAMEBUFFER_COMPLETE);
++    gl.readBuffer(gl.COLOR_ATTACHMENT1);
++    gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
++    assert_equals(gl.getError(), gl.INVALID_FRAMEBUFFER_OPERATION, "readPixels");
++  }, `A renderbuffer ${name} next to a complete attachment`);
++}
++
++test(function() {
++  const gl = context();
++  gl.bindRenderbuffer(gl.RENDERBUFFER, gl.createRenderbuffer());
++  gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer());
++  gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, gl.getParameter(gl.RENDERBUFFER_BINDING));
++  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, texture2d(gl, gl.RGBA16F), 0);
++  assert_implements_optional(!!gl.getExtension("EXT_color_buffer_half_float"), "EXT_color_buffer_half_float");
++  assert_equals(gl.checkFramebufferStatus(gl.FRAMEBUFFER), gl.FRAMEBUFFER_INCOMPLETE_ATTACHMENT);
++}, "A renderbuffer without storage keeps a framebuffer incomplete when an extension makes the other attachment renderable");
++
++test(function() {
++  const gl = context("webgl");
++  gl.bindRenderbuffer(gl.RENDERBUFFER, gl.createRenderbuffer());
++  const color = gl.getParameter(gl.RENDERBUFFER_BINDING);
++  const depth = gl.createRenderbuffer();
++  gl.bindRenderbuffer(gl.RENDERBUFFER, depth);
++  gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT16, 1, 1);
++  gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer());
++  gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, color);
++  gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depth);
++  assert_equals(gl.checkFramebufferStatus(gl.FRAMEBUFFER), gl.FRAMEBUFFER_INCOMPLETE_ATTACHMENT);
++}, "WebGL 1: a color renderbuffer without storage next to a depth renderbuffer");
++
++for (const [name, target, depth, level, layer, complete] of [
++  ["layer 1 of a one-layer array texture", "TEXTURE_2D_ARRAY", 1, 0, 1, false],
++  ["layer 0 of a one-layer array texture", "TEXTURE_2D_ARRAY", 1, 0, 0, true],
++  ["layer 2 of level 1 of a three-layer array texture", "TEXTURE_2D_ARRAY", 3, 1, 2, true],
++  ["layer 2 of a 3D texture of depth 2", "TEXTURE_3D", 2, 0, 2, false],
++  ["layer 1 of level 1 of a 3D texture of depth 4", "TEXTURE_3D", 4, 1, 1, true],
++  ["layer 2 of level 1 of a 3D texture of depth 4", "TEXTURE_3D", 4, 1, 2, false],
++]) {
++  test(function() {
++    const gl = context();
++    const texture = gl.createTexture();
++    gl.bindTexture(gl[target], texture);
++    gl.texStorage3D(gl[target], 2, gl.RGBA8, 4, 4, depth);
++    gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer());
++    gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, texture, level, layer);
++    assert_equals(gl.getError(), gl.NO_ERROR, "framebufferTextureLayer");
++    const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
++    if (complete) {
++      assert_equals(status, gl.FRAMEBUFFER_COMPLETE);
++    } else {
++      assert_equals(status, gl.FRAMEBUFFER_INCOMPLETE_ATTACHMENT);
++      gl.clear(gl.COLOR_BUFFER_BIT);
++      assert_equals(gl.getError(), gl.INVALID_FRAMEBUFFER_OPERATION, "clear");
++    }
++  }, `${name}`);
++}
++
++test(function() {
++  const gl = context();
++  const texture = gl.createTexture();
++  gl.bindTexture(gl.TEXTURE_3D, texture);
++  gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGBA8, 4, 4, 4, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
++  gl.generateMipmap(gl.TEXTURE_3D);
++  gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer());
++  gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, texture, 1, 1);
++  assert_equals(gl.checkFramebufferStatus(gl.FRAMEBUFFER), gl.FRAMEBUFFER_COMPLETE, "layer 1 of level 1");
++  gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, texture, 1, 2);
++  assert_equals(gl.checkFramebufferStatus(gl.FRAMEBUFFER), gl.FRAMEBUFFER_INCOMPLETE_ATTACHMENT, "layer 2 of level 1");
++}, "Layers of a generated level of a 3D texture");
++
++for (const version of ["webgl", "webgl2"]) {
++  test(function() {
++    const gl = context(version);
++    const texture = gl.createTexture();
++    gl.bindTexture(gl.TEXTURE_CUBE_MAP, texture);
++    gl.texImage2D(gl.TEXTURE_CUBE_MAP_NEGATIVE_X, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
++    gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer());
++    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_CUBE_MAP_NEGATIVE_X, texture, 0);
++    assert_equals(gl.checkFramebufferStatus(gl.FRAMEBUFFER), gl.FRAMEBUFFER_COMPLETE);
++  }, `${version}: a cube face defined without the positive X face`);
++
++  test(function() {
++    const gl = context(version);
++    const texture = gl.createTexture();
++    gl.bindTexture(gl.TEXTURE_CUBE_MAP, texture);
++    gl.texImage2D(gl.TEXTURE_CUBE_MAP_POSITIVE_X, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
++    gl.texImage2D(gl.TEXTURE_CUBE_MAP_NEGATIVE_Z, 0, gl.RGBA, 2, 2, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
++    gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer());
++    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_CUBE_MAP_NEGATIVE_Z, texture, 0);
++    assert_equals(gl.checkFramebufferStatus(gl.FRAMEBUFFER), gl.FRAMEBUFFER_COMPLETE);
++    gl.clearColor(0, 1, 0, 1);
++    gl.clear(gl.COLOR_BUFFER_BIT);
++    const pixel = new Uint8Array(4);
++    gl.readPixels(1, 1, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
++    assert_equals(gl.getError(), gl.NO_ERROR, "clear and readPixels");
++    assert_array_equals(Array.from(pixel), [0, 255, 0, 255]);
++  }, `${version}: a larger negative Z face than the positive X face`);
++}
++
++test(function() {
++  const gl = context();
++  assert_implements_optional(!!gl.getExtension("EXT_color_buffer_float"), "EXT_color_buffer_float");
++  const texture = gl.createTexture();
++  gl.bindTexture(gl.TEXTURE_CUBE_MAP, texture);
++  gl.texImage2D(gl.TEXTURE_CUBE_MAP_POSITIVE_X, 0, gl.RGBA8, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
++  gl.texImage2D(gl.TEXTURE_CUBE_MAP_NEGATIVE_Y, 0, gl.RGBA32F, 1, 1, 0, gl.RGBA, gl.FLOAT, null);
++  gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer());
++  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_CUBE_MAP_NEGATIVE_Y, texture, 0);
++  assert_equals(gl.getParameter(gl.IMPLEMENTATION_COLOR_READ_TYPE), gl.FLOAT, "IMPLEMENTATION_COLOR_READ_TYPE");
++  gl.clearColor(0.25, 0.5, 0.75, 1);
++  gl.clear(gl.COLOR_BUFFER_BIT);
++  const pixel = new Float32Array(4);
++  gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.FLOAT, pixel);
++  assert_equals(gl.getError(), gl.NO_ERROR, "clear and readPixels");
++  assert_array_equals(Array.from(pixel), [0.25, 0.5, 0.75, 1]);
++  gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
++  assert_equals(gl.getError(), gl.INVALID_OPERATION, "RGBA/UNSIGNED_BYTE");
++}, "The read pair of an RGBA32F negative Y face next to an RGBA8 positive X face");
++</script>
+diff --git a/tests/wpt/mozilla/tests/mozilla/webgl/read-framebuffer-initialization.html b/tests/wpt/mozilla/tests/mozilla/webgl/read-framebuffer-initialization.html
+new file mode 100644
+index 00000000000..b5204d26dbd
+--- /dev/null
++++ b/tests/wpt/mozilla/tests/mozilla/webgl/read-framebuffer-initialization.html
+@@ -0,0 +1,233 @@
++<!doctype html>
++<meta charset="utf-8">
++<title>Reading a WebGL 2 framebuffer bound only for reading clears exactly its uninitialized images</title>
++<link rel="help" href="https://registry.khronos.org/webgl/specs/latest/1.0/#4.1">
++<link rel="help" href="https://registry.khronos.org/webgl/specs/latest/2.0/#4.7.11">
++<script src="/resources/testharness.js"></script>
++<script src="/resources/testharnessreport.js"></script>
++<script>
++function context() {
++  const gl = document.createElement("canvas").getContext("webgl2");
++  assert_true(!!gl, "WebGL 2 context");
++  return gl;
++}
++
++function renderbuffer(gl, internalFormat) {
++  const rb = gl.createRenderbuffer();
++  gl.bindRenderbuffer(gl.RENDERBUFFER, rb);
++  gl.renderbufferStorage(gl.RENDERBUFFER, internalFormat, 2, 2);
++  return rb;
++}
++
++function texture(gl, width = 2, height = 2) {
++  const texture = gl.createTexture();
++  gl.bindTexture(gl.TEXTURE_2D, texture);
++  gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, width, height);
++  return texture;
++}
++
++// A renderbuffer whose pixels were written red and which was then allocated again: its new
++// image has to read as zero, whatever the GL implementation left in it.
++function reallocatedRenderbuffer(gl) {
++  const rb = renderbuffer(gl, gl.RGBA8);
++  const fb = gl.createFramebuffer();
++  gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
++  gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, rb);
++  gl.clearColor(1, 0, 0, 1);
++  gl.clear(gl.COLOR_BUFFER_BIT);
++  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
++  gl.deleteFramebuffer(fb);
++  gl.bindRenderbuffer(gl.RENDERBUFFER, rb);
++  gl.renderbufferStorage(gl.RENDERBUFFER, gl.RGBA8, 2, 2);
++  return rb;
++}
++
++function readPixel(gl, destination = "array") {
++  const pixel = new Uint8Array(4).fill(7);
++  if (destination == "array") {
++    gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
++  } else {
++    const buffer = gl.createBuffer();
++    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, buffer);
++    gl.bufferData(gl.PIXEL_PACK_BUFFER, 4, gl.STREAM_READ);
++    gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, 0);
++    gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, pixel);
++    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
++  }
++  assert_equals(gl.getError(), gl.NO_ERROR, `readPixels into ${destination}`);
++  return Array.from(pixel);
++}
++
++for (const destination of ["array", "pixel pack buffer"]) {
++  test(function() {
++    const gl = context();
++    const fb = gl.createFramebuffer();
++    gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
++    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, renderbuffer(gl, gl.RGBA8));
++    gl.clearBufferfv(gl.COLOR, 0, [1, 0, 0, 1]);
++    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
++    assert_array_equals(readPixel(gl, destination), [255, 0, 0, 255]);
++  }, `The first clearBufferfv of a renderbuffer is read back from READ_FRAMEBUFFER into a ${destination}`);
++}
++
++test(function() {
++  const gl = context();
++  const fb = gl.createFramebuffer();
++  gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
++  gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, renderbuffer(gl, gl.RGBA8UI));
++  gl.clearBufferuiv(gl.COLOR, 0, [9, 8, 7, 6]);
++  gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
++  const pixel = new Uint32Array(4);
++  gl.readPixels(0, 0, 1, 1, gl.RGBA_INTEGER, gl.UNSIGNED_INT, pixel);
++  assert_equals(gl.getError(), gl.NO_ERROR, "readPixels");
++  assert_array_equals(Array.from(pixel), [9, 8, 7, 6]);
++}, "The first clearBufferuiv of an integer renderbuffer is read back from READ_FRAMEBUFFER");
++
++for (const binding of ["READ_FRAMEBUFFER", "FRAMEBUFFER"]) {
++  test(function() {
++    const gl = context();
++    const fb = gl.createFramebuffer();
++    gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
++    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture(gl), 0);
++    gl.clearColor(1, 0, 0, 1);
++    gl.clear(gl.COLOR_BUFFER_BIT);
++    const rb = reallocatedRenderbuffer(gl);
++    gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
++    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.RENDERBUFFER, rb);
++    if (binding == "READ_FRAMEBUFFER") {
++      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
++    }
++    assert_array_equals(readPixel(gl), [255, 0, 0, 255], "written COLOR_ATTACHMENT0");
++    gl.readBuffer(gl.COLOR_ATTACHMENT1);
++    assert_array_equals(readPixel(gl), [0, 0, 0, 0], "new COLOR_ATTACHMENT1");
++  }, `Initializing a new attachment keeps a written one, bound to ${binding}`);
++
++  test(function() {
++    const gl = context();
++    const rb = reallocatedRenderbuffer(gl);
++    const fb = gl.createFramebuffer();
++    gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
++    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, rb);
++    gl.drawBuffers([gl.NONE]);
++    assert_equals(gl.getError(), gl.NO_ERROR, "setup");
++    if (binding == "READ_FRAMEBUFFER") {
++      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
++    }
++    assert_array_equals(readPixel(gl), [0, 0, 0, 0]);
++    gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
++    assert_equals(gl.getParameter(gl.DRAW_BUFFER0), gl.NONE, "DRAW_BUFFER0");
++  }, `An attachment that no draw buffer selects is initialized, bound to ${binding}`);
++
++  test(function() {
++    const gl = context();
++    const rb = reallocatedRenderbuffer(gl);
++    const fb = gl.createFramebuffer();
++    gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
++    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, rb);
++    assert_equals(gl.getError(), gl.NO_ERROR, "setup");
++    if (binding == "READ_FRAMEBUFFER") {
++      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
++    }
++    gl.enable(gl.RASTERIZER_DISCARD);
++    assert_array_equals(readPixel(gl), [0, 0, 0, 0]);
++    assert_true(gl.isEnabled(gl.RASTERIZER_DISCARD), "RASTERIZER_DISCARD");
++    gl.disable(gl.RASTERIZER_DISCARD);
++  }, `An attachment is initialized while RASTERIZER_DISCARD is enabled, bound to ${binding}`);
++}
++
++test(function() {
++  const gl = context();
++  const fb = gl.createFramebuffer();
++  gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
++  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture(gl), 0);
++  gl.clearColor(1, 0, 0, 1);
++  gl.clear(gl.COLOR_BUFFER_BIT);
++  const rb = reallocatedRenderbuffer(gl);
++  gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
++  gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.RENDERBUFFER, rb);
++  gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1]);
++  gl.enable(gl.SCISSOR_TEST);
++  gl.scissor(1, 1, 1, 1);
++  gl.clearColor(0, 0, 1, 1);
++  gl.clear(gl.COLOR_BUFFER_BIT);
++  gl.disable(gl.SCISSOR_TEST);
++  assert_equals(gl.getError(), gl.NO_ERROR, "clear");
++  assert_array_equals(readPixel(gl), [255, 0, 0, 255], "COLOR_ATTACHMENT0 outside the scissor");
++  gl.readBuffer(gl.COLOR_ATTACHMENT1);
++  assert_array_equals(readPixel(gl), [0, 0, 0, 0], "COLOR_ATTACHMENT1 outside the scissor");
++}, "Drawing to a framebuffer with a new attachment keeps a written one");
++
++for (const binding of ["READ_FRAMEBUFFER", "FRAMEBUFFER"]) {
++  test(function() {
++    const gl = context();
++    const rb = renderbuffer(gl, gl.RGBA8);
++    const a = gl.createFramebuffer();
++    gl.bindFramebuffer(gl.FRAMEBUFFER, a);
++    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, rb);
++    gl.clearColor(1, 0, 0, 1);
++    gl.clear(gl.COLOR_BUFFER_BIT);
++    const b = gl.createFramebuffer();
++    gl.bindFramebuffer(gl.FRAMEBUFFER, b);
++    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, rb);
++    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
++    gl.bindRenderbuffer(gl.RENDERBUFFER, rb);
++    gl.renderbufferStorage(gl.RENDERBUFFER, gl.RGBA8, 2, 2);
++    gl.bindFramebuffer(gl[binding], a);
++    assert_array_equals(readPixel(gl), [0, 0, 0, 0]);
++  }, `A renderbuffer of two framebuffers allocated again while neither is bound reads as zero, bound to ${binding}`);
++}
++
++// A texture attached to the read framebuffer A and the draw framebuffer B changes its image.
++for (const readFirst of [true, false]) {
++  const order = readFirst ? "the read framebuffer first" : "the draw framebuffer first";
++  for (const change of ["texStorage2D", "texImage2D", "a larger texImage2D"]) {
++    test(function() {
++      const gl = context();
++      const t = gl.createTexture();
++      gl.bindTexture(gl.TEXTURE_2D, t);
++      if (change == "a larger texImage2D") {
++        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
++      }
++      const a = gl.createFramebuffer();
++      const b = gl.createFramebuffer();
++      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, a);
++      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, b);
++      const targets = readFirst ? [gl.READ_FRAMEBUFFER, gl.DRAW_FRAMEBUFFER] : [gl.DRAW_FRAMEBUFFER, gl.READ_FRAMEBUFFER];
++      for (const target of targets) {
++        gl.framebufferTexture2D(target, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
++      }
++      if (change == "texStorage2D") {
++        gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, 2, 1);
++      } else {
++        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 2, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
++      }
++      assert_equals(gl.checkFramebufferStatus(gl.READ_FRAMEBUFFER), gl.FRAMEBUFFER_COMPLETE, "read status");
++      assert_equals(gl.checkFramebufferStatus(gl.DRAW_FRAMEBUFFER), gl.FRAMEBUFFER_COMPLETE, "draw status");
++      gl.clearColor(0, 1, 0, 1);
++      gl.clear(gl.COLOR_BUFFER_BIT);
++      assert_equals(gl.getParameter(gl.IMPLEMENTATION_COLOR_READ_FORMAT), gl.RGBA, "IMPLEMENTATION_COLOR_READ_FORMAT");
++      const pixels = new Uint8Array(8);
++      gl.readPixels(0, 0, 2, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
++      assert_equals(gl.getError(), gl.NO_ERROR, "clear and readPixels");
++      assert_array_equals(Array.from(pixels), [0, 255, 0, 255, 0, 255, 0, 255]);
++    }, `${change} of a texture attached to separate read and draw framebuffers, ${order}`);
++  }
++}
++
++test(function() {
++  const gl = context();
++  const t = gl.createTexture();
++  gl.bindTexture(gl.TEXTURE_2D, t);
++  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 4, 4, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(64).fill(200));
++  const a = gl.createFramebuffer();
++  const b = gl.createFramebuffer();
++  gl.bindFramebuffer(gl.READ_FRAMEBUFFER, a);
++  gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, b);
++  gl.framebufferTexture2D(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 1);
++  gl.framebufferTexture2D(gl.DRAW_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 1);
++  gl.generateMipmap(gl.TEXTURE_2D);
++  assert_equals(gl.checkFramebufferStatus(gl.READ_FRAMEBUFFER), gl.FRAMEBUFFER_COMPLETE, "read status");
++  assert_equals(gl.checkFramebufferStatus(gl.DRAW_FRAMEBUFFER), gl.FRAMEBUFFER_COMPLETE, "draw status");
++  assert_array_equals(readPixel(gl), [200, 200, 200, 200]);
++}, "generateMipmap defines a level attached to separate read and draw framebuffers");
++</script>
+diff --git a/tests/wpt/mozilla/tests/mozilla/webgl/read-pixels-incomplete-read-framebuffer.html b/tests/wpt/mozilla/tests/mozilla/webgl/read-pixels-incomplete-read-framebuffer.html
+new file mode 100644
+index 00000000000..1c44426906f
+--- /dev/null
++++ b/tests/wpt/mozilla/tests/mozilla/webgl/read-pixels-incomplete-read-framebuffer.html
+@@ -0,0 +1,123 @@
++<!doctype html>
++<meta charset="utf-8">
++<title>WebGL 2 reads check the completeness of the READ_FRAMEBUFFER binding, not the draw binding</title>
++<link rel="help" href="https://registry.khronos.org/webgl/specs/latest/2.0/#5.14">
++<link rel="help" href="https://registry.khronos.org/OpenGL/specs/es/3.0/es_spec_3.0.pdf#nameddest=subsection.4.3.2">
++<script src="/resources/testharness.js"></script>
++<script src="/resources/testharnessreport.js"></script>
++<script>
++function textureFramebuffer(gl, internalFormat, color) {
++  const texture = gl.createTexture();
++  gl.bindTexture(gl.TEXTURE_2D, texture);
++  gl.texStorage2D(gl.TEXTURE_2D, 1, internalFormat, 1, 1);
++  const fb = gl.createFramebuffer();
++  gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
++  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
++  if (color) {
++    gl.clearColor(...color);
++    gl.clear(gl.COLOR_BUFFER_BIT);
++  }
++  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
++  return fb;
++}
++
++function renderbufferFramebuffer(gl, attachment, samples, internalFormat) {
++  const rb = gl.createRenderbuffer();
++  gl.bindRenderbuffer(gl.RENDERBUFFER, rb);
++  gl.renderbufferStorageMultisample(gl.RENDERBUFFER, samples, internalFormat, 1, 1);
++  const fb = gl.createFramebuffer();
++  gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
++  gl.framebufferRenderbuffer(gl.FRAMEBUFFER, attachment, gl.RENDERBUFFER, rb);
++  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
++  return fb;
++}
++
++function readIntoArray(gl, format, type, array) {
++  gl.readPixels(0, 0, 1, 1, format, type, array);
++  return gl.getError();
++}
++
++function readIntoBuffer(gl, format, type, bytes) {
++  const buffer = gl.createBuffer();
++  gl.bindBuffer(gl.PIXEL_PACK_BUFFER, buffer);
++  gl.bufferData(gl.PIXEL_PACK_BUFFER, new Uint8Array(bytes.length).fill(7), gl.STREAM_READ);
++  gl.readPixels(0, 0, 1, 1, format, type, 0);
++  const error = gl.getError();
++  gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, bytes);
++  gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
++  return error;
++}
++
++function queryReadPair(gl) {
++  return [gl.IMPLEMENTATION_COLOR_READ_FORMAT, gl.IMPLEMENTATION_COLOR_READ_TYPE].map(pname => {
++    const value = gl.getParameter(pname);
++    return [value, gl.getError()];
++  });
++}
++
++function context() {
++  const gl = document.createElement("canvas").getContext("webgl2");
++  assert_true(!!gl, "WebGL 2 context");
++  return gl;
++}
++
++test(function() {
++  const gl = context();
++  // RGBA32F is not color-renderable without EXT_color_buffer_float.
++  const read = textureFramebuffer(gl, gl.RGBA32F, null);
++  gl.bindFramebuffer(gl.READ_FRAMEBUFFER, read);
++  assert_equals(gl.getError(), gl.NO_ERROR, "setup");
++  assert_equals(gl.checkFramebufferStatus(gl.READ_FRAMEBUFFER), gl.FRAMEBUFFER_INCOMPLETE_ATTACHMENT);
++  assert_equals(gl.checkFramebufferStatus(gl.DRAW_FRAMEBUFFER), gl.FRAMEBUFFER_COMPLETE);
++
++  assert_equals(readIntoArray(gl, gl.RGBA, gl.FLOAT, new Float32Array(4)), gl.INVALID_FRAMEBUFFER_OPERATION, "RGBA/FLOAT into an array");
++  assert_equals(readIntoArray(gl, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4)), gl.INVALID_FRAMEBUFFER_OPERATION, "RGBA/UNSIGNED_BYTE into an array");
++  const bytes = new Uint8Array(16);
++  assert_equals(readIntoBuffer(gl, gl.RGBA, gl.FLOAT, bytes), gl.INVALID_FRAMEBUFFER_OPERATION, "RGBA/FLOAT into a pixel pack buffer");
++  assert_array_equals(Array.from(bytes), new Array(16).fill(7), "pixel pack buffer untouched");
++  assert_array_equals(queryReadPair(gl).flat(), [null, gl.INVALID_OPERATION, null, gl.INVALID_OPERATION], "IMPLEMENTATION_COLOR_READ_FORMAT/TYPE");
++}, "An incomplete READ_FRAMEBUFFER cannot be read while the draw framebuffer is complete");
++
++for (const [name, makeDraw] of [
++  ["an incomplete draw framebuffer", gl => textureFramebuffer(gl, gl.RGBA32F, null)],
++  ["a draw framebuffer with only a depth image", gl => renderbufferFramebuffer(gl, gl.DEPTH_ATTACHMENT, 0, gl.DEPTH_COMPONENT16)],
++]) {
++  test(function() {
++    const gl = context();
++    const read = textureFramebuffer(gl, gl.RGBA8, [0, 1, 0, 1]);
++    const draw = makeDraw(gl);
++    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, read);
++    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, draw);
++    assert_equals(gl.getError(), gl.NO_ERROR, "setup");
++    assert_equals(gl.checkFramebufferStatus(gl.READ_FRAMEBUFFER), gl.FRAMEBUFFER_COMPLETE);
++
++    const pixel = new Uint8Array(4);
++    assert_equals(readIntoArray(gl, gl.RGBA, gl.UNSIGNED_BYTE, pixel), gl.NO_ERROR, "into an array");
++    assert_array_equals(Array.from(pixel), [0, 255, 0, 255], "array");
++    const bytes = new Uint8Array(4);
++    assert_equals(readIntoBuffer(gl, gl.RGBA, gl.UNSIGNED_BYTE, bytes), gl.NO_ERROR, "into a pixel pack buffer");
++    assert_array_equals(Array.from(bytes), [0, 255, 0, 255], "pixel pack buffer");
++    const [[format, formatError], [type, typeError]] = queryReadPair(gl);
++    assert_equals(formatError, gl.NO_ERROR, "IMPLEMENTATION_COLOR_READ_FORMAT");
++    assert_equals(typeError, gl.NO_ERROR, "IMPLEMENTATION_COLOR_READ_TYPE");
++    assert_not_equals(format, null);
++    assert_not_equals(type, null);
++    assert_equals(gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING), draw);
++  }, `A complete READ_FRAMEBUFFER can be read with ${name}`);
++}
++
++test(function() {
++  const gl = context();
++  const samples = gl.getInternalformatParameter(gl.RENDERBUFFER, gl.RGBA8, gl.SAMPLES);
++  assert_implements_optional(samples.length > 0, "multisampled RGBA8 renderbuffers");
++  const read = renderbufferFramebuffer(gl, gl.COLOR_ATTACHMENT0, samples[samples.length - 1], gl.RGBA8);
++  gl.bindFramebuffer(gl.READ_FRAMEBUFFER, read);
++  assert_equals(gl.getError(), gl.NO_ERROR, "setup");
++  assert_equals(gl.checkFramebufferStatus(gl.READ_FRAMEBUFFER), gl.FRAMEBUFFER_COMPLETE);
++
++  assert_equals(readIntoArray(gl, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4)), gl.INVALID_OPERATION, "into an array");
++  const bytes = new Uint8Array(4);
++  assert_equals(readIntoBuffer(gl, gl.RGBA, gl.UNSIGNED_BYTE, bytes), gl.INVALID_OPERATION, "into a pixel pack buffer");
++  assert_array_equals(Array.from(bytes), [7, 7, 7, 7], "pixel pack buffer untouched");
++}, "A multisampled READ_FRAMEBUFFER cannot be read directly");
++</script>
+diff --git a/tests/wpt/mozilla/tests/mozilla/webgl/read-pixels-read-framebuffer-size.html b/tests/wpt/mozilla/tests/mozilla/webgl/read-pixels-read-framebuffer-size.html
+new file mode 100644
+index 00000000000..0b1333a58ea
+--- /dev/null
++++ b/tests/wpt/mozilla/tests/mozilla/webgl/read-pixels-read-framebuffer-size.html
+@@ -0,0 +1,195 @@
++<!doctype html>
++<meta charset="utf-8">
++<title>WebGL 2 readPixels clips to the READ_FRAMEBUFFER and prepares it without changing the draw binding</title>
++<link rel="help" href="https://registry.khronos.org/webgl/specs/latest/1.0/#5.14.12">
++<link rel="help" href="https://registry.khronos.org/OpenGL/specs/es/3.0/es_spec_3.0.pdf#nameddest=subsection.4.3.2">
++<script src="/resources/testharness.js"></script>
++<script src="/resources/testharnessreport.js"></script>
++<script>
++// A framebuffer of width x 1 RGBA8 texels with the given colors, from left to right.
++function framebuffer(gl, colors) {
++  const texture = gl.createTexture();
++  gl.bindTexture(gl.TEXTURE_2D, texture);
++  gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, colors.length, 1);
++  const fb = gl.createFramebuffer();
++  gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
++  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
++  gl.enable(gl.SCISSOR_TEST);
++  colors.forEach((color, x) => {
++    gl.scissor(x, 0, 1, 1);
++    gl.clearColor(...color);
++    gl.clear(gl.COLOR_BUFFER_BIT);
++  });
++  gl.disable(gl.SCISSOR_TEST);
++  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
++  return fb;
++}
++
++function readIntoArray(gl, x, width) {
++  const pixels = new Uint8Array(4 * width).fill(7);
++  gl.readPixels(x, 0, width, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
++  assert_equals(gl.getError(), gl.NO_ERROR, `readPixels(${x}, 0, ${width}, 1) into an array`);
++  return Array.from(pixels);
++}
++
++function readIntoBuffer(gl, x, width, bytes = 4 * width) {
++  const buffer = gl.createBuffer();
++  gl.bindBuffer(gl.PIXEL_PACK_BUFFER, buffer);
++  gl.bufferData(gl.PIXEL_PACK_BUFFER, new Uint8Array(bytes).fill(7), gl.STREAM_READ);
++  gl.readPixels(x, 0, width, 1, gl.RGBA, gl.UNSIGNED_BYTE, 0);
++  assert_equals(gl.getError(), gl.NO_ERROR, `readPixels(${x}, 0, ${width}, 1) into a pixel pack buffer`);
++  const pixels = new Uint8Array(bytes);
++  gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, pixels);
++  gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
++  return Array.from(pixels);
++}
++
++function context() {
++  const gl = document.createElement("canvas").getContext("webgl2");
++  assert_true(!!gl, "WebGL 2 context");
++  return gl;
++}
++
++const RED = [1, 0, 0, 1];
++const GREEN = [0, 1, 0, 1];
++const BLUE = [0, 0, 1, 1];
++
++function checkDrawFramebuffer(gl, draw, expected) {
++  assert_equals(gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING), draw, "DRAW_FRAMEBUFFER_BINDING");
++  const read = gl.getParameter(gl.READ_FRAMEBUFFER_BINDING);
++  gl.bindFramebuffer(gl.READ_FRAMEBUFFER, draw);
++  assert_array_equals(readIntoArray(gl, 0, expected.length / 4), expected, "draw framebuffer contents");
++  gl.bindFramebuffer(gl.READ_FRAMEBUFFER, read);
++}
++
++test(function() {
++  const gl = context();
++  const read = framebuffer(gl, [BLUE, GREEN]);
++  const draw = framebuffer(gl, [RED]);
++  gl.bindFramebuffer(gl.READ_FRAMEBUFFER, read);
++  gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, draw);
++  assert_array_equals(readIntoArray(gl, 1, 1), [0, 255, 0, 255]);
++  assert_array_equals(readIntoArray(gl, 0, 2), [0, 0, 255, 255, 0, 255, 0, 255]);
++  assert_array_equals(readIntoBuffer(gl, 1, 1), [0, 255, 0, 255]);
++  checkDrawFramebuffer(gl, draw, [255, 0, 0, 255]);
++}, "readPixels from a READ_FRAMEBUFFER wider than the draw framebuffer");
++
++test(function() {
++  const gl = context();
++  const read = framebuffer(gl, [GREEN]);
++  const draw = framebuffer(gl, [RED, RED]);
++  gl.bindFramebuffer(gl.READ_FRAMEBUFFER, read);
++  gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, draw);
++  // Pixels outside the read framebuffer leave the destination untouched.
++  assert_array_equals(readIntoArray(gl, 0, 2), [0, 255, 0, 255, 7, 7, 7, 7]);
++  assert_array_equals(readIntoArray(gl, 1, 1), [7, 7, 7, 7]);
++  assert_array_equals(readIntoBuffer(gl, 1, 1), [7, 7, 7, 7]);
++  checkDrawFramebuffer(gl, draw, [255, 0, 0, 255, 255, 0, 0, 255]);
++}, "readPixels from a READ_FRAMEBUFFER narrower than the draw framebuffer");
++
++test(function() {
++  const gl = context();
++  const read = framebuffer(gl, [BLUE, GREEN]);
++  const draw = framebuffer(gl, [RED]);
++  gl.bindFramebuffer(gl.READ_FRAMEBUFFER, read);
++  gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, draw);
++  const blue = [0, 0, 255, 255];
++  const green = [0, 255, 0, 255];
++  const outside = [7, 7, 7, 7];
++  assert_array_equals(readIntoBuffer(gl, 1, 2), [...green, ...outside]);
++  assert_array_equals(readIntoBuffer(gl, -1, 2), [...outside, ...blue]);
++  assert_array_equals(readIntoBuffer(gl, -1, 4), [...outside, ...blue, ...green, ...outside]);
++  checkDrawFramebuffer(gl, draw, [255, 0, 0, 255]);
++  // Skipped pixels keep their place in the buffer.
++  gl.pixelStorei(gl.PACK_ROW_LENGTH, 5);
++  gl.pixelStorei(gl.PACK_SKIP_PIXELS, 1);
++  assert_array_equals(readIntoBuffer(gl, -1, 4, 20), [...outside, ...outside, ...blue, ...green, ...outside]);
++}, "readPixels into a pixel pack buffer partly outside the READ_FRAMEBUFFER");
++
++test(function() {
++  const gl = context();
++  const draw = framebuffer(gl, [BLUE]);
++  const rb = gl.createRenderbuffer();
++  gl.bindRenderbuffer(gl.RENDERBUFFER, rb);
++  gl.renderbufferStorage(gl.RENDERBUFFER, gl.RGBA8, 1, 1);
++  const read = gl.createFramebuffer();
++  gl.bindFramebuffer(gl.READ_FRAMEBUFFER, read);
++  gl.framebufferRenderbuffer(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, rb);
++  gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, draw);
++  assert_array_equals(readIntoArray(gl, 0, 1), [0, 0, 0, 0], "a new renderbuffer reads as zero");
++  checkDrawFramebuffer(gl, draw, [0, 0, 255, 255]);
++  gl.clearColor(...GREEN);
++  gl.clear(gl.COLOR_BUFFER_BIT);
++  checkDrawFramebuffer(gl, draw, [0, 255, 0, 255]);
++}, "readPixels from a new renderbuffer bound only to READ_FRAMEBUFFER keeps the draw binding");
++
++test(function() {
++  const gl = context();
++  gl.clearColor(...BLUE);
++  gl.clear(gl.COLOR_BUFFER_BIT);
++  const read = readOnlyRenderbuffer(gl, 1, 1);
++  assert_array_equals(readIntoArray(gl, 0, 1), [0, 0, 0, 0], "a new renderbuffer reads as zero");
++  checkDrawFramebuffer(gl, null, [0, 0, 255, 255]);
++  gl.clearColor(...GREEN);
++  gl.clear(gl.COLOR_BUFFER_BIT);
++  checkDrawFramebuffer(gl, null, [0, 255, 0, 255]);
++  assert_array_equals(readIntoArray(gl, 0, 1), [0, 0, 0, 0], "the renderbuffer was not drawn to");
++}, "readPixels from a new renderbuffer bound only to READ_FRAMEBUFFER keeps drawing to the canvas");
++
++// A framebuffer bound only to READ_FRAMEBUFFER with a renderbuffer of width x height, or one
++// without storage when width is null.
++function readOnlyRenderbuffer(gl, width, height) {
++  const rb = gl.createRenderbuffer();
++  gl.bindRenderbuffer(gl.RENDERBUFFER, rb);
++  const read = gl.createFramebuffer();
++  gl.bindFramebuffer(gl.READ_FRAMEBUFFER, read);
++  gl.framebufferRenderbuffer(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, rb);
++  if (width !== null) {
++    gl.renderbufferStorage(gl.RENDERBUFFER, gl.RGBA8, width, height);
++  }
++  return read;
++}
++
++function fill(gl, fb, color) {
++  gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, fb);
++  gl.clearColor(...color);
++  gl.clear(gl.COLOR_BUFFER_BIT);
++  gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
++}
++
++test(function() {
++  const gl = context();
++  readOnlyRenderbuffer(gl, null);
++  gl.renderbufferStorage(gl.RENDERBUFFER, gl.RGBA8, 2, 1);
++  assert_equals(gl.checkFramebufferStatus(gl.READ_FRAMEBUFFER), gl.FRAMEBUFFER_COMPLETE);
++  assert_array_equals(readIntoArray(gl, 0, 2), [0, 0, 0, 0, 0, 0, 0, 0]);
++}, "renderbufferStorage after attaching to a framebuffer bound only to READ_FRAMEBUFFER");
++
++test(function() {
++  const gl = context();
++  const read = readOnlyRenderbuffer(gl, 1, 1);
++  fill(gl, read, RED);
++  assert_array_equals(readIntoArray(gl, 0, 1), [255, 0, 0, 255]);
++  gl.renderbufferStorage(gl.RENDERBUFFER, gl.RGBA8, 2, 1);
++  assert_array_equals(readIntoArray(gl, 0, 2), [0, 0, 0, 0, 0, 0, 0, 0], "new storage reads as zero");
++  assert_array_equals(readIntoBuffer(gl, 1, 1), [0, 0, 0, 0], "pixel pack buffer");
++}, "renderbufferStorage with a larger size on a framebuffer bound only to READ_FRAMEBUFFER");
++
++test(function() {
++  const gl = context();
++  const read = readOnlyRenderbuffer(gl, 2, 1);
++  fill(gl, read, RED);
++  gl.renderbufferStorage(gl.RENDERBUFFER, gl.RGBA8, 1, 1);
++  assert_array_equals(readIntoArray(gl, 0, 2), [0, 0, 0, 0, 7, 7, 7, 7]);
++  assert_array_equals(readIntoArray(gl, 1, 1), [7, 7, 7, 7]);
++}, "renderbufferStorage with a smaller size on a framebuffer bound only to READ_FRAMEBUFFER");
++
++test(function() {
++  const gl = context();
++  readOnlyRenderbuffer(gl, 1, 1);
++  gl.renderbufferStorage(gl.RENDERBUFFER, gl.RGBA8, 0, 0);
++  assert_equals(gl.checkFramebufferStatus(gl.READ_FRAMEBUFFER), gl.FRAMEBUFFER_INCOMPLETE_ATTACHMENT);
++  gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
++  assert_equals(gl.getError(), gl.INVALID_FRAMEBUFFER_OPERATION);
++}, "renderbufferStorage with a size of zero on a framebuffer bound only to READ_FRAMEBUFFER");
++</script>
+diff --git a/tests/wpt/mozilla/tests/mozilla/webgl/read-pixels-read-framebuffer.html b/tests/wpt/mozilla/tests/mozilla/webgl/read-pixels-read-framebuffer.html
+new file mode 100644
+index 00000000000..f3220661497
+--- /dev/null
++++ b/tests/wpt/mozilla/tests/mozilla/webgl/read-pixels-read-framebuffer.html
+@@ -0,0 +1,239 @@
++<!doctype html>
++<meta charset="utf-8">
++<title>WebGL 2 readPixels takes its format and type from the READ_FRAMEBUFFER binding</title>
++<link rel="help" href="https://registry.khronos.org/OpenGL/specs/es/3.0/es_spec_3.0.pdf#nameddest=subsection.4.3.2">
++<script src="/resources/testharness.js"></script>
++<script src="/resources/testharnessreport.js"></script>
++<script>
++function texture(gl, internalFormat) {
++  const texture = gl.createTexture();
++  gl.bindTexture(gl.TEXTURE_2D, texture);
++  gl.texStorage2D(gl.TEXTURE_2D, 1, internalFormat, 1, 1);
++  return texture;
++}
++
++function framebuffer(gl, internalFormat, color = [0.25, 0.5, 0.75, 1]) {
++  const fb = gl.createFramebuffer();
++  gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
++  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture(gl, internalFormat), 0);
++  if (color) {
++    gl.clearColor(...color);
++    gl.clear(gl.COLOR_BUFFER_BIT);
++  }
++  return fb;
++}
++
++function clearCanvas(gl, color) {
++  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
++  gl.clearColor(...color);
++  gl.clear(gl.COLOR_BUFFER_BIT);
++}
++
++function readPixel(gl) {
++  const bytes = new Uint8Array(4);
++  gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, bytes);
++  assert_equals(gl.getError(), gl.NO_ERROR, "readPixels");
++  return Array.from(bytes);
++}
++
++function implementationPair(gl) {
++  const pair = [gl.getParameter(gl.IMPLEMENTATION_COLOR_READ_FORMAT), gl.getParameter(gl.IMPLEMENTATION_COLOR_READ_TYPE)];
++  assert_equals(gl.getError(), gl.NO_ERROR, "IMPLEMENTATION_COLOR_READ_FORMAT/TYPE");
++  return pair;
++}
++
++function arrayFor(gl, type, length) {
++  switch (type) {
++    case gl.UNSIGNED_BYTE: return new Uint8Array(length);
++    case gl.BYTE: return new Int8Array(length);
++    case gl.UNSIGNED_SHORT: case gl.UNSIGNED_SHORT_5_6_5: case gl.UNSIGNED_SHORT_4_4_4_4:
++    case gl.UNSIGNED_SHORT_5_5_5_1: case gl.HALF_FLOAT: return new Uint16Array(length);
++    case gl.SHORT: return new Int16Array(length);
++    case gl.UNSIGNED_INT: case gl.UNSIGNED_INT_2_10_10_10_REV: case gl.UNSIGNED_INT_10F_11F_11F_REV:
++    case gl.UNSIGNED_INT_5_9_9_9_REV: return new Uint32Array(length);
++    case gl.INT: return new Int32Array(length);
++    case gl.FLOAT: return new Float32Array(length);
++  }
++  assert_unreached("unexpected IMPLEMENTATION_COLOR_READ_TYPE " + type);
++}
++
++const INTEGER_FORMATS = ["RED_INTEGER", "RG_INTEGER", "RGB_INTEGER", "RGBA_INTEGER"];
++
++test(function() {
++  const gl = document.createElement("canvas").getContext("webgl2");
++  assert_true(!!gl, "WebGL 2 context");
++  assert_implements_optional(!!gl.getExtension("EXT_color_buffer_float"), "EXT_color_buffer_float");
++  const normalized = framebuffer(gl, gl.RGBA8, [0.25, 0.5, 0.75, 1]);
++  const float = framebuffer(gl, gl.RGBA32F, [0.5, 0.25, 1, 0.75]);
++  const integer = framebuffer(gl, gl.RGBA8UI, null);
++  gl.clearBufferuiv(gl.COLOR, 0, [1, 2, 3, 4]);
++  const multiple = framebuffer(gl, gl.RGBA8, [1, 0, 0, 1]);
++  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, texture(gl, gl.RGBA16UI), 0);
++  gl.drawBuffers([gl.NONE, gl.COLOR_ATTACHMENT1]);
++  gl.clearBufferuiv(gl.COLOR, 1, [500, 600, 700, 800]);
++  gl.readBuffer(gl.COLOR_ATTACHMENT1);
++  assert_equals(gl.getError(), gl.NO_ERROR, "setup");
++
++  const cases = [
++    [normalized, gl.UNSIGNED_BYTE, [64, 128, 191, 255], 1],
++    [float, gl.FLOAT, [0.5, 0.25, 1, 0.75], 0],
++    [integer, gl.UNSIGNED_INT, [1, 2, 3, 4], 0],
++    [multiple, gl.UNSIGNED_INT, [500, 600, 700, 800], 0],
++  ];
++  const pairs = cases.map(([fb]) => {
++    gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
++    return implementationPair(gl);
++  });
++  assert_false(INTEGER_FORMATS.some(name => pairs[0][0] == gl[name]), "RGBA8 implementation format");
++  for (const i of [2, 3]) {
++    assert_true(INTEGER_FORMATS.some(name => pairs[i][0] == gl[name]), `integer implementation format ${i}`);
++  }
++
++  cases.forEach(([read, type, expected, tolerance], i) => {
++    for (const [draw] of cases) {
++      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, read);
++      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, draw);
++      assert_array_equals(implementationPair(gl), pairs[i], `implementation pair of ${i} with draw ${cases.findIndex(c => c[0] == draw)}`);
++      const format = type == gl.UNSIGNED_INT ? gl.RGBA_INTEGER : gl.RGBA;
++      const pixel = arrayFor(gl, type, 4);
++      gl.readPixels(0, 0, 1, 1, format, type, pixel);
++      assert_equals(gl.getError(), gl.NO_ERROR, `mandatory pair from ${i}`);
++      expected.forEach((value, c) => assert_approx_equals(pixel[c], value, tolerance, `${i} component ${c}`));
++      gl.readPixels(0, 0, 1, 1, ...pairs[i], arrayFor(gl, pairs[i][1], 16));
++      assert_equals(gl.getError(), gl.NO_ERROR, `implementation pair from ${i}`);
++      const other = type == gl.UNSIGNED_BYTE ? [gl.RGBA_INTEGER, gl.UNSIGNED_INT] : [gl.RGBA, gl.UNSIGNED_BYTE];
++      if (other[0] != pairs[i][0] || other[1] != pairs[i][1]) {
++        gl.readPixels(0, 0, 1, 1, ...other, arrayFor(gl, other[1], 4));
++        assert_equals(gl.getError(), gl.INVALID_OPERATION, `pair of another component type from ${i}`);
++      }
++    }
++  });
++}, "readPixels and IMPLEMENTATION_COLOR_READ_FORMAT/TYPE follow the READ_FRAMEBUFFER binding");
++
++test(function() {
++  const gl = document.createElement("canvas").getContext("webgl2");
++  assert_true(!!gl, "WebGL 2 context");
++  // clear() is INVALID_OPERATION with an integer color buffer; clearBuffer fills it.
++  const fb = framebuffer(gl, gl.RGBA8UI, null);
++  gl.clearBufferuiv(gl.COLOR, 0, [1, 2, 3, 4]);
++  assert_equals(gl.getError(), gl.NO_ERROR, "setup");
++  gl.deleteFramebuffer(fb);
++  assert_equals(gl.getParameter(gl.READ_FRAMEBUFFER_BINDING), null);
++  assert_equals(gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING), null);
++
++  gl.clearColor(1, 0, 0, 1);
++  gl.clear(gl.COLOR_BUFFER_BIT);
++  const bytes = new Uint8Array(4);
++  gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, bytes);
++  assert_equals(gl.getError(), gl.NO_ERROR, "RGBA/UNSIGNED_BYTE from the default framebuffer");
++  assert_array_equals(Array.from(bytes), [255, 0, 0, 255]);
++}, "Deleting the bound framebuffer resets the READ_FRAMEBUFFER binding");
++
++test(function() {
++  const gl = document.createElement("canvas").getContext("webgl2");
++  assert_true(!!gl, "WebGL 2 context");
++  const drawn = framebuffer(gl, gl.RGBA8, [0, 0, 1, 1]);
++  const read = framebuffer(gl, gl.RGBA8, [0, 1, 0, 1]);
++  clearCanvas(gl, [1, 0, 0, 1]);
++
++  gl.bindFramebuffer(gl.FRAMEBUFFER, drawn);
++  gl.bindFramebuffer(gl.READ_FRAMEBUFFER, read);
++  gl.deleteFramebuffer(drawn);
++  assert_array_equals(readPixel(gl), [0, 255, 0, 255]);
++}, "Deleting the framebuffer bound for drawing keeps a separately bound READ_FRAMEBUFFER");
++
++test(function() {
++  const gl = document.createElement("canvas").getContext("webgl2");
++  assert_true(!!gl, "WebGL 2 context");
++  const drawn = framebuffer(gl, gl.RGBA8, [0, 0, 1, 1]);
++  const read = framebuffer(gl, gl.RGBA8, [1, 1, 0, 1]);
++  clearCanvas(gl, [1, 0, 0, 1]);
++
++  gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, drawn);
++  gl.bindFramebuffer(gl.READ_FRAMEBUFFER, read);
++  gl.deleteFramebuffer(read);
++  assert_equals(gl.getParameter(gl.READ_FRAMEBUFFER_BINDING), null);
++  assert_equals(gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING), drawn);
++  assert_equals(gl.getParameter(gl.DRAW_BUFFER0), gl.COLOR_ATTACHMENT0);
++  assert_equals(gl.getParameter(gl.READ_BUFFER), gl.BACK);
++
++  gl.clearColor(0, 1, 0, 1);
++  gl.clear(gl.COLOR_BUFFER_BIT);
++  assert_array_equals(readPixel(gl), [255, 0, 0, 255], "the canvas keeps its color");
++  gl.bindFramebuffer(gl.READ_FRAMEBUFFER, drawn);
++  assert_array_equals(readPixel(gl), [0, 255, 0, 255], "the draw framebuffer was cleared");
++}, "Deleting the framebuffer bound for reading keeps a separately bound DRAW_FRAMEBUFFER");
++
++test(function() {
++  const gl = document.createElement("canvas").getContext("webgl2");
++  assert_true(!!gl, "WebGL 2 context");
++  gl.readBuffer(gl.NONE);
++  assert_equals(gl.getParameter(gl.READ_BUFFER), gl.NONE);
++  assert_equals(gl.getParameter(gl.DRAW_BUFFER0), gl.BACK);
++  gl.readBuffer(gl.BACK);
++  gl.drawBuffers([gl.NONE]);
++  assert_equals(gl.getParameter(gl.READ_BUFFER), gl.BACK);
++  assert_equals(gl.getParameter(gl.DRAW_BUFFER0), gl.NONE);
++  gl.drawBuffers([gl.BACK]);
++  assert_equals(gl.getParameter(gl.DRAW_BUFFER0), gl.BACK);
++  assert_equals(gl.getError(), gl.NO_ERROR);
++}, "The default framebuffer's READ_BUFFER and DRAW_BUFFER0 are independent");
++
++test(function() {
++  const gl = document.createElement("canvas").getContext("webgl2");
++  assert_true(!!gl, "WebGL 2 context");
++  gl.readBuffer(gl.NONE);
++  const pixel = new Uint8Array(4).fill(7);
++  gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
++  assert_equals(gl.getError(), gl.INVALID_OPERATION, "readPixels");
++  assert_array_equals(Array.from(pixel), [7, 7, 7, 7]);
++  for (const pname of ["IMPLEMENTATION_COLOR_READ_FORMAT", "IMPLEMENTATION_COLOR_READ_TYPE"]) {
++    assert_equals(gl.getParameter(gl[pname]), null, pname);
++    assert_equals(gl.getError(), gl.INVALID_OPERATION, pname + " error");
++  }
++  gl.readBuffer(gl.BACK);
++  assert_array_equals(readPixel(gl), [0, 0, 0, 0], "readPixels after readBuffer(BACK)");
++}, "The default framebuffer with readBuffer(NONE) cannot be read");
++
++for (const [name, drawColor, readColor] of [
++  ["two framebuffers", [0, 0, 1, 1], [0, 1, 0, 1]],
++  ["the canvas bound for reading", [0, 0, 1, 1], null],
++  ["the canvas bound for drawing", null, [0, 1, 0, 1]],
++]) {
++  test(function() {
++    const canvas = document.createElement("canvas");
++    canvas.width = canvas.height = 2;
++    const gl = canvas.getContext("webgl2");
++    assert_true(!!gl, "WebGL 2 context");
++    const drawn = drawColor && framebuffer(gl, gl.RGBA8, drawColor);
++    const read = readColor && framebuffer(gl, gl.RGBA8, readColor);
++    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, drawn);
++    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, read);
++    canvas.width = 3;
++    assert_equals(gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING), drawn);
++    assert_equals(gl.getParameter(gl.READ_FRAMEBUFFER_BINDING), read);
++    // A resized canvas is cleared to transparent black.
++    const expected = read ? readColor.map(c => c * 255) : [0, 0, 0, 0];
++    assert_array_equals(readPixel(gl), expected, "read after the resize");
++    gl.clearColor(1, 1, 0, 1);
++    gl.clear(gl.COLOR_BUFFER_BIT);
++    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, drawn);
++    assert_array_equals(readPixel(gl), [255, 255, 0, 255], "the draw binding was cleared");
++  }, `Resizing the canvas keeps the read and draw bindings with ${name}`);
++}
++
++test(function() {
++  // Without alpha, drawing to the canvas must also keep its alpha channel at one.
++  const gl = document.createElement("canvas").getContext("webgl2", { alpha: false });
++  assert_true(!!gl, "WebGL 2 context");
++  const fb = framebuffer(gl, gl.RGBA8, [0, 0, 1, 1]);
++  clearCanvas(gl, [1, 0, 0, 1]);
++
++  gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, fb);
++  gl.bindFramebuffer(gl.READ_FRAMEBUFFER, fb);
++  gl.deleteFramebuffer(fb);
++  gl.clearColor(0, 1, 0, 0);
++  gl.clear(gl.COLOR_BUFFER_BIT);
++  assert_array_equals(readPixel(gl), [0, 255, 0, 255]);
++}, "Deleting a framebuffer bound to DRAW_FRAMEBUFFER and READ_FRAMEBUFFER restores drawing to the canvas");
++</script>
+diff --git a/tests/wpt/webgl/meta/conformance2/rendering/draw-buffers.html.ini b/tests/wpt/webgl/meta/conformance2/rendering/draw-buffers.html.ini
+index 6209018de62..3c4f69cfc48 100644
+--- a/tests/wpt/webgl/meta/conformance2/rendering/draw-buffers.html.ini
++++ b/tests/wpt/webgl/meta/conformance2/rendering/draw-buffers.html.ini
+@@ -1,7 +1,4 @@
+ [draw-buffers.html]
+-  [WebGL test #23]
+-    expected: FAIL
+-
+   [WebGL test #51]
+     expected: FAIL
+ 

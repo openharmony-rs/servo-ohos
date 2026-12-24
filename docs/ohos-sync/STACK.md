@@ -207,6 +207,28 @@ those scripts (they need network access). `check_stack.py` runs each with
 181. `docs: record patches 180 to 181 in the stack manifest` — B · none · watch: -
 182. `quickjs: Bump servo-quickjs for NaN-boxed values` — B · CI · watch: -
 183. `docs: record patches 182 to 183 in the stack manifest` — B · none · watch: -
+184. `backport: layout: Add experimental aspect-ratio support for non-replaced boxes (#47980)` — B · CI · watch: -
+185. `backport: layout: Consider aspect-ratio block sizes when collapsing margins (#50247)` — B · CI · watch: -
+186. `backport: layout: Clear the quirk flag for definite aspect-ratio block sizes (#50271)` — B · CI · watch: -
+187. `backport: webgl: Keep the sized internal format of texImage2D images (#49404)` — B · CI · watch: -
+188. `backport: webgl: Skip image size rules for sub-image regions (#50067)` — B · CI · watch: -
+189. `backport: webgl: Implement EXT_color_buffer_float (#50232)` — B · CI · watch: -
+190. `backport: webgl: Check texSubImage2D format and type against the existing image (#50241)` — B · CI · watch: -
+191. `backport: webgl: Use HALF_FLOAT for WebGL 2 half-float uploads (#50831)` — B · CI · watch: -
+192. `backport: webgl: Update/tighten handling around extension availability (#50994)` — B · CI · watch: -
+193. `backport: webgl: Convert DOM sources by format instead of internal format (#50490)` — B · CI · watch: -
+194. `backport: webgl: Convert RED and RG DOM sources to float (#50581)` — B · CI · watch: -
+195. `backport: webgl: Validate TexImageSource formats in WebGL 2 (#50590)` — B · CI · watch: -
+196. `backport: webgl: Normalize DOM sources uploaded as FLOAT and HALF_FLOAT (#50654)` — B · CI · watch: -
+197. `backport: webgl: Pack DOM sources for UNSIGNED_INT_*_REV types (#50712)` — B · CI · watch: -
+198. `backport: webGL: Fix packed format sizes and unify calculation (#50985)` — B · CI · watch: -
+199. `backport: webgl: Accept TEXTURE_2D_ARRAY layers in framebufferTextureLayer (#49902)` — B · CI · watch: -
+200. `backport: webgl: Validate clear and clearBuffer* against draw framebuffer (#50255)` — B · CI · watch: -
+201. `webgl: Use the read framebuffer as the source of WebGL 2 reads` — B · CI · watch: -
+202. `webgl: Count EXT_color_buffer_half_float formats as renderable in WebGL 2` — B · CI · watch: -
+203. `webgl: Update the status of bound framebuffers when an extension is enabled` — B · CI · watch: -
+204. `net: Judge blob:null URLs by the claim's origin in mixed content checks` — B · CI · watch: -
+205. `docs: record patches 184 to 205 in the stack manifest` — B · none · watch: -
 
 ## Sync log
 

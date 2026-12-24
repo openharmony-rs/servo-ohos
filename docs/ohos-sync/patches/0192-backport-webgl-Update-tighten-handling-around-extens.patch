@@ -1,0 +1,709 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Adams <70986246+msub2@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 04:15:02 +0000
+Subject: [PATCH] backport: webgl: Update/tighten handling around extension
+ availability (#50994)
+
+Updates `WebGLExtensionSpec` to `WebGLExtensionAvailability`, corrects
+the reported availability of some WebGL extensions, and consistently
+checks version-specific availability in
+`WebGLExtensions::get_or_init_extension`.
+
+Prior to this, version-specific availability was only being checked in
+`WebGLExtensions::get_supported_extensions`, allowing some extensions to
+incorrectly be reported as available. Additionally, there were 5
+extensions that were reporting incorrect availability that are now
+updated:
+
+-
+[EXT_color_buffer_half_float](https://developer.mozilla.org/en-US/docs/Web/API/EXT_color_buffer_half_float)
+(WebGL1+WebGL2)
+-
+[EXT_texture_filter_anisotropic](https://developer.mozilla.org/en-US/docs/Web/API/EXT_texture_filter_anisotropic)
+(WebGL1+WebGL2)
+-
+[OES_texture_half_float_linear](https://developer.mozilla.org/en-US/docs/Web/API/OES_texture_half_float_linear)
+(WebGL1 only, part of WebGL2 core)
+-
+[WEBGL_compressed_texture_etc1](https://developer.mozilla.org/en-US/docs/Web/API/WEBGL_compressed_texture_etc1)
+(WebGL1+WebGL2)
+- [WEBGL_compressed_texture_s3tc
+](https://developer.mozilla.org/en-US/docs/Web/API/WEBGL_compressed_texture_s3tc)
+(WebGL1+WebGL2)
+
+Given this, it makes more sense semantically to report the extension's
+overall availability as opposed to the spec it was written against,
+hence the spec -> availability change.
+
+Testing: More WPT/WebGL conformance tests now passing. Also tested
+against
+https://immersive-web.github.io/webxr-samples/immersive-vr-session.html,
+which now renders content correctly and was the original impetus for
+this work.
+
+---------
+
+Signed-off-by: Daniel Adams <msub2official@gmail.com>
+
+Fork note: upstream 0288ad1aa96, which landed on upstream main after the
+0.8.0 release branch diverged from it (not in 0.8.0 or 0.9.0), backported
+unchanged. getExtension returned objects for extensions that are not
+available in the context's WebGL version.
+Drop this patch at the first sync onto a release that contains #50994.
+
+Validation: the patch is the same as upstream's (`git show` of both, compared). Release build with the QuickJS engine; at the tip of this series getSupportedExtensions() on WebGL 2 lists EXT_color_buffer_half_float, EXT_texture_filter_anisotropic and WEBGL_compressed_texture_s3tc and no longer OES_texture_half_float_linear, and ext-texture-filter-anisotropic.html, promoted-extensions.html and xrWebGLBinding_getReflectionCubeMap.https.html pass their failing subtest; the series' WPT run is described in its first patch.
+AI-assisted: Yes (agent session; backported unchanged by the agent)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ .../extensions/ext/angleinstancedarrays.rs    |  6 ++---
+ .../webgl/extensions/ext/extblendminmax.rs    |  6 ++---
+ .../extensions/ext/extcolorbufferfloat.rs     |  6 ++---
+ .../extensions/ext/extcolorbufferhalffloat.rs |  7 +++---
+ .../dom/webgl/extensions/ext/extfragdepth.rs  |  6 ++---
+ .../extensions/ext/extshadertexturelod.rs     |  6 ++---
+ .../ext/exttexturefilteranisotropic.rs        |  7 +++---
+ .../script/dom/webgl/extensions/ext/mod.rs    |  2 +-
+ .../extensions/ext/oeselementindexuint.rs     |  6 ++---
+ .../extensions/ext/oesstandardderivatives.rs  |  6 ++---
+ .../webgl/extensions/ext/oestexturefloat.rs   |  6 ++---
+ .../extensions/ext/oestexturefloatlinear.rs   |  6 ++---
+ .../extensions/ext/oestexturehalffloat.rs     |  6 ++---
+ .../ext/oestexturehalffloatlinear.rs          |  7 +++---
+ .../extensions/ext/oesvertexarrayobject.rs    |  6 ++---
+ .../extensions/ext/webglcolorbufferfloat.rs   |  6 ++---
+ .../ext/webglcompressedtextureetc1.rs         |  8 +++----
+ .../ext/webglcompressedtextures3tc.rs         |  8 +++----
+ .../extensions/ext/webgldebugrendererinfo.rs  |  6 ++---
+ .../script/dom/webgl/extensions/extension.rs  | 10 ++++----
+ .../script/dom/webgl/extensions/extensions.rs | 23 ++++++++++---------
+ components/script/dom/webgl/extensions/mod.rs |  2 +-
+ .../script/dom/webgl/extensions/wrapper.rs    |  8 +++----
+ ...inding_getReflectionCubeMap.https.html.ini |  3 ---
+ .../ext-texture-filter-anisotropic.html.ini   |  3 ---
+ .../extensions/promoted-extensions.html.ini   |  3 ---
+ 26 files changed, 80 insertions(+), 89 deletions(-)
+ delete mode 100644 tests/wpt/webgl/meta/conformance2/extensions/promoted-extensions.html.ini
+
+diff --git a/components/script/dom/webgl/extensions/ext/angleinstancedarrays.rs b/components/script/dom/webgl/extensions/ext/angleinstancedarrays.rs
+index 47cd42eecfe..55b155872d9 100644
+--- a/components/script/dom/webgl/extensions/ext/angleinstancedarrays.rs
++++ b/components/script/dom/webgl/extensions/ext/angleinstancedarrays.rs
+@@ -7,7 +7,7 @@ use js::context::JSContext;
+ use script_bindings::reflector::{Reflector, reflect_dom_object};
+ use servo_canvas_traits::webgl::WebGLVersion;
+ 
+-use super::{WebGLExtension, WebGLExtensionSpec, WebGLExtensions};
++use super::{WebGLExtension, WebGLExtensionAvailability, WebGLExtensions};
+ use crate::dom::bindings::codegen::Bindings::ANGLEInstancedArraysBinding::{
+     ANGLEInstancedArraysConstants, ANGLEInstancedArraysMethods,
+ };
+@@ -41,8 +41,8 @@ impl WebGLExtension for ANGLEInstancedArrays {
+         )
+     }
+ 
+-    fn spec() -> WebGLExtensionSpec {
+-        WebGLExtensionSpec::Specific(WebGLVersion::WebGL1)
++    fn availability() -> WebGLExtensionAvailability {
++        WebGLExtensionAvailability::Specific(WebGLVersion::WebGL1)
+     }
+ 
+     fn is_supported(ext: &WebGLExtensions) -> bool {
+diff --git a/components/script/dom/webgl/extensions/ext/extblendminmax.rs b/components/script/dom/webgl/extensions/ext/extblendminmax.rs
+index 3f5246cfec4..1c0defddafe 100644
+--- a/components/script/dom/webgl/extensions/ext/extblendminmax.rs
++++ b/components/script/dom/webgl/extensions/ext/extblendminmax.rs
+@@ -7,7 +7,7 @@ use js::context::JSContext;
+ use script_bindings::reflector::{Reflector, reflect_dom_object};
+ use servo_canvas_traits::webgl::WebGLVersion;
+ 
+-use super::{WebGLExtension, WebGLExtensionSpec, WebGLExtensions};
++use super::{WebGLExtension, WebGLExtensionAvailability, WebGLExtensions};
+ use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::DomRoot;
+ use crate::dom::webgl::webglrenderingcontext::WebGLRenderingContext;
+@@ -32,8 +32,8 @@ impl WebGLExtension for EXTBlendMinmax {
+         reflect_dom_object(cx, Box::new(Self::new_inherited()), &*ctx.global())
+     }
+ 
+-    fn spec() -> WebGLExtensionSpec {
+-        WebGLExtensionSpec::Specific(WebGLVersion::WebGL1)
++    fn availability() -> WebGLExtensionAvailability {
++        WebGLExtensionAvailability::Specific(WebGLVersion::WebGL1)
+     }
+ 
+     fn is_supported(ext: &WebGLExtensions) -> bool {
+diff --git a/components/script/dom/webgl/extensions/ext/extcolorbufferfloat.rs b/components/script/dom/webgl/extensions/ext/extcolorbufferfloat.rs
+index 348ba612323..4a46e825e3a 100644
+--- a/components/script/dom/webgl/extensions/ext/extcolorbufferfloat.rs
++++ b/components/script/dom/webgl/extensions/ext/extcolorbufferfloat.rs
+@@ -7,7 +7,7 @@ use js::context::JSContext;
+ use script_bindings::reflector::{Reflector, reflect_dom_object};
+ use servo_canvas_traits::webgl::WebGLVersion;
+ 
+-use super::{WebGLExtension, WebGLExtensionSpec, WebGLExtensions};
++use super::{WebGLExtension, WebGLExtensionAvailability, WebGLExtensions};
+ use crate::dom::bindings::codegen::Bindings::WebGL2RenderingContextBinding::WebGL2RenderingContextConstants as constants;
+ use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::DomRoot;
+@@ -43,8 +43,8 @@ impl WebGLExtension for EXTColorBufferFloat {
+         reflect_dom_object(cx, Box::new(Self::new_inherited()), &*ctx.global())
+     }
+ 
+-    fn spec() -> WebGLExtensionSpec {
+-        WebGLExtensionSpec::Specific(WebGLVersion::WebGL2)
++    fn availability() -> WebGLExtensionAvailability {
++        WebGLExtensionAvailability::Specific(WebGLVersion::WebGL2)
+     }
+ 
+     fn is_supported(ext: &WebGLExtensions) -> bool {
+diff --git a/components/script/dom/webgl/extensions/ext/extcolorbufferhalffloat.rs b/components/script/dom/webgl/extensions/ext/extcolorbufferhalffloat.rs
+index 7c41b110869..7ba362682d1 100644
+--- a/components/script/dom/webgl/extensions/ext/extcolorbufferhalffloat.rs
++++ b/components/script/dom/webgl/extensions/ext/extcolorbufferhalffloat.rs
+@@ -5,9 +5,8 @@
+ use dom_struct::dom_struct;
+ use js::context::JSContext;
+ use script_bindings::reflector::{Reflector, reflect_dom_object};
+-use servo_canvas_traits::webgl::WebGLVersion;
+ 
+-use super::{WebGLExtension, WebGLExtensionSpec, WebGLExtensions};
++use super::{WebGLExtension, WebGLExtensionAvailability, WebGLExtensions};
+ use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::DomRoot;
+ use crate::dom::webgl::extensions::oestexturehalffloat::OESTextureHalfFloat;
+@@ -32,8 +31,8 @@ impl WebGLExtension for EXTColorBufferHalfFloat {
+         reflect_dom_object(cx, Box::new(Self::new_inherited()), &*ctx.global())
+     }
+ 
+-    fn spec() -> WebGLExtensionSpec {
+-        WebGLExtensionSpec::Specific(WebGLVersion::WebGL1)
++    fn availability() -> WebGLExtensionAvailability {
++        WebGLExtensionAvailability::All
+     }
+ 
+     fn is_supported(ext: &WebGLExtensions) -> bool {
+diff --git a/components/script/dom/webgl/extensions/ext/extfragdepth.rs b/components/script/dom/webgl/extensions/ext/extfragdepth.rs
+index af41dc7800f..1281f621193 100644
+--- a/components/script/dom/webgl/extensions/ext/extfragdepth.rs
++++ b/components/script/dom/webgl/extensions/ext/extfragdepth.rs
+@@ -7,7 +7,7 @@ use js::context::JSContext;
+ use script_bindings::reflector::{Reflector, reflect_dom_object};
+ use servo_canvas_traits::webgl::{WebGLSLVersion, WebGLVersion};
+ 
+-use super::{WebGLExtension, WebGLExtensionSpec, WebGLExtensions};
++use super::{WebGLExtension, WebGLExtensionAvailability, WebGLExtensions};
+ use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::DomRoot;
+ use crate::dom::webgl::webglrenderingcontext::WebGLRenderingContext;
+@@ -32,8 +32,8 @@ impl WebGLExtension for EXTFragDepth {
+         reflect_dom_object(cx, Box::new(Self::new_inherited()), &*ctx.global())
+     }
+ 
+-    fn spec() -> WebGLExtensionSpec {
+-        WebGLExtensionSpec::Specific(WebGLVersion::WebGL1)
++    fn availability() -> WebGLExtensionAvailability {
++        WebGLExtensionAvailability::Specific(WebGLVersion::WebGL1)
+     }
+ 
+     fn is_supported(ext: &WebGLExtensions) -> bool {
+diff --git a/components/script/dom/webgl/extensions/ext/extshadertexturelod.rs b/components/script/dom/webgl/extensions/ext/extshadertexturelod.rs
+index fdb8ac03145..53fc8c8e1e5 100644
+--- a/components/script/dom/webgl/extensions/ext/extshadertexturelod.rs
++++ b/components/script/dom/webgl/extensions/ext/extshadertexturelod.rs
+@@ -7,7 +7,7 @@ use js::context::JSContext;
+ use script_bindings::reflector::{Reflector, reflect_dom_object};
+ use servo_canvas_traits::webgl::WebGLVersion;
+ 
+-use super::{WebGLExtension, WebGLExtensionSpec, WebGLExtensions};
++use super::{WebGLExtension, WebGLExtensionAvailability, WebGLExtensions};
+ use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::DomRoot;
+ use crate::dom::webgl::webglrenderingcontext::WebGLRenderingContext;
+@@ -32,8 +32,8 @@ impl WebGLExtension for EXTShaderTextureLod {
+         reflect_dom_object(cx, Box::new(Self::new_inherited()), &*ctx.global())
+     }
+ 
+-    fn spec() -> WebGLExtensionSpec {
+-        WebGLExtensionSpec::Specific(WebGLVersion::WebGL1)
++    fn availability() -> WebGLExtensionAvailability {
++        WebGLExtensionAvailability::Specific(WebGLVersion::WebGL1)
+     }
+ 
+     fn is_supported(ext: &WebGLExtensions) -> bool {
+diff --git a/components/script/dom/webgl/extensions/ext/exttexturefilteranisotropic.rs b/components/script/dom/webgl/extensions/ext/exttexturefilteranisotropic.rs
+index 12ae1e9c2e6..5043c199b29 100644
+--- a/components/script/dom/webgl/extensions/ext/exttexturefilteranisotropic.rs
++++ b/components/script/dom/webgl/extensions/ext/exttexturefilteranisotropic.rs
+@@ -5,9 +5,8 @@
+ use dom_struct::dom_struct;
+ use js::context::JSContext;
+ use script_bindings::reflector::{Reflector, reflect_dom_object};
+-use servo_canvas_traits::webgl::WebGLVersion;
+ 
+-use super::{WebGLExtension, WebGLExtensionSpec, WebGLExtensions};
++use super::{WebGLExtension, WebGLExtensionAvailability, WebGLExtensions};
+ use crate::dom::bindings::codegen::Bindings::EXTTextureFilterAnisotropicBinding::EXTTextureFilterAnisotropicConstants;
+ use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::DomRoot;
+@@ -33,8 +32,8 @@ impl WebGLExtension for EXTTextureFilterAnisotropic {
+         reflect_dom_object(cx, Box::new(Self::new_inherited()), &*ctx.global())
+     }
+ 
+-    fn spec() -> WebGLExtensionSpec {
+-        WebGLExtensionSpec::Specific(WebGLVersion::WebGL1)
++    fn availability() -> WebGLExtensionAvailability {
++        WebGLExtensionAvailability::All
+     }
+ 
+     fn is_supported(ext: &WebGLExtensions) -> bool {
+diff --git a/components/script/dom/webgl/extensions/ext/mod.rs b/components/script/dom/webgl/extensions/ext/mod.rs
+index af3d2951cc0..1e38b0a7f6b 100644
+--- a/components/script/dom/webgl/extensions/ext/mod.rs
++++ b/components/script/dom/webgl/extensions/ext/mod.rs
+@@ -2,7 +2,7 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+-use super::{WebGLExtension, WebGLExtensionSpec, WebGLExtensions};
++use super::{WebGLExtension, WebGLExtensionAvailability, WebGLExtensions};
+ use crate::dom::bindings::codegen::Bindings::WebGLRenderingContextBinding::WebGLRenderingContextConstants as constants;
+ 
+ pub(crate) mod angleinstancedarrays;
+diff --git a/components/script/dom/webgl/extensions/ext/oeselementindexuint.rs b/components/script/dom/webgl/extensions/ext/oeselementindexuint.rs
+index 564908a0e7a..509c0b0c0a8 100644
+--- a/components/script/dom/webgl/extensions/ext/oeselementindexuint.rs
++++ b/components/script/dom/webgl/extensions/ext/oeselementindexuint.rs
+@@ -7,7 +7,7 @@ use js::context::JSContext;
+ use script_bindings::reflector::{Reflector, reflect_dom_object};
+ use servo_canvas_traits::webgl::WebGLVersion;
+ 
+-use super::{WebGLExtension, WebGLExtensionSpec, WebGLExtensions};
++use super::{WebGLExtension, WebGLExtensionAvailability, WebGLExtensions};
+ use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::DomRoot;
+ use crate::dom::webgl::webglrenderingcontext::WebGLRenderingContext;
+@@ -32,8 +32,8 @@ impl WebGLExtension for OESElementIndexUint {
+         reflect_dom_object(cx, Box::new(Self::new_inherited()), &*ctx.global())
+     }
+ 
+-    fn spec() -> WebGLExtensionSpec {
+-        WebGLExtensionSpec::Specific(WebGLVersion::WebGL1)
++    fn availability() -> WebGLExtensionAvailability {
++        WebGLExtensionAvailability::Specific(WebGLVersion::WebGL1)
+     }
+ 
+     fn is_supported(ext: &WebGLExtensions) -> bool {
+diff --git a/components/script/dom/webgl/extensions/ext/oesstandardderivatives.rs b/components/script/dom/webgl/extensions/ext/oesstandardderivatives.rs
+index d1283b311c0..9754eaab56d 100644
+--- a/components/script/dom/webgl/extensions/ext/oesstandardderivatives.rs
++++ b/components/script/dom/webgl/extensions/ext/oesstandardderivatives.rs
+@@ -7,7 +7,7 @@ use js::context::JSContext;
+ use script_bindings::reflector::{Reflector, reflect_dom_object};
+ use servo_canvas_traits::webgl::WebGLVersion;
+ 
+-use super::{WebGLExtension, WebGLExtensionSpec, WebGLExtensions};
++use super::{WebGLExtension, WebGLExtensionAvailability, WebGLExtensions};
+ use crate::dom::bindings::codegen::Bindings::OESStandardDerivativesBinding::OESStandardDerivativesConstants;
+ use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::DomRoot;
+@@ -32,8 +32,8 @@ impl WebGLExtension for OESStandardDerivatives {
+         reflect_dom_object(cx, Box::new(Self::new_inherited()), &*ctx.global())
+     }
+ 
+-    fn spec() -> WebGLExtensionSpec {
+-        WebGLExtensionSpec::Specific(WebGLVersion::WebGL1)
++    fn availability() -> WebGLExtensionAvailability {
++        WebGLExtensionAvailability::Specific(WebGLVersion::WebGL1)
+     }
+ 
+     fn is_supported(ext: &WebGLExtensions) -> bool {
+diff --git a/components/script/dom/webgl/extensions/ext/oestexturefloat.rs b/components/script/dom/webgl/extensions/ext/oestexturefloat.rs
+index e1a01c71f0d..df1e5a6d2b6 100644
+--- a/components/script/dom/webgl/extensions/ext/oestexturefloat.rs
++++ b/components/script/dom/webgl/extensions/ext/oestexturefloat.rs
+@@ -7,7 +7,7 @@ use js::context::JSContext;
+ use script_bindings::reflector::{Reflector, reflect_dom_object};
+ use servo_canvas_traits::webgl::{TexFormat, WebGLVersion};
+ 
+-use super::{WebGLExtension, WebGLExtensionSpec, WebGLExtensions, constants as webgl};
++use super::{WebGLExtension, WebGLExtensionAvailability, WebGLExtensions, constants as webgl};
+ use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::DomRoot;
+ use crate::dom::webgl::webglrenderingcontext::WebGLRenderingContext;
+@@ -31,8 +31,8 @@ impl WebGLExtension for OESTextureFloat {
+         reflect_dom_object(cx, Box::new(Self::new_inherited()), &*ctx.global())
+     }
+ 
+-    fn spec() -> WebGLExtensionSpec {
+-        WebGLExtensionSpec::Specific(WebGLVersion::WebGL1)
++    fn availability() -> WebGLExtensionAvailability {
++        WebGLExtensionAvailability::Specific(WebGLVersion::WebGL1)
+     }
+ 
+     fn is_supported(ext: &WebGLExtensions) -> bool {
+diff --git a/components/script/dom/webgl/extensions/ext/oestexturefloatlinear.rs b/components/script/dom/webgl/extensions/ext/oestexturefloatlinear.rs
+index 708eaa1386d..145f8ed66aa 100644
+--- a/components/script/dom/webgl/extensions/ext/oestexturefloatlinear.rs
++++ b/components/script/dom/webgl/extensions/ext/oestexturefloatlinear.rs
+@@ -6,7 +6,7 @@ use dom_struct::dom_struct;
+ use js::context::JSContext;
+ use script_bindings::reflector::{Reflector, reflect_dom_object};
+ 
+-use super::{WebGLExtension, WebGLExtensionSpec, WebGLExtensions, constants as webgl};
++use super::{WebGLExtension, WebGLExtensionAvailability, WebGLExtensions, constants as webgl};
+ use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::DomRoot;
+ use crate::dom::webgl::webglrenderingcontext::WebGLRenderingContext;
+@@ -30,8 +30,8 @@ impl WebGLExtension for OESTextureFloatLinear {
+         reflect_dom_object(cx, Box::new(Self::new_inherited()), &*ctx.global())
+     }
+ 
+-    fn spec() -> WebGLExtensionSpec {
+-        WebGLExtensionSpec::All
++    fn availability() -> WebGLExtensionAvailability {
++        WebGLExtensionAvailability::All
+     }
+ 
+     fn is_supported(ext: &WebGLExtensions) -> bool {
+diff --git a/components/script/dom/webgl/extensions/ext/oestexturehalffloat.rs b/components/script/dom/webgl/extensions/ext/oestexturehalffloat.rs
+index 64765dd5906..d3e6fa17b3c 100644
+--- a/components/script/dom/webgl/extensions/ext/oestexturehalffloat.rs
++++ b/components/script/dom/webgl/extensions/ext/oestexturehalffloat.rs
+@@ -7,7 +7,7 @@ use js::context::JSContext;
+ use script_bindings::reflector::{Reflector, reflect_dom_object};
+ use servo_canvas_traits::webgl::{TexFormat, WebGLVersion};
+ 
+-use super::{WebGLExtension, WebGLExtensionSpec, WebGLExtensions};
++use super::{WebGLExtension, WebGLExtensionAvailability, WebGLExtensions};
+ use crate::dom::bindings::codegen::Bindings::OESTextureHalfFloatBinding::OESTextureHalfFloatConstants;
+ use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::DomRoot;
+@@ -32,8 +32,8 @@ impl WebGLExtension for OESTextureHalfFloat {
+         reflect_dom_object(cx, Box::new(Self::new_inherited()), &*ctx.global())
+     }
+ 
+-    fn spec() -> WebGLExtensionSpec {
+-        WebGLExtensionSpec::Specific(WebGLVersion::WebGL1)
++    fn availability() -> WebGLExtensionAvailability {
++        WebGLExtensionAvailability::Specific(WebGLVersion::WebGL1)
+     }
+ 
+     fn is_supported(ext: &WebGLExtensions) -> bool {
+diff --git a/components/script/dom/webgl/extensions/ext/oestexturehalffloatlinear.rs b/components/script/dom/webgl/extensions/ext/oestexturehalffloatlinear.rs
+index ddc651b2051..f2206511537 100644
+--- a/components/script/dom/webgl/extensions/ext/oestexturehalffloatlinear.rs
++++ b/components/script/dom/webgl/extensions/ext/oestexturehalffloatlinear.rs
+@@ -5,8 +5,9 @@
+ use dom_struct::dom_struct;
+ use js::context::JSContext;
+ use script_bindings::reflector::{Reflector, reflect_dom_object};
++use servo_canvas_traits::webgl::WebGLVersion;
+ 
+-use super::{WebGLExtension, WebGLExtensionSpec, WebGLExtensions};
++use super::{WebGLExtension, WebGLExtensionAvailability, WebGLExtensions};
+ use crate::dom::bindings::codegen::Bindings::OESTextureHalfFloatBinding::OESTextureHalfFloatConstants;
+ use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::DomRoot;
+@@ -31,8 +32,8 @@ impl WebGLExtension for OESTextureHalfFloatLinear {
+         reflect_dom_object(cx, Box::new(Self::new_inherited()), &*ctx.global())
+     }
+ 
+-    fn spec() -> WebGLExtensionSpec {
+-        WebGLExtensionSpec::All
++    fn availability() -> WebGLExtensionAvailability {
++        WebGLExtensionAvailability::Specific(WebGLVersion::WebGL1)
+     }
+ 
+     fn is_supported(ext: &WebGLExtensions) -> bool {
+diff --git a/components/script/dom/webgl/extensions/ext/oesvertexarrayobject.rs b/components/script/dom/webgl/extensions/ext/oesvertexarrayobject.rs
+index 98f69320280..0442717166e 100644
+--- a/components/script/dom/webgl/extensions/ext/oesvertexarrayobject.rs
++++ b/components/script/dom/webgl/extensions/ext/oesvertexarrayobject.rs
+@@ -7,7 +7,7 @@ use js::context::JSContext;
+ use script_bindings::reflector::{Reflector, reflect_dom_object};
+ use servo_canvas_traits::webgl::WebGLVersion;
+ 
+-use super::{WebGLExtension, WebGLExtensionSpec, WebGLExtensions};
++use super::{WebGLExtension, WebGLExtensionAvailability, WebGLExtensions};
+ use crate::dom::bindings::codegen::Bindings::OESVertexArrayObjectBinding::{
+     OESVertexArrayObjectConstants, OESVertexArrayObjectMethods,
+ };
+@@ -66,8 +66,8 @@ impl WebGLExtension for OESVertexArrayObject {
+         )
+     }
+ 
+-    fn spec() -> WebGLExtensionSpec {
+-        WebGLExtensionSpec::Specific(WebGLVersion::WebGL1)
++    fn availability() -> WebGLExtensionAvailability {
++        WebGLExtensionAvailability::Specific(WebGLVersion::WebGL1)
+     }
+ 
+     fn is_supported(ext: &WebGLExtensions) -> bool {
+diff --git a/components/script/dom/webgl/extensions/ext/webglcolorbufferfloat.rs b/components/script/dom/webgl/extensions/ext/webglcolorbufferfloat.rs
+index a709b8e424b..1600b616e62 100644
+--- a/components/script/dom/webgl/extensions/ext/webglcolorbufferfloat.rs
++++ b/components/script/dom/webgl/extensions/ext/webglcolorbufferfloat.rs
+@@ -7,7 +7,7 @@ use js::context::JSContext;
+ use script_bindings::reflector::{Reflector, reflect_dom_object};
+ use servo_canvas_traits::webgl::WebGLVersion;
+ 
+-use super::{WebGLExtension, WebGLExtensionSpec, WebGLExtensions};
++use super::{WebGLExtension, WebGLExtensionAvailability, WebGLExtensions};
+ use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::DomRoot;
+ use crate::dom::webgl::extensions::oestexturefloat::OESTextureFloat;
+@@ -32,8 +32,8 @@ impl WebGLExtension for WEBGLColorBufferFloat {
+         reflect_dom_object(cx, Box::new(Self::new_inherited()), &*ctx.global())
+     }
+ 
+-    fn spec() -> WebGLExtensionSpec {
+-        WebGLExtensionSpec::Specific(WebGLVersion::WebGL1)
++    fn availability() -> WebGLExtensionAvailability {
++        WebGLExtensionAvailability::Specific(WebGLVersion::WebGL1)
+     }
+ 
+     fn is_supported(ext: &WebGLExtensions) -> bool {
+diff --git a/components/script/dom/webgl/extensions/ext/webglcompressedtextureetc1.rs b/components/script/dom/webgl/extensions/ext/webglcompressedtextureetc1.rs
+index a373d9ca96a..5e8ca5cdb7f 100644
+--- a/components/script/dom/webgl/extensions/ext/webglcompressedtextureetc1.rs
++++ b/components/script/dom/webgl/extensions/ext/webglcompressedtextureetc1.rs
+@@ -5,9 +5,9 @@
+ use dom_struct::dom_struct;
+ use js::context::JSContext;
+ use script_bindings::reflector::{Reflector, reflect_dom_object};
+-use servo_canvas_traits::webgl::{TexFormat, WebGLVersion};
++use servo_canvas_traits::webgl::TexFormat;
+ 
+-use super::{WebGLExtension, WebGLExtensionSpec, WebGLExtensions};
++use super::{WebGLExtension, WebGLExtensionAvailability, WebGLExtensions};
+ use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::DomRoot;
+ use crate::dom::webgl::webglrenderingcontext::WebGLRenderingContext;
+@@ -32,8 +32,8 @@ impl WebGLExtension for WEBGLCompressedTextureETC1 {
+         reflect_dom_object(cx, Box::new(Self::new_inherited()), &*ctx.global())
+     }
+ 
+-    fn spec() -> WebGLExtensionSpec {
+-        WebGLExtensionSpec::Specific(WebGLVersion::WebGL1)
++    fn availability() -> WebGLExtensionAvailability {
++        WebGLExtensionAvailability::All
+     }
+ 
+     fn is_supported(ext: &WebGLExtensions) -> bool {
+diff --git a/components/script/dom/webgl/extensions/ext/webglcompressedtextures3tc.rs b/components/script/dom/webgl/extensions/ext/webglcompressedtextures3tc.rs
+index 8004b7a7025..cd0e77aa497 100644
+--- a/components/script/dom/webgl/extensions/ext/webglcompressedtextures3tc.rs
++++ b/components/script/dom/webgl/extensions/ext/webglcompressedtextures3tc.rs
+@@ -5,9 +5,9 @@
+ use dom_struct::dom_struct;
+ use js::context::JSContext;
+ use script_bindings::reflector::{Reflector, reflect_dom_object};
+-use servo_canvas_traits::webgl::{TexFormat, WebGLVersion};
++use servo_canvas_traits::webgl::TexFormat;
+ 
+-use super::{WebGLExtension, WebGLExtensionSpec, WebGLExtensions};
++use super::{WebGLExtension, WebGLExtensionAvailability, WebGLExtensions};
+ use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::DomRoot;
+ use crate::dom::webgl::webglrenderingcontext::WebGLRenderingContext;
+@@ -32,8 +32,8 @@ impl WebGLExtension for WEBGLCompressedTextureS3TC {
+         reflect_dom_object(cx, Box::new(Self::new_inherited()), &*ctx.global())
+     }
+ 
+-    fn spec() -> WebGLExtensionSpec {
+-        WebGLExtensionSpec::Specific(WebGLVersion::WebGL1)
++    fn availability() -> WebGLExtensionAvailability {
++        WebGLExtensionAvailability::All
+     }
+ 
+     fn is_supported(ext: &WebGLExtensions) -> bool {
+diff --git a/components/script/dom/webgl/extensions/ext/webgldebugrendererinfo.rs b/components/script/dom/webgl/extensions/ext/webgldebugrendererinfo.rs
+index 533ec96c0e8..78e6fcb601a 100644
+--- a/components/script/dom/webgl/extensions/ext/webgldebugrendererinfo.rs
++++ b/components/script/dom/webgl/extensions/ext/webgldebugrendererinfo.rs
+@@ -6,7 +6,7 @@ use dom_struct::dom_struct;
+ use js::context::JSContext;
+ use script_bindings::reflector::{Reflector, reflect_dom_object};
+ 
+-use super::{WebGLExtension, WebGLExtensionSpec, WebGLExtensions};
++use super::{WebGLExtension, WebGLExtensionAvailability, WebGLExtensions};
+ use crate::dom::bindings::codegen::Bindings::WEBGLDebugRendererInfoBinding::WEBGLDebugRendererInfoConstants;
+ use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::DomRoot;
+@@ -31,8 +31,8 @@ impl WebGLExtension for WEBGLDebugRendererInfo {
+         reflect_dom_object(cx, Box::new(Self::new_inherited()), &*ctx.global())
+     }
+ 
+-    fn spec() -> WebGLExtensionSpec {
+-        WebGLExtensionSpec::All
++    fn availability() -> WebGLExtensionAvailability {
++        WebGLExtensionAvailability::All
+     }
+ 
+     fn is_supported(_ext: &WebGLExtensions) -> bool {
+diff --git a/components/script/dom/webgl/extensions/extension.rs b/components/script/dom/webgl/extensions/extension.rs
+index bd329992972..9a7b622b38e 100644
+--- a/components/script/dom/webgl/extensions/extension.rs
++++ b/components/script/dom/webgl/extensions/extension.rs
+@@ -22,8 +22,8 @@ where
+     /// Creates the DOM object of the WebGL extension.
+     fn new(cx: &mut JSContext, ctx: &WebGLRenderingContext) -> DomRoot<Self::Extension>;
+ 
+-    /// Returns which WebGL spec is this extension written against.
+-    fn spec() -> WebGLExtensionSpec;
++    /// Returns which WebGL version(s) this extension is available in.
++    fn availability() -> WebGLExtensionAvailability;
+ 
+     /// Checks if the extension is supported.
+     fn is_supported(ext: &WebGLExtensions) -> bool;
+@@ -35,9 +35,9 @@ where
+     fn name() -> &'static str;
+ }
+ 
+-pub(crate) enum WebGLExtensionSpec {
+-    /// Extensions written against both WebGL and WebGL2 specs.
++pub(crate) enum WebGLExtensionAvailability {
++    /// Extensions available in both WebGL and WebGL2.
+     All,
+-    /// Extensions writen against a specific WebGL version spec.
++    /// Extensions available only in a specific WebGL version.
+     Specific(WebGLVersion),
+ }
+diff --git a/components/script/dom/webgl/extensions/extensions.rs b/components/script/dom/webgl/extensions/extensions.rs
+index 1c23e2c1783..2da2916dabe 100644
+--- a/components/script/dom/webgl/extensions/extensions.rs
++++ b/components/script/dom/webgl/extensions/extensions.rs
+@@ -16,7 +16,7 @@ use js::rust::MutableHandleObject;
+ use script_bindings::cell::DomRefCell;
+ 
+ use super::wrapper::{TypedWebGLExtensionWrapper, WebGLExtensionWrapper};
+-use super::{WebGLExtension, WebGLExtensionSpec, ext};
++use super::{WebGLExtension, WebGLExtensionAvailability, ext};
+ use crate::dom::bindings::codegen::Bindings::ANGLEInstancedArraysBinding::ANGLEInstancedArraysConstants;
+ use crate::dom::bindings::codegen::Bindings::EXTTextureFilterAnisotropicBinding::EXTTextureFilterAnisotropicConstants;
+ use crate::dom::bindings::codegen::Bindings::OESStandardDerivativesBinding::OESStandardDerivativesConstants;
+@@ -224,14 +224,7 @@ impl WebGLExtensions {
+         self.extensions
+             .borrow()
+             .iter()
+-            .filter(|v| {
+-                if let WebGLExtensionSpec::Specific(version) = v.1.spec() &&
+-                    self.webgl_version != version
+-                {
+-                    return false;
+-                }
+-                v.1.is_supported(self)
+-            })
++            .filter(|v| self.is_supported_for_version(v.1.as_ref()))
+             .map(|ref v| v.1.name())
+             .collect()
+     }
+@@ -248,7 +241,7 @@ impl WebGLExtensions {
+         let Some(extension) = extensions.get(&name) else {
+             return;
+         };
+-        if extension.is_supported(self) {
++        if self.is_supported_for_version(extension.as_ref()) {
+             extension.instance_or_init(cx, ctx, self, rval);
+         }
+     }
+@@ -473,7 +466,6 @@ impl WebGLExtensions {
+     /// Returns the formats EXT_color_buffer_float makes color-renderable;
+     /// empty unless it is enabled on WebGL 2.
+     pub(crate) fn color_buffer_float_formats(&self) -> &'static [u32] {
+-        // getExtension ignores WebGLExtensionSpec, so a WebGL 1 context can enable it too.
+         if self.webgl_version == WebGLVersion::WebGL2 && self.is_enabled::<EXTColorBufferFloat>() {
+             ext::extcolorbufferfloat::COLOR_RENDERABLE_FORMATS
+         } else {
+@@ -497,6 +489,15 @@ impl WebGLExtensions {
+     pub(crate) fn is_gles(&self) -> bool {
+         self.api_type == GlType::Gles
+     }
++
++    pub(crate) fn is_supported_for_version(&self, ext: &dyn WebGLExtensionWrapper) -> bool {
++        if let WebGLExtensionAvailability::Specific(version) = ext.availability() &&
++            self.webgl_version != version
++        {
++            return false;
++        }
++        ext.is_supported(self)
++    }
+ }
+ 
+ // Helper structs
+diff --git a/components/script/dom/webgl/extensions/mod.rs b/components/script/dom/webgl/extensions/mod.rs
+index 2dc2b3264e9..d1ad39f60f4 100644
+--- a/components/script/dom/webgl/extensions/mod.rs
++++ b/components/script/dom/webgl/extensions/mod.rs
+@@ -9,5 +9,5 @@ mod extensions;
+ mod wrapper;
+ 
+ pub(crate) use self::ext::*;
+-pub(crate) use self::extension::{WebGLExtension, WebGLExtensionSpec};
++pub(crate) use self::extension::{WebGLExtension, WebGLExtensionAvailability};
+ pub(crate) use self::extensions::WebGLExtensions;
+diff --git a/components/script/dom/webgl/extensions/wrapper.rs b/components/script/dom/webgl/extensions/wrapper.rs
+index 61e95edd205..92a787ebd7e 100644
+--- a/components/script/dom/webgl/extensions/wrapper.rs
++++ b/components/script/dom/webgl/extensions/wrapper.rs
+@@ -7,7 +7,7 @@ use js::rust::MutableHandleObject;
+ use malloc_size_of::MallocSizeOf;
+ use script_bindings::reflector::DomObject;
+ 
+-use super::{WebGLExtension, WebGLExtensionSpec, WebGLExtensions};
++use super::{WebGLExtension, WebGLExtensionAvailability, WebGLExtensions};
+ use crate::dom::bindings::root::MutNullableDom;
+ use crate::dom::bindings::trace::JSTraceable;
+ use crate::dom::webgl::webglrenderingcontext::WebGLRenderingContext;
+@@ -22,7 +22,7 @@ pub(crate) trait WebGLExtensionWrapper: JSTraceable + MallocSizeOf {
+         ext: &WebGLExtensions,
+         rval: MutableHandleObject,
+     );
+-    fn spec(&self) -> WebGLExtensionSpec;
++    fn availability(&self) -> WebGLExtensionAvailability;
+     fn is_supported(&self, _: &WebGLExtensions) -> bool;
+     fn is_enabled(&self) -> bool;
+     fn enable(&self, ext: &WebGLExtensions);
+@@ -69,8 +69,8 @@ where
+         rval.set(extension.reflector().get_jsobject().get());
+     }
+ 
+-    fn spec(&self) -> WebGLExtensionSpec {
+-        T::spec()
++    fn availability(&self) -> WebGLExtensionAvailability {
++        T::availability()
+     }
+ 
+     fn is_supported(&self, ext: &WebGLExtensions) -> bool {
+diff --git a/tests/wpt/meta/webxr/light-estimation/xrWebGLBinding_getReflectionCubeMap.https.html.ini b/tests/wpt/meta/webxr/light-estimation/xrWebGLBinding_getReflectionCubeMap.https.html.ini
+index 417496f7963..3fdd556882c 100644
+--- a/tests/wpt/meta/webxr/light-estimation/xrWebGLBinding_getReflectionCubeMap.https.html.ini
++++ b/tests/wpt/meta/webxr/light-estimation/xrWebGLBinding_getReflectionCubeMap.https.html.ini
+@@ -1,6 +1,3 @@
+ [xrWebGLBinding_getReflectionCubeMap.https.html]
+   [Test that getReflectionCubeMap returns or throws appropriately without a reflection map. - webgl]
+     expected: FAIL
+-
+-  [Test that getReflectionCubeMap returns or throws appropriately without a reflection map. - webgl2]
+-    expected: FAIL
+diff --git a/tests/wpt/webgl/meta/conformance2/extensions/ext-texture-filter-anisotropic.html.ini b/tests/wpt/webgl/meta/conformance2/extensions/ext-texture-filter-anisotropic.html.ini
+index 5f9c1388a01..201dbe3de56 100644
+--- a/tests/wpt/webgl/meta/conformance2/extensions/ext-texture-filter-anisotropic.html.ini
++++ b/tests/wpt/webgl/meta/conformance2/extensions/ext-texture-filter-anisotropic.html.ini
+@@ -1,7 +1,4 @@
+ [ext-texture-filter-anisotropic.html]
+-  [WebGL test #11]
+-    expected: FAIL
+-
+   [WebGL test #25]
+     expected: FAIL
+ 
+diff --git a/tests/wpt/webgl/meta/conformance2/extensions/promoted-extensions.html.ini b/tests/wpt/webgl/meta/conformance2/extensions/promoted-extensions.html.ini
+deleted file mode 100644
+index 49d52ad03e2..00000000000
+--- a/tests/wpt/webgl/meta/conformance2/extensions/promoted-extensions.html.ini
++++ /dev/null
+@@ -1,3 +0,0 @@
+-[promoted-extensions.html]
+-  [WebGL test #10]
+-    expected: FAIL
