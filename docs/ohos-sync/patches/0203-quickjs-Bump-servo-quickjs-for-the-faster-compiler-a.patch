@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jonathan Schwender <schwenderjonathan@gmail.com>
+Date: Thu, 24 Dec 2026 20:36:27 +0000
+Subject: [PATCH] quickjs: Bump servo-quickjs for the faster compiler and
+ interpreter
+
+servo-quickjs 99de250 brings, since 3f87636:
+
+- openharmony-rs/servo-quickjs#53: the compiler no longer scans nested
+  brackets again at every level of its lookahead, finds line and column
+  numbers through an index, looks variables up by hash and stops scope
+  walks where no older variable can match. Compiling a set of React/Vue
+  start-up bundles takes 41% fewer instructions on x86_64, and their
+  compile phases take 34 to 37% less CPU time on a HarmonyOS phone
+  (engine alone, as measured for that pull request). Valid code with a
+  regexp after a block, which the lookahead misread as arrow parameters,
+  now compiles where the lookahead is skipped.
+- openharmony-rs/servo-quickjs#54: objects built alike find a shape for
+  each of their first properties, the case tests of a switch and
+  charCodeAt calls with one argument are single instructions, and the
+  bit operators convert doubles in the int32 and uint32 range with a
+  cast. Executing the same workloads takes 11% fewer instructions on
+  x86_64 (engine alone). Appending to a string in place no longer
+  changes the text of an atom (Bellard QuickJS b50e8fc).
+- The bytecode version changes. Nothing stored depends on it here:
+  QuickJS builds keep using code_cache_unsupported.rs.
+- The shim's ASan recipes now see blocks of 512 bytes or less too, and
+  its CI runs the tests of the servo-quickjs crate.
+
+Validation: Linux release build with `--js-engine quickjs`: `./mach smoketest` and `./mach test-devtools` (102 passed, 7 expected failures) pass, and so does tests/gc/lazy-binding/run.sh on a build with `alloc_stub,materialize_stats,js/lazy-binding`. `./mach build --ohos --profile checked-release --js-engine quickjs` builds and packages a signed HAP; it was not run on a device. The SpiderMonkey builds don't read the changed file. The whole WPT suite was not run on this commit locally: CI runs it with QuickJS for a pin change.
+AI-assisted: Yes (agent session; the agent bumped the pin, wrote this message and ran the checks above)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ support/quickjs/cargo-config.toml | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/support/quickjs/cargo-config.toml b/support/quickjs/cargo-config.toml
+index 107c4e48e93..fcc12371607 100644
+--- a/support/quickjs/cargo-config.toml
++++ b/support/quickjs/cargo-config.toml
+@@ -10,4 +10,4 @@
+ SERVO_QUICKJS_DEBUGGER = "1"
+ 
+ [patch.crates-io]
+-mozjs = { git = "https://github.com/openharmony-rs/servo-quickjs.git", rev = "3f87636a1ad9e5fd819ef67c52c5956e27517ee4" }
++mozjs = { git = "https://github.com/openharmony-rs/servo-quickjs.git", rev = "99de250dff765e6f28c5b83c63cfd12df6ece019" }

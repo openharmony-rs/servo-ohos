@@ -226,6 +226,8 @@ those scripts (they need network access). `check_stack.py` runs each with
 200. `backport: webGL: Fix packed format sizes and unify calculation (#50985)` — B · CI · watch: -
 201. `net: Judge blob:null URLs by the claim's origin in mixed content checks` — B · CI · watch: -
 202. `docs: record patches 186 to 202 in the stack manifest` — B · none · watch: -
+203. `quickjs: Bump servo-quickjs for the faster compiler and interpreter` — B · CI · watch: -
+204. `docs: record patches 203 to 204 in the stack manifest` — B · none · watch: -
 
 ## Sync log
 

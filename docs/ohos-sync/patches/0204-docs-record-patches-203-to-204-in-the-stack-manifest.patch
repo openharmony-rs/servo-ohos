@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jonathan Schwender <schwenderjonathan@gmail.com>
+Date: Thu, 24 Dec 2026 20:36:27 +0000
+Subject: [PATCH] docs: record patches 203 to 204 in the stack manifest
+
+The servo-quickjs pin moves to the shim's faster compiler and
+interpreter (203). Tier B with CI coverage.
+
+Validation: `uv run docs/ohos-sync/check_integrity.py` and `uv run docs/ohos-sync/check_stack.py base/2026-11-09` pass.
+AI-assisted: Yes (agent session; written by the agent)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ docs/ohos-sync/STACK.md | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/docs/ohos-sync/STACK.md b/docs/ohos-sync/STACK.md
+index d399c293eb1..1a177211dd1 100644
+--- a/docs/ohos-sync/STACK.md
++++ b/docs/ohos-sync/STACK.md
+@@ -226,6 +226,8 @@ those scripts (they need network access). `check_stack.py` runs each with
+ 200. `backport: webGL: Fix packed format sizes and unify calculation (#50985)` — B · CI · watch: -
+ 201. `net: Judge blob:null URLs by the claim's origin in mixed content checks` — B · CI · watch: -
+ 202. `docs: record patches 186 to 202 in the stack manifest` — B · none · watch: -
++203. `quickjs: Bump servo-quickjs for the faster compiler and interpreter` — B · CI · watch: -
++204. `docs: record patches 203 to 204 in the stack manifest` — B · none · watch: -
+ 
+ ## Sync log
+ 
