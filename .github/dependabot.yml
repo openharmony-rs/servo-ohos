@@ -65,10 +65,6 @@ updates:
         - rustls-webpki
         - webpki-roots
         - webpki-root-certs
-    sea-query-related:
-      patterns:
-        - "sea-query"
-        - "sea-query-rusqlite"
     serde-related:
       patterns:
         - "serde"
