@@ -1,0 +1,2194 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Maxim Gorin <102797145+mxmgorin@users.noreply.github.com>
+Date: Tue, 3 Nov 2026 10:59:51 +0000
+Subject: [PATCH] backport: webgl: Keep the sized internal format of texImage2D
+ images (#49404)
+
+This change makes `texImage2D` store the sized `internalformat` of an
+image. Previously, it stored the unsized `format`, causing WebGL 2
+framebuffer checks to incorrectly classify such textures as incomplete.
+This affected depth textures, `R8`/`RG8`, and integer formats.
+
+With the actual internal format stored, these now follow [OpenGL ES
+3.0.6](https://registry.khronos.org/OpenGL/specs/es/3.0/es_spec_3.0.pdf):
+- Color-renderable formats are determined by [table
+3.13](https://registry.khronos.org/OpenGL/specs/es/3.0/es_spec_3.0.pdf#page=143).
+- `readPixels` and `IMPLEMENTATION_COLOR_READ_FORMAT`/`TYPE` accept the
+format/type pair required by the read buffer's component type ([section
+4.3.2](https://registry.khronos.org/OpenGL/specs/es/3.0/es_spec_3.0.pdf#page=204)).
+- `copyTexImage2D` validates the source and destination formats
+([section
+3.8.5](https://registry.khronos.org/OpenGL/specs/es/3.0/es_spec_3.0.pdf#page=152)).
+
+A `copyTexImage2D` image with an unsized `internalformat` now records
+the effective format that section 3.8.5 assigns it (a floating-point one
+for a floating-point color buffer, as `EXT_color_buffer_half_float`
+expects), so framebuffers that attach such a copy can be read back and
+copied from. As a side effect, WebGL 1 `texSubImage2D` after
+`copyTexImage2D` no longer panics on the image's missing type.
+This also fixes `readPixels` into a pixel pack buffer, which previously
+used the channel count as the number of bytes per pixel.
+Formats from `EXT_color_buffer_float` remain color-renderable for now,
+since Servo does not yet implement that extension; a follow-up adds it
+and gates them.
+
+Testing: Many WebGL 2 conformance subtests now pass.
+`depth-stencil-feedback-loop` fails because depth textures can now be
+attached, and Servo does not yet detect depth/stencil feedback loops.
+`ext-color-buffer-float` gains four additional failures similar to the
+existing ones, affecting R/RG float textures that texImage2D now stores
+using sized internal formats.
+Added WPT test, `webgl/copyTexImage2D-unsized-effective-format.html`,
+covers reading back and copying from unsized `copyTexImage2D` images,
+and `texSubImage2D` into them in WebGL 1.
+
+---------
+
+Signed-off-by: Maxim Gorin <code@mxmgorin.dev>
+
+Fork note: upstream 3139f3cd2e2, which landed on upstream main after the
+0.8.0 release branch diverged from it (not in 0.8.0; 0.9.0 has it).
+Backported unchanged. The results of copy-texture-image-same-texture.html
+depend on the GL driver. Upstream expects subtest #5 to fail, and it does
+in this repository's Linux WPT job; on the development host it passes
+before and after this series, with Mesa llvmpipe and with a hardware GPU
+driver. Subtests #2, #8 and #11 pass at the tip of this series with
+llvmpipe, as upstream expects; with the hardware driver #8 and #11 still
+fail as on the base (the part of the copy that lies outside the source
+framebuffer reads red instead of zero).
+The backports of #50232 and #50241 later in this series build on this
+patch: #50241 checks the type of a texSubImage2D upload against the
+internal format recorded for the image, which without this patch is the
+unsized format for texImage2D images, so valid uploads such as
+RGB/UNSIGNED_INT_10F_11F_11F_REV into an R11F_G11F_B10F image would fail;
+#50232 edits the list of color-renderable formats this patch introduces.
+Drop this patch at the first sync onto a release that contains #49404.
+
+Validation: the code and the expectations are the same as upstream's (`git show` of both, compared). Release build with the QuickJS engine; `./mach test-wpt` over 388 WebGL tests (the 275 that the first six patches of this series touch, conformance2/textures/image, the conformance2 renderbuffers, context, misc and state directories, and the WebGL 1 renderbuffer and framebuffer-deletion tests), the series' base against its tip on a desktop GL host with a hardware GPU driver: 1927 more subtests pass (18264 on the base, 20191 at the tip) and none of the 32 tests that crash on the base crashes. At the tip every result matches the expectations except copy-texture-image-same-texture #5, #8 and #11 (above), tex-image-with-bad-args-from-dom-elements (see the backport of #50590), and subtests that differ the same way on the base: clipping-wide-points #3 and #7, tex-3d-size-limit #77 and #89, and #117 to #119, #159 and #160 of conformance2/renderbuffers/framebuffer-object-attachment.html, which pass when that test runs alone; framebuffer-to-texture #8 and #9 fail intermittently on the base too. With Mesa llvmpipe, 20124 subtests pass at the tip and only copy-texture-image-same-texture #5, tex-image-with-bad-args-from-dom-elements and those framebuffer-object-attachment subtests differ. A Linux WPT run of this repository's CI on an earlier version of the series, which lacked the expectation for #5, reported that subtest as its only stable unexpected result.
+AI-assisted: Yes (agent session; backported by the agent)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ .../dom/webgl/webgl2renderingcontext.rs       | 102 +++-
+ .../script/dom/webgl/webglframebuffer.rs      |  76 +--
+ .../script/dom/webgl/webglrenderingcontext.rs | 143 ++++--
+ components/shared/canvas/webgl.rs             | 147 ++++++
+ components/webgl/webgl_thread.rs              |  26 +-
+ tests/wpt/meta/MANIFEST.json                  |   7 +
+ ...pyTexImage2D-unsized-effective-format.html |  93 ++++
+ .../misc/tex-input-validation.html.ini        |   3 -
+ .../ext-color-buffer-float.html.ini           |  21 +-
+ .../extensions/ext-render-snorm.html.ini      |   6 -
+ .../webgl-render-shared-exponent.html.ini     |   3 -
+ .../conformance2/misc/blend-integer.html.ini  |  21 -
+ .../read-pixels-from-fbo-test.html.ini        |  10 +-
+ .../rendering/clearbuffer-sub-source.html.ini |  30 --
+ .../depth-stencil-feedback-loop.html.ini      |  15 +
+ .../draw-buffers-dirty-state-bug.html.ini     |   3 -
+ .../framebuffer-render-to-layer.html.ini      | 469 +-----------------
+ ...r-type-mismatch-color-buffer-type.html.ini |   9 -
+ .../conformance2/rendering/vertex-id.html.ini |  75 ---
+ .../copy-texture-cube-map-AMD-bug.html.ini    | 114 -----
+ .../copy-texture-image-same-texture.html.ini  |   8 +-
+ .../textures/misc/copy-texture-image.html.ini | 180 -------
+ .../misc/tex-input-validation.html.ini        |   3 -
+ 23 files changed, 559 insertions(+), 1005 deletions(-)
+ create mode 100644 tests/wpt/tests/webgl/copyTexImage2D-unsized-effective-format.html
+ delete mode 100644 tests/wpt/webgl/meta/conformance2/extensions/ext-render-snorm.html.ini
+ delete mode 100644 tests/wpt/webgl/meta/conformance2/extensions/webgl-render-shared-exponent.html.ini
+ delete mode 100644 tests/wpt/webgl/meta/conformance2/rendering/draw-buffers-dirty-state-bug.html.ini
+ delete mode 100644 tests/wpt/webgl/meta/conformance2/textures/misc/copy-texture-cube-map-AMD-bug.html.ini
+ delete mode 100644 tests/wpt/webgl/meta/conformance2/textures/misc/copy-texture-image.html.ini
+
+diff --git a/components/script/dom/webgl/webgl2renderingcontext.rs b/components/script/dom/webgl/webgl2renderingcontext.rs
+index e0aaa8d8a80..99c6d0c63fe 100644
+--- a/components/script/dom/webgl/webgl2renderingcontext.rs
++++ b/components/script/dom/webgl/webgl2renderingcontext.rs
+@@ -20,8 +20,9 @@ use script_bindings::reflector::{Reflector, reflect_dom_object};
+ use servo_base::generic_channel::{self, GenericSharedMemory};
+ use servo_canvas_traits::webgl::WebGLError::*;
+ use servo_canvas_traits::webgl::{
+-    AlphaTreatment, GLContextAttributes, InternalFormatParameter, TexDataType, TexFormat,
+-    WebGLCommand, WebGLContextId, WebGLResult, WebGLVersion, YAxisTreatment, webgl_channel,
++    AlphaTreatment, GLContextAttributes, InternalFormatParameter, TexComponentType, TexDataType,
++    TexFormat, WebGLCommand, WebGLContextId, WebGLResult, WebGLVersion, YAxisTreatment,
++    webgl_channel,
+ };
+ use servo_config::pref;
+ use url::Host;
+@@ -124,7 +125,7 @@ pub(crate) struct WebGL2RenderingContext {
+ 
+ struct ReadPixelsAllowedFormats<'a> {
+     array_types: &'a [Type],
+-    channels: usize,
++    elements_per_pixel: usize,
+ }
+ 
+ struct ReadPixelsSizes {
+@@ -372,6 +373,37 @@ impl WebGL2RenderingContext {
+         }
+     }
+ 
++    /// Returns the `format`/`type` pairs accepted by `readPixels` for the current read buffer:
++    /// first, the one required by OpenGL ES 3.0.6 section 4.3.2 for its component type, then
++    /// the implementation-chosen pair (table 3.15); `InvalidOperation` if it has no image.
++    fn accepted_read_pixels_format_types(&self) -> WebGLResult<&'static [(u32, u32)]> {
++        let Some(fb) = self.base.get_draw_framebuffer_slot().get() else {
++            if self.default_fb_readbuffer.get() == constants::NONE {
++                return Err(InvalidOperation);
++            }
++            return Ok(&[(constants::RGBA, constants::UNSIGNED_BYTE)]);
++        };
++        if fb.attachment(fb.read_buffer()).is_none() {
++            return Err(InvalidOperation);
++        }
++        // An opaque framebuffer's color image is an RGBA8 texture allocated outside of script.
++        let Some(format) = fb.attachment_effective_format(fb.read_buffer()) else {
++            return Ok(&[(constants::RGBA, constants::UNSIGNED_BYTE)]);
++        };
++        Ok(match format.component_type().ok_or(InvalidOperation)? {
++            TexComponentType::UnsignedNormalized if format == TexFormat::RGB10A2 => &[
++                (constants::RGBA, constants::UNSIGNED_BYTE),
++                (constants::RGBA, constants::UNSIGNED_INT_2_10_10_10_REV),
++            ],
++            TexComponentType::UnsignedNormalized | TexComponentType::SignedNormalized => {
++                &[(constants::RGBA, constants::UNSIGNED_BYTE)]
++            },
++            TexComponentType::Float => &[(constants::RGBA, constants::FLOAT)],
++            TexComponentType::SignedInt => &[(constants::RGBA_INTEGER, constants::INT)],
++            TexComponentType::UnsignedInt => &[(constants::RGBA_INTEGER, constants::UNSIGNED_INT)],
++        })
++    }
++
+     fn calc_read_pixel_formats(
+         &self,
+         pixel_type: u32,
+@@ -401,9 +433,19 @@ impl WebGL2RenderingContext {
+             constants::RGBA | constants::RGBA_INTEGER => 4,
+             _ => return Err(InvalidEnum),
+         };
++        // A packed type stores the whole pixel in one array element.
++        let elements_per_pixel = match pixel_type {
++            constants::UNSIGNED_SHORT_4_4_4_4 |
++            constants::UNSIGNED_SHORT_5_5_5_1 |
++            constants::UNSIGNED_SHORT_5_6_5 |
++            constants::UNSIGNED_INT_2_10_10_10_REV |
++            constants::UNSIGNED_INT_10F_11F_11F_REV |
++            constants::UNSIGNED_INT_5_9_9_9_REV => 1,
++            _ => channels,
++        };
+         Ok(ReadPixelsAllowedFormats {
+             array_types,
+-            channels,
++            elements_per_pixel,
+         })
+     }
+ 
+@@ -492,14 +534,10 @@ impl WebGL2RenderingContext {
+             return self.base.webgl_error(InvalidOperation);
+         }
+ 
+-        let fb_slot = self.base.get_draw_framebuffer_slot();
+-        let fb_readbuffer_valid = match fb_slot.get() {
+-            Some(fb) => fb.attachment(fb.read_buffer()).is_some(),
+-            None => self.default_fb_readbuffer.get() != constants::NONE,
++        let accepted = match self.accepted_read_pixels_format_types() {
++            Ok(accepted) => accepted,
++            Err(error) => return self.base.webgl_error(error),
+         };
+-        if !fb_readbuffer_valid {
+-            return self.base.webgl_error(InvalidOperation);
+-        }
+ 
+         let dst_byte_offset = {
+             let dst_elem_size = dst.get_array_type().byte_size().unwrap();
+@@ -512,7 +550,7 @@ impl WebGL2RenderingContext {
+         let dst_array_type = dst.get_array_type();
+         let ReadPixelsAllowedFormats {
+             array_types: allowed_array_types,
+-            channels,
++            elements_per_pixel,
+         } = match self.calc_read_pixel_formats(pixel_type, format) {
+             Ok(result) => result,
+             Err(error) => return self.base.webgl_error(error),
+@@ -520,11 +558,11 @@ impl WebGL2RenderingContext {
+         if !allowed_array_types.contains(&dst_array_type) {
+             return self.base.webgl_error(InvalidOperation);
+         }
+-        if format != constants::RGBA || pixel_type != constants::UNSIGNED_BYTE {
++        if !accepted.contains(&(format, pixel_type)) {
+             return self.base.webgl_error(InvalidOperation);
+         }
+ 
+-        let bytes_per_pixel = dst_array_type.byte_size().unwrap() * channels;
++        let bytes_per_pixel = dst_array_type.byte_size().unwrap() * elements_per_pixel;
+         let ReadPixelsSizes {
+             row_stride,
+             skipped_bytes,
+@@ -1055,6 +1093,28 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
+                 "WebGL GLSL ES 3.00".to_jsval(cx, rval);
+                 return;
+             },
++            constants::IMPLEMENTATION_COLOR_READ_FORMAT |
++            constants::IMPLEMENTATION_COLOR_READ_TYPE => {
++                // The WebGL spec makes an incomplete framebuffer INVALID_OPERATION here.
++                let (format, pixel_type) = match self
++                    .base
++                    .validate_framebuffer()
++                    .and_then(|()| self.accepted_read_pixels_format_types())
++                {
++                    Ok(accepted) => accepted[accepted.len() - 1],
++                    Err(_) => {
++                        self.base.webgl_error(InvalidOperation);
++                        return rval.set(NullValue());
++                    },
++                };
++                let value = if parameter == constants::IMPLEMENTATION_COLOR_READ_FORMAT {
++                    format
++                } else {
++                    pixel_type
++                };
++                rval.set(Int32Value(value as i32));
++                return;
++            },
+             constants::MAX_CLIENT_WAIT_TIMEOUT_WEBGL => {
+                 rval.set(DoubleValue(
+                     self.base.limits().max_client_wait_timeout_webgl.as_nanos() as f64,
+@@ -2288,6 +2348,10 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
+             Some(buffer) => buffer,
+             None => return self.base.webgl_error(InvalidOperation),
+         };
++        let accepted = match self.accepted_read_pixels_format_types() {
++            Ok(accepted) => accepted,
++            Err(error) => return self.base.webgl_error(error),
++        };
+ 
+         if dst_byte_offset < 0 {
+             return self.base.webgl_error(InvalidValue);
+@@ -2298,13 +2362,17 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
+         }
+ 
+         let ReadPixelsAllowedFormats {
+-            array_types: _,
+-            channels: bytes_per_pixel,
++            array_types,
++            elements_per_pixel,
+         } = match self.calc_read_pixel_formats(pixel_type, format) {
+             Ok(result) => result,
+             Err(error) => return self.base.webgl_error(error),
+         };
+-        if format != constants::RGBA || pixel_type != constants::UNSIGNED_BYTE {
++        let bytes_per_pixel = array_types[0]
++            .byte_size()
++            .expect("readPixels pixel types map to scalar array types") *
++            elements_per_pixel;
++        if !accepted.contains(&(format, pixel_type)) {
+             return self.base.webgl_error(InvalidOperation);
+         }
+ 
+diff --git a/components/script/dom/webgl/webglframebuffer.rs b/components/script/dom/webgl/webglframebuffer.rs
+index 1e407424442..49ba42fdda3 100644
+--- a/components/script/dom/webgl/webglframebuffer.rs
++++ b/components/script/dom/webgl/webglframebuffer.rs
+@@ -13,7 +13,7 @@ use script_bindings::cell::DomRefCell;
+ use script_bindings::reflector::reflect_dom_object;
+ use script_bindings::weakref::WeakRef;
+ use servo_canvas_traits::webgl::{
+-    WebGLCommand, WebGLError, WebGLFramebufferBindingRequest, WebGLFramebufferId,
++    TexFormat, WebGLCommand, WebGLError, WebGLFramebufferBindingRequest, WebGLFramebufferId,
+     WebGLRenderbufferId, WebGLResult, WebGLTextureId, WebGLVersion, webgl_channel,
+ };
+ #[cfg(feature = "webxr")]
+@@ -439,56 +439,42 @@ impl WebGLFramebuffer {
+             constants::RGBA,
+             constants::RGBA4,
+         ][..];
++        // The color-renderable formats of OpenGL ES 3.0.6 table 3.13, plus those of
++        // EXT_color_buffer_float.
+         let webgl2_color_constraints = &[
+-            constants::ALPHA,
+-            constants::LUMINANCE,
+-            constants::LUMINANCE_ALPHA,
+-            constants::R11F_G11F_B10F,
+-            constants::R16F,
++            constants::R8,
++            constants::R8I,
++            constants::R8UI,
+             constants::R16I,
+             constants::R16UI,
+-            constants::R32F,
+             constants::R32I,
+             constants::R32UI,
+-            constants::R8,
+-            constants::R8_SNORM,
+-            constants::R8I,
+-            constants::R8UI,
+-            constants::RG16F,
++            constants::RG8,
++            constants::RG8I,
++            constants::RG8UI,
+             constants::RG16I,
+             constants::RG16UI,
+-            constants::RG32F,
+             constants::RG32I,
+             constants::RG32UI,
+-            constants::RG8,
+-            constants::RG8_SNORM,
+-            constants::RG8I,
+-            constants::RG8UI,
++            constants::RGB8,
++            constants::RGBA8,
++            constants::SRGB8_ALPHA8,
+             constants::RGB10_A2,
+             constants::RGB10_A2UI,
+-            constants::RGB16F,
+-            constants::RGB16I,
+-            constants::RGB16UI,
+-            constants::RGB32F,
+-            constants::RGB32I,
+-            constants::RGB32UI,
+-            constants::RGB8,
+-            constants::RGB8_SNORM,
+-            constants::RGB8I,
+-            constants::RGB8UI,
+-            constants::RGB9_E5,
+-            constants::RGBA16F,
++            constants::RGBA8I,
++            constants::RGBA8UI,
+             constants::RGBA16I,
+             constants::RGBA16UI,
+-            constants::RGBA32F,
+             constants::RGBA32I,
+             constants::RGBA32UI,
+-            constants::RGBA8,
+-            constants::RGBA8_SNORM,
+-            constants::RGBA8I,
+-            constants::RGBA8UI,
+-            constants::SRGB8,
+-            constants::SRGB8_ALPHA8,
++            // TODO: gate these behind EXT_color_buffer_float once Servo exposes it.
++            constants::R16F,
++            constants::RG16F,
++            constants::RGBA16F,
++            constants::R32F,
++            constants::RG32F,
++            constants::RGBA32F,
++            constants::R11F_G11F_B10F,
+         ][..];
+         let empty_color_constrains = &[][..];
+         let extra_color_constraints = match self.webgl_version {
+@@ -790,6 +776,24 @@ impl WebGLFramebuffer {
+             .map(WebGLFramebufferAttachment::root)
+     }
+ 
++    /// Returns the effective internal format of the image bound to `attachment`: the sized
++    /// format it was created with, or the sized format corresponding to its unsized format
++    /// and type; `None` if no image is bound or script does not track its format.
++    pub(crate) fn attachment_effective_format(&self, attachment: u32) -> Option<TexFormat> {
++        match self.attachment_binding(attachment)?.borrow().as_ref()? {
++            WebGLFramebufferAttachment::Renderbuffer(rb) => {
++                TexFormat::from_gl_constant(rb.internal_format())
++            },
++            WebGLFramebufferAttachment::Texture { texture, level } => {
++                let info = texture.image_info_at_face(0, *level as u32)?;
++                Some(match info.data_type() {
++                    Some(data_type) => info.internal_format().effective_internal_format(data_type),
++                    None => info.internal_format(),
++                })
++            },
++        }
++    }
++
+     pub(crate) fn texture2d(
+         &self,
+         attachment: u32,
+diff --git a/components/script/dom/webgl/webglrenderingcontext.rs b/components/script/dom/webgl/webglrenderingcontext.rs
+index bb7ab8d1431..357ce11e9ed 100644
+--- a/components/script/dom/webgl/webglrenderingcontext.rs
++++ b/components/script/dom/webgl/webglrenderingcontext.rs
+@@ -29,9 +29,10 @@ use servo_base::{Epoch, generic_channel};
+ use servo_canvas_traits::webgl::WebGLError::*;
+ use servo_canvas_traits::webgl::{
+     AlphaTreatment, GLContextAttributes, GLLimits, GlType, Parameter, ParameterString,
+-    SizedDataType, TexDataType, TexFormat, TexParameter, WebGLCommand, WebGLCommandBacktrace,
+-    WebGLContextId, WebGLError, WebGLFramebufferBindingRequest, WebGLMsg, WebGLMsgSender,
+-    WebGLProgramId, WebGLResult, WebGLSLVersion, WebGLVersion, YAxisTreatment, webgl_channel,
++    SizedDataType, TexComponentType, TexDataType, TexFormat, TexParameter, WebGLCommand,
++    WebGLCommandBacktrace, WebGLContextId, WebGLError, WebGLFramebufferBindingRequest, WebGLMsg,
++    WebGLMsgSender, WebGLProgramId, WebGLResult, WebGLSLVersion, WebGLVersion, YAxisTreatment,
++    webgl_channel,
+ };
+ use servo_config::pref;
+ use webrender_api::ImageKey;
+@@ -983,7 +984,7 @@ impl WebGLRenderingContext {
+                 size.width,
+                 size.height,
+                 1,
+-                format,
++                internal_format,
+                 level,
+                 Some(data_type)
+             )
+@@ -3045,50 +3046,28 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
+             return self.webgl_error(InvalidOperation);
+         }
+ 
+-        let framebuffer_format = match self.bound_draw_framebuffer.get() {
+-            Some(fb) => match fb.attachment(constants::COLOR_ATTACHMENT0) {
+-                Some(WebGLFramebufferAttachmentRoot::Renderbuffer(rb)) => {
+-                    TexFormat::from_gl_constant(rb.internal_format())
+-                },
+-                Some(WebGLFramebufferAttachmentRoot::Texture(texture)) => texture
+-                    .image_info_for_target(&target, 0)
+-                    .map(|info| info.internal_format()),
+-                None => None,
+-            },
++        let source_format = match self.bound_draw_framebuffer.get() {
++            Some(fb) => fb.attachment_effective_format(fb.read_buffer()),
+             None => {
+                 let attrs = self.GetContextAttributes().unwrap();
+                 Some(if attrs.alpha {
+-                    TexFormat::RGBA
++                    TexFormat::RGBA8
+                 } else {
+-                    TexFormat::RGB
++                    TexFormat::RGB8
+                 })
+             },
+         };
+-
+-        let framebuffer_format = match framebuffer_format {
+-            Some(f) => f,
+-            None => {
+-                self.webgl_error(InvalidOperation);
+-                return;
+-            },
++        let Some(source_format) = source_format else {
++            return self.webgl_error(InvalidOperation);
++        };
++        let data_type = match validate_copy_tex_image_formats(source_format, internal_format) {
++            Ok(data_type) => data_type,
++            Err(error) => return self.webgl_error(error),
+         };
+-
+-        match (framebuffer_format, internal_format) {
+-            (a, b) if a == b => (),
+-            (TexFormat::RGBA, TexFormat::RGB) => (),
+-            (TexFormat::RGBA, TexFormat::Alpha) => (),
+-            (TexFormat::RGBA, TexFormat::Luminance) => (),
+-            (TexFormat::RGBA, TexFormat::LuminanceAlpha) => (),
+-            (TexFormat::RGB, TexFormat::Luminance) => (),
+-            _ => {
+-                self.webgl_error(InvalidOperation);
+-                return;
+-            },
+-        }
+ 
+         // NB: TexImage2D depth is always equal to 1
+         if let Err(error) =
+-            texture.initialize(target, width, height, 1, internal_format, level, None)
++            texture.initialize(target, width, height, 1, internal_format, level, data_type)
+         {
+             self.webgl_error(error);
+         }
+@@ -5536,3 +5515,93 @@ fn array_buffer_type_to_sized_type(type_: Type) -> Option<SizedDataType> {
+ pub(crate) fn bytes_per_pixel(format: TexFormat, data_type: TexDataType) -> u32 {
+     data_type.element_size() * format.components() / data_type.components_per_element()
+ }
++
++/// Checks that `copyTexImage2D` may fill a texture of `destination` format from a color buffer
++/// of `source` format (OpenGL ES 3.0.6 section 3.8.5); `InvalidOperation` otherwise. Returns the
++/// type whose table 3.12 row is the new image's effective format, `None` for a sized destination.
++fn validate_copy_tex_image_formats(
++    source: TexFormat,
++    destination: TexFormat,
++) -> WebGLResult<Option<TexDataType>> {
++    // Table 3.16: the texture may drop components but not add them; luminance reads red.
++    let components = |format: TexFormat| -> Option<(u8, bool)> {
++        Some(match format.to_unsized() {
++            TexFormat::Alpha => (0b0001, false),
++            TexFormat::Luminance | TexFormat::Red => (0b1000, false),
++            TexFormat::LuminanceAlpha => (0b1001, false),
++            TexFormat::RG => (0b1100, false),
++            TexFormat::RGB => (0b1110, false),
++            TexFormat::RGBA => (0b1111, false),
++            TexFormat::RedInteger => (0b1000, true),
++            TexFormat::RGInteger => (0b1100, true),
++            TexFormat::RGBInteger => (0b1110, true),
++            TexFormat::RGBAInteger => (0b1111, true),
++            _ => return None,
++        })
++    };
++    let (source_components, source_integer) = components(source).ok_or(InvalidOperation)?;
++    let (destination_components, destination_integer) =
++        components(destination).ok_or(InvalidOperation)?;
++    if destination_components & !source_components != 0 ||
++        source_integer != destination_integer ||
++        source.is_srgb() != destination.is_srgb()
++    {
++        return Err(InvalidOperation);
++    }
++    let source_sizes = source.component_sizes().ok_or(InvalidOperation)?;
++    // A sized destination must store its components exactly as the source does.
++    if let Some(destination_sizes) = destination.component_sizes() {
++        if destination.component_type() != source.component_type() ||
++            destination_sizes
++                .iter()
++                .zip(source_sizes)
++                .any(|(destination, source)| *destination != 0 && *destination != source)
++        {
++            return Err(InvalidOperation);
++        }
++        return Ok(None);
++    }
++    // An unsized destination uses the effective format with matching source sizes, if available;
++    // otherwise, the closest larger sizes, falling back to the closest smaller ones. Float data stays float.
++    let candidates: &[TexDataType] = match (source.component_type(), destination) {
++        (Some(TexComponentType::Float), _) => &[TexDataType::HalfFloat, TexDataType::Float],
++        (Some(TexComponentType::UnsignedNormalized), TexFormat::RGBA) => &[
++            TexDataType::UnsignedByte,
++            TexDataType::UnsignedShort4444,
++            TexDataType::UnsignedShort5551,
++        ],
++        (Some(TexComponentType::UnsignedNormalized), TexFormat::RGB) => {
++            &[TexDataType::UnsignedByte, TexDataType::UnsignedShort565]
++        },
++        (Some(TexComponentType::UnsignedNormalized), _) => {
++            return Ok(Some(TexDataType::UnsignedByte));
++        },
++        _ => return Err(InvalidOperation),
++    };
++    let closest = |rule: fn(u8, u8) -> bool| {
++        candidates
++            .iter()
++            .filter_map(|&data_type| {
++                let sizes = destination
++                    .effective_internal_format(data_type)
++                    .component_sizes()
++                    .expect("every candidate maps to a sized format");
++                let distance = sizes
++                    .iter()
++                    .zip(source_sizes)
++                    .filter(|(size, _)| **size != 0)
++                    .map(|(size, source)| {
++                        rule(*size, source).then_some(u32::from(size.abs_diff(source)))
++                    })
++                    .sum::<Option<u32>>()?;
++                Some((distance, data_type))
++            })
++            .min_by_key(|(distance, _)| *distance)
++            .map(|(_, data_type)| data_type)
++    };
++    closest(|size, source| size == source)
++        .or_else(|| closest(|size, source| size >= source))
++        .or_else(|| closest(|size, source| size <= source))
++        .map(Some)
++        .ok_or(InvalidOperation)
++}
+diff --git a/components/shared/canvas/webgl.rs b/components/shared/canvas/webgl.rs
+index 81cc692d242..0c845161a4a 100644
+--- a/components/shared/canvas/webgl.rs
++++ b/components/shared/canvas/webgl.rs
+@@ -1388,6 +1388,153 @@ impl TexFormat {
+     }
+ }
+ 
++/// How a color format stores each component.
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub enum TexComponentType {
++    UnsignedNormalized,
++    SignedNormalized,
++    Float,
++    SignedInt,
++    UnsignedInt,
++}
++
++impl TexFormat {
++    /// Returns the component type of a sized color format; `None` for unsized, depth, stencil
++    /// and compressed formats.
++    pub fn component_type(self) -> Option<TexComponentType> {
++        use TexComponentType::*;
++        Some(match self {
++            TexFormat::R8 |
++            TexFormat::RG8 |
++            TexFormat::RGB8 |
++            TexFormat::SRGB8 |
++            TexFormat::RGB565 |
++            TexFormat::RGBA8 |
++            TexFormat::SRGB8Alpha8 |
++            TexFormat::RGB5A1 |
++            TexFormat::RGBA4 |
++            TexFormat::RGB10A2 => UnsignedNormalized,
++            TexFormat::R8SNorm |
++            TexFormat::RG8SNorm |
++            TexFormat::RGB8SNorm |
++            TexFormat::RGBA8SNorm => SignedNormalized,
++            TexFormat::R16f |
++            TexFormat::R32f |
++            TexFormat::RG16f |
++            TexFormat::RG32f |
++            TexFormat::R11fG11fB10f |
++            TexFormat::RGB9E5 |
++            TexFormat::RGB16f |
++            TexFormat::RGB32f |
++            TexFormat::RGBA16f |
++            TexFormat::RGBA32f |
++            TexFormat::Alpha16f |
++            TexFormat::Alpha32f |
++            TexFormat::Luminance16f |
++            TexFormat::Luminance32f |
++            TexFormat::LuminanceAlpha16f |
++            TexFormat::LuminanceAlpha32f => Float,
++            TexFormat::R8i |
++            TexFormat::R16i |
++            TexFormat::R32i |
++            TexFormat::RG8i |
++            TexFormat::RG16i |
++            TexFormat::RG32i |
++            TexFormat::RGB8i |
++            TexFormat::RGB16i |
++            TexFormat::RGB32i |
++            TexFormat::RGBA8i |
++            TexFormat::RGBA16i |
++            TexFormat::RGBA32i => SignedInt,
++            TexFormat::R8ui |
++            TexFormat::R16ui |
++            TexFormat::R32ui |
++            TexFormat::RG8ui |
++            TexFormat::RG16ui |
++            TexFormat::RG32ui |
++            TexFormat::RGB8ui |
++            TexFormat::RGB16ui |
++            TexFormat::RGB32ui |
++            TexFormat::RGBA8ui |
++            TexFormat::RGB10A2ui |
++            TexFormat::RGBA16ui |
++            TexFormat::RGBA32ui => UnsignedInt,
++            _ => return None,
++        })
++    }
++
++    /// Returns the bits per red, green, blue and alpha component of a sized color format, with
++    /// luminance counted as red; `None` for unsized, depth, stencil and compressed formats.
++    pub fn component_sizes(self) -> Option<[u8; 4]> {
++        Some(match self {
++            TexFormat::R8 | TexFormat::R8SNorm | TexFormat::R8i | TexFormat::R8ui => [8, 0, 0, 0],
++            TexFormat::R16f | TexFormat::R16i | TexFormat::R16ui | TexFormat::Luminance16f => {
++                [16, 0, 0, 0]
++            },
++            TexFormat::R32f | TexFormat::R32i | TexFormat::R32ui | TexFormat::Luminance32f => {
++                [32, 0, 0, 0]
++            },
++            TexFormat::Alpha16f => [0, 0, 0, 16],
++            TexFormat::Alpha32f => [0, 0, 0, 32],
++            TexFormat::LuminanceAlpha16f => [16, 0, 0, 16],
++            TexFormat::LuminanceAlpha32f => [32, 0, 0, 32],
++            TexFormat::RG8 | TexFormat::RG8SNorm | TexFormat::RG8i | TexFormat::RG8ui => {
++                [8, 8, 0, 0]
++            },
++            TexFormat::RG16f | TexFormat::RG16i | TexFormat::RG16ui => [16, 16, 0, 0],
++            TexFormat::RG32f | TexFormat::RG32i | TexFormat::RG32ui => [32, 32, 0, 0],
++            TexFormat::RGB8 |
++            TexFormat::SRGB8 |
++            TexFormat::RGB8SNorm |
++            TexFormat::RGB8i |
++            TexFormat::RGB8ui => [8, 8, 8, 0],
++            TexFormat::RGB565 => [5, 6, 5, 0],
++            TexFormat::R11fG11fB10f => [11, 11, 10, 0],
++            TexFormat::RGB9E5 => [9, 9, 9, 0],
++            TexFormat::RGB16f | TexFormat::RGB16i | TexFormat::RGB16ui => [16, 16, 16, 0],
++            TexFormat::RGB32f | TexFormat::RGB32i | TexFormat::RGB32ui => [32, 32, 32, 0],
++            TexFormat::RGBA8 |
++            TexFormat::SRGB8Alpha8 |
++            TexFormat::RGBA8SNorm |
++            TexFormat::RGBA8i |
++            TexFormat::RGBA8ui => [8, 8, 8, 8],
++            TexFormat::RGB5A1 => [5, 5, 5, 1],
++            TexFormat::RGBA4 => [4, 4, 4, 4],
++            TexFormat::RGB10A2 | TexFormat::RGB10A2ui => [10, 10, 10, 2],
++            TexFormat::RGBA16f | TexFormat::RGBA16i | TexFormat::RGBA16ui => [16, 16, 16, 16],
++            TexFormat::RGBA32f | TexFormat::RGBA32i | TexFormat::RGBA32ui => [32, 32, 32, 32],
++            _ => return None,
++        })
++    }
++
++    pub fn is_srgb(self) -> bool {
++        matches!(self, TexFormat::SRGB8 | TexFormat::SRGB8Alpha8)
++    }
++
++    /// Returns the sized format corresponding to this unsized format and `data_type`
++    /// (OpenGL ES 3.0.6 table 3.12); a sized format is returned unchanged.
++    pub fn effective_internal_format(self, data_type: TexDataType) -> TexFormat {
++        match (self, data_type) {
++            (TexFormat::RGBA, TexDataType::UnsignedByte) => TexFormat::RGBA8,
++            (TexFormat::RGBA, TexDataType::UnsignedShort4444) => TexFormat::RGBA4,
++            (TexFormat::RGBA, TexDataType::UnsignedShort5551) => TexFormat::RGB5A1,
++            (TexFormat::RGBA, TexDataType::HalfFloat) => TexFormat::RGBA16f,
++            (TexFormat::RGBA, TexDataType::Float) => TexFormat::RGBA32f,
++            (TexFormat::RGB, TexDataType::UnsignedByte) => TexFormat::RGB8,
++            (TexFormat::RGB, TexDataType::UnsignedShort565) => TexFormat::RGB565,
++            (TexFormat::RGB, TexDataType::HalfFloat) => TexFormat::RGB16f,
++            (TexFormat::RGB, TexDataType::Float) => TexFormat::RGB32f,
++            (TexFormat::Alpha, TexDataType::HalfFloat) => TexFormat::Alpha16f,
++            (TexFormat::Alpha, TexDataType::Float) => TexFormat::Alpha32f,
++            (TexFormat::Luminance, TexDataType::HalfFloat) => TexFormat::Luminance16f,
++            (TexFormat::Luminance, TexDataType::Float) => TexFormat::Luminance32f,
++            (TexFormat::LuminanceAlpha, TexDataType::HalfFloat) => TexFormat::LuminanceAlpha16f,
++            (TexFormat::LuminanceAlpha, TexDataType::Float) => TexFormat::LuminanceAlpha32f,
++            _ => self,
++        }
++    }
++}
++
+ #[derive(PartialEq)]
+ pub enum SizedDataType {
+     Int8,
+diff --git a/components/webgl/webgl_thread.rs b/components/webgl/webgl_thread.rs
+index 1701c42490e..3e10215b461 100644
+--- a/components/webgl/webgl_thread.rs
++++ b/components/webgl/webgl_thread.rs
+@@ -17,7 +17,7 @@ use euclid::default::Size2D;
+ use glow::{
+     self as gl, ActiveTransformFeedback, Context as Gl, HasContext, NativeTransformFeedback,
+     NativeUniformLocation, NativeVertexArray, PixelUnpackData, ShaderPrecisionFormat,
+-    bytes_per_type, components_per_format,
++    bytes_per_type,
+ };
+ use half::f16;
+ use itertools::Itertools;
+@@ -1273,9 +1273,8 @@ impl WebGLImpl {
+                 gl.polygon_offset(factor, units)
+             },
+             WebGLCommand::ReadPixels(rect, format, pixel_type, ref sender) => {
+-                let len = bytes_per_type(pixel_type) *
+-                    components_per_format(format) *
+-                    rect.size.area() as usize;
++                let len =
++                    read_pixels_bytes_per_pixel(format, pixel_type) * rect.size.area() as usize;
+                 let mut pixels = vec![0; len];
+                 unsafe {
+                     // We don't want any alignment padding on pixel rows.
+@@ -3448,3 +3447,22 @@ impl FramebufferRebindingInfo {
+         };
+     }
+ }
++
++/// Returns the bytes per pixel of a `readPixels` format and type, including the integer
++/// formats and the packed types that glow's size helpers reject.
++fn read_pixels_bytes_per_pixel(format: u32, pixel_type: u32) -> usize {
++    let components = match format {
++        gl::RED | gl::RED_INTEGER | gl::ALPHA | gl::LUMINANCE => 1,
++        gl::RG | gl::RG_INTEGER | gl::LUMINANCE_ALPHA => 2,
++        gl::RGB | gl::RGB_INTEGER => 3,
++        gl::RGBA | gl::RGBA_INTEGER => 4,
++        _ => unreachable!("readPixels formats are validated on the script side"),
++    };
++    match pixel_type {
++        gl::UNSIGNED_SHORT_4_4_4_4 | gl::UNSIGNED_SHORT_5_5_5_1 | gl::UNSIGNED_SHORT_5_6_5 => 2,
++        gl::UNSIGNED_INT_2_10_10_10_REV |
++        gl::UNSIGNED_INT_10F_11F_11F_REV |
++        gl::UNSIGNED_INT_5_9_9_9_REV => 4,
++        _ => components * bytes_per_type(pixel_type),
++    }
++}
+diff --git a/tests/wpt/meta/MANIFEST.json b/tests/wpt/meta/MANIFEST.json
+index 2852132c6cc..24b6012ab14 100644
+--- a/tests/wpt/meta/MANIFEST.json
++++ b/tests/wpt/meta/MANIFEST.json
+@@ -1460755,6 +1460755,13 @@
+       {}
+      ]
+     ],
++    "copyTexImage2D-unsized-effective-format.html": [
++     "9e93f563404a66f18664bff780fbd42b30eec255",
++     [
++      null,
++      {}
++     ]
++    ],
+     "drawingBufferToneMapping.html": [
+      "b5347f713174b2cd0c27e3b96da3f265fe742be1",
+      [
+diff --git a/tests/wpt/tests/webgl/copyTexImage2D-unsized-effective-format.html b/tests/wpt/tests/webgl/copyTexImage2D-unsized-effective-format.html
+new file mode 100644
+index 00000000000..9e93f563404
+--- /dev/null
++++ b/tests/wpt/tests/webgl/copyTexImage2D-unsized-effective-format.html
+@@ -0,0 +1,93 @@
++<!doctype html>
++<meta charset="utf-8">
++<title>An unsized copyTexImage2D image takes the effective format of its source</title>
++<link rel="author" title="mxmgorin" href="mailto:102797145+mxmgorin@users.noreply.github.com">
++<link rel="help" href="https://registry.khronos.org/webgl/specs/latest/2.0/">
++<link rel="help" href="https://registry.khronos.org/OpenGL/specs/es/3.0/es_spec_3.0.pdf#page=152">
++<script src="/resources/testharness.js"></script>
++<script src="/resources/testharnessreport.js"></script>
++<script>
++
++// Binds a framebuffer whose color attachment is a 2x2 texture of `internalformat`, cleared to blue.
++function bindSource(gl, internalformat, format, type) {
++    const texture = gl.createTexture();
++    gl.bindTexture(gl.TEXTURE_2D, texture);
++    gl.texImage2D(gl.TEXTURE_2D, 0, internalformat, 2, 2, 0, format, type, null);
++    gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer());
++    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
++    assert_equals(gl.checkFramebufferStatus(gl.FRAMEBUFFER), gl.FRAMEBUFFER_COMPLETE, "source");
++    gl.clearColor(0, 0, 1, 1);
++    gl.clear(gl.COLOR_BUFFER_BIT);
++    assert_equals(gl.getError(), gl.NO_ERROR, "source");
++}
++
++// Copies the bound framebuffer into a new texture of unsized `internalformat` and binds a
++// framebuffer with that texture as its color attachment.
++function bindUnsizedCopy(gl, internalformat) {
++    const texture = gl.createTexture();
++    gl.bindTexture(gl.TEXTURE_2D, texture);
++    gl.copyTexImage2D(gl.TEXTURE_2D, 0, internalformat, 0, 0, 2, 2, 0);
++    assert_equals(gl.getError(), gl.NO_ERROR, "copyTexImage2D");
++    gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer());
++    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
++    assert_equals(gl.checkFramebufferStatus(gl.FRAMEBUFFER), gl.FRAMEBUFFER_COMPLETE, "copy");
++}
++
++function assertReadsBlue(gl) {
++    const pixel = new Uint8Array(4);
++    gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
++    assert_equals(gl.getError(), gl.NO_ERROR, "readPixels");
++    assert_array_equals(pixel, [0, 0, 255, 255]);
++}
++
++function assertSizedCopy(gl, internalformat, error) {
++    gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
++    gl.copyTexImage2D(gl.TEXTURE_2D, 0, internalformat, 0, 0, 2, 2, 0);
++    assert_equals(gl.getError(), error, "copyTexImage2D into " + internalformat);
++}
++
++test(function() {
++    const gl = document.createElement("canvas").getContext("webgl2");
++    bindSource(gl, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE);
++    bindUnsizedCopy(gl, gl.RGBA);
++    assert_not_equals(gl.getParameter(gl.IMPLEMENTATION_COLOR_READ_FORMAT), null);
++    assert_not_equals(gl.getParameter(gl.IMPLEMENTATION_COLOR_READ_TYPE), null);
++    assert_equals(gl.getError(), gl.NO_ERROR, "getParameter");
++    assertReadsBlue(gl);
++}, "An unsized RGBA copy of an RGBA8 image reads back as RGBA/UNSIGNED_BYTE");
++
++test(function() {
++    const gl = document.createElement("canvas").getContext("webgl2");
++    bindSource(gl, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE);
++    bindUnsizedCopy(gl, gl.RGBA);
++    assertSizedCopy(gl, gl.RGBA8, gl.NO_ERROR);
++    assertSizedCopy(gl, gl.RGBA4, gl.INVALID_OPERATION);
++}, "An unsized RGBA copy of an RGBA8 image is an RGBA8 source");
++
++test(function() {
++    const gl = document.createElement("canvas").getContext("webgl2");
++    bindSource(gl, gl.RGBA4, gl.RGBA, gl.UNSIGNED_SHORT_4_4_4_4);
++    bindUnsizedCopy(gl, gl.RGBA);
++    assertReadsBlue(gl);
++    assertSizedCopy(gl, gl.RGBA4, gl.NO_ERROR);
++    assertSizedCopy(gl, gl.RGBA8, gl.INVALID_OPERATION);
++}, "An unsized RGBA copy of an RGBA4 image is an RGBA4 source");
++
++test(function() {
++    const gl = document.createElement("canvas").getContext("webgl2");
++    bindSource(gl, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE);
++    bindUnsizedCopy(gl, gl.RGB);
++    assertReadsBlue(gl);
++    assertSizedCopy(gl, gl.RGB8, gl.NO_ERROR);
++    assertSizedCopy(gl, gl.RGBA8, gl.INVALID_OPERATION);
++}, "An unsized RGB copy of an RGBA8 image is an RGB8 source");
++
++test(function() {
++    const gl = document.createElement("canvas").getContext("webgl");
++    gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
++    gl.copyTexImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 0, 0, 2, 2, 0);
++    assert_equals(gl.getError(), gl.NO_ERROR, "copyTexImage2D");
++    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
++    assert_equals(gl.getError(), gl.NO_ERROR, "texSubImage2D");
++}, "WebGL 1 texSubImage2D updates an unsized copyTexImage2D image");
++</script>
+diff --git a/tests/wpt/webgl/meta/conformance/textures/misc/tex-input-validation.html.ini b/tests/wpt/webgl/meta/conformance/textures/misc/tex-input-validation.html.ini
+index 47aca65ce7f..ac0cc244b59 100644
+--- a/tests/wpt/webgl/meta/conformance/textures/misc/tex-input-validation.html.ini
++++ b/tests/wpt/webgl/meta/conformance/textures/misc/tex-input-validation.html.ini
+@@ -1,8 +1,5 @@
+ [tex-input-validation.html]
+   bug: https://github.com/servo/servo/issues/20595
+-  [WebGL test #37]
+-    expected: FAIL
+-
+   [WebGL test #45]
+     expected: FAIL
+ 
+diff --git a/tests/wpt/webgl/meta/conformance2/extensions/ext-color-buffer-float.html.ini b/tests/wpt/webgl/meta/conformance2/extensions/ext-color-buffer-float.html.ini
+index f1292b5a30f..80f350993e2 100644
+--- a/tests/wpt/webgl/meta/conformance2/extensions/ext-color-buffer-float.html.ini
++++ b/tests/wpt/webgl/meta/conformance2/extensions/ext-color-buffer-float.html.ini
+@@ -1,11 +1,23 @@
+ [ext-color-buffer-float.html]
+-  [WebGL test #18]
++  [WebGL test #3]
+     expected: FAIL
+ 
+-  [WebGL test #21]
++  [WebGL test #6]
++    expected: FAIL
++
++  [WebGL test #9]
++    expected: FAIL
++
++  [WebGL test #12]
++    expected: FAIL
++
++  [WebGL test #15]
++    expected: FAIL
++
++  [WebGL test #18]
+     expected: FAIL
+ 
+-  [WebGL test #31]
++  [WebGL test #21]
+     expected: FAIL
+ 
+   [WebGL test #34]
+@@ -61,6 +73,3 @@
+ 
+   [WebGL test #59]
+     expected: FAIL
+-
+-  [WebGL test #9]
+-    expected: FAIL
+diff --git a/tests/wpt/webgl/meta/conformance2/extensions/ext-render-snorm.html.ini b/tests/wpt/webgl/meta/conformance2/extensions/ext-render-snorm.html.ini
+deleted file mode 100644
+index 9513f89794f..00000000000
+--- a/tests/wpt/webgl/meta/conformance2/extensions/ext-render-snorm.html.ini
++++ /dev/null
+@@ -1,6 +0,0 @@
+-[ext-render-snorm.html]
+-  [WebGL test #12]
+-    expected: FAIL
+-
+-  [WebGL test #9]
+-    expected: FAIL
+diff --git a/tests/wpt/webgl/meta/conformance2/extensions/webgl-render-shared-exponent.html.ini b/tests/wpt/webgl/meta/conformance2/extensions/webgl-render-shared-exponent.html.ini
+deleted file mode 100644
+index 69f60418141..00000000000
+--- a/tests/wpt/webgl/meta/conformance2/extensions/webgl-render-shared-exponent.html.ini
++++ /dev/null
+@@ -1,3 +0,0 @@
+-[webgl-render-shared-exponent.html]
+-  [WebGL test #3]
+-    expected: FAIL
+diff --git a/tests/wpt/webgl/meta/conformance2/misc/blend-integer.html.ini b/tests/wpt/webgl/meta/conformance2/misc/blend-integer.html.ini
+index 55457533ac3..fb715b1449e 100644
+--- a/tests/wpt/webgl/meta/conformance2/misc/blend-integer.html.ini
++++ b/tests/wpt/webgl/meta/conformance2/misc/blend-integer.html.ini
+@@ -14,12 +14,6 @@
+   [WebGL test #14]
+     expected: FAIL
+ 
+-  [WebGL test #15]
+-    expected: FAIL
+-
+-  [WebGL test #17]
+-    expected: FAIL
+-
+   [WebGL test #18]
+     expected: FAIL
+ 
+@@ -38,12 +32,6 @@
+   [WebGL test #22]
+     expected: FAIL
+ 
+-  [WebGL test #23]
+-    expected: FAIL
+-
+-  [WebGL test #25]
+-    expected: FAIL
+-
+   [WebGL test #26]
+     expected: FAIL
+ 
+@@ -62,9 +50,6 @@
+   [WebGL test #30]
+     expected: FAIL
+ 
+-  [WebGL test #31]
+-    expected: FAIL
+-
+   [WebGL test #4]
+     expected: FAIL
+ 
+@@ -73,9 +58,3 @@
+ 
+   [WebGL test #6]
+     expected: FAIL
+-
+-  [WebGL test #7]
+-    expected: FAIL
+-
+-  [WebGL test #9]
+-    expected: FAIL
+diff --git a/tests/wpt/webgl/meta/conformance2/reading/read-pixels-from-fbo-test.html.ini b/tests/wpt/webgl/meta/conformance2/reading/read-pixels-from-fbo-test.html.ini
+index 6baa9cfe37d..a75e7513229 100644
+--- a/tests/wpt/webgl/meta/conformance2/reading/read-pixels-from-fbo-test.html.ini
++++ b/tests/wpt/webgl/meta/conformance2/reading/read-pixels-from-fbo-test.html.ini
+@@ -1,12 +1,6 @@
+ [read-pixels-from-fbo-test.html]
+-  [WebGL test #41]
++  [WebGL test #111]
+     expected: FAIL
+ 
+-  [WebGL test #43]
+-    expected: FAIL
+-
+-  [WebGL test #85]
+-    expected: FAIL
+-
+-  [WebGL test #86]
++  [WebGL test #113]
+     expected: FAIL
+diff --git a/tests/wpt/webgl/meta/conformance2/rendering/clearbuffer-sub-source.html.ini b/tests/wpt/webgl/meta/conformance2/rendering/clearbuffer-sub-source.html.ini
+index 02f68e163d6..909dc1bbbd4 100644
+--- a/tests/wpt/webgl/meta/conformance2/rendering/clearbuffer-sub-source.html.ini
++++ b/tests/wpt/webgl/meta/conformance2/rendering/clearbuffer-sub-source.html.ini
+@@ -2,35 +2,5 @@
+   [WebGL test #11]
+     expected: FAIL
+ 
+-  [WebGL test #12]
+-    expected: FAIL
+-
+-  [WebGL test #13]
+-    expected: FAIL
+-
+-  [WebGL test #14]
+-    expected: FAIL
+-
+-  [WebGL test #15]
+-    expected: FAIL
+-
+-  [WebGL test #16]
+-    expected: FAIL
+-
+   [WebGL test #3]
+     expected: FAIL
+-
+-  [WebGL test #4]
+-    expected: FAIL
+-
+-  [WebGL test #5]
+-    expected: FAIL
+-
+-  [WebGL test #6]
+-    expected: FAIL
+-
+-  [WebGL test #7]
+-    expected: FAIL
+-
+-  [WebGL test #8]
+-    expected: FAIL
+diff --git a/tests/wpt/webgl/meta/conformance2/rendering/depth-stencil-feedback-loop.html.ini b/tests/wpt/webgl/meta/conformance2/rendering/depth-stencil-feedback-loop.html.ini
+index dc4f94ab7e2..432960381d2 100644
+--- a/tests/wpt/webgl/meta/conformance2/rendering/depth-stencil-feedback-loop.html.ini
++++ b/tests/wpt/webgl/meta/conformance2/rendering/depth-stencil-feedback-loop.html.ini
+@@ -1,3 +1,18 @@
+ [depth-stencil-feedback-loop.html]
+   [WebGL test #3]
+     expected: FAIL
++
++  [WebGL test #4]
++    expected: FAIL
++
++  [WebGL test #5]
++    expected: FAIL
++
++  [WebGL test #6]
++    expected: FAIL
++
++  [WebGL test #7]
++    expected: FAIL
++
++  [WebGL test #8]
++    expected: FAIL
+diff --git a/tests/wpt/webgl/meta/conformance2/rendering/draw-buffers-dirty-state-bug.html.ini b/tests/wpt/webgl/meta/conformance2/rendering/draw-buffers-dirty-state-bug.html.ini
+deleted file mode 100644
+index 9d07f5ce2cd..00000000000
+--- a/tests/wpt/webgl/meta/conformance2/rendering/draw-buffers-dirty-state-bug.html.ini
++++ /dev/null
+@@ -1,3 +0,0 @@
+-[draw-buffers-dirty-state-bug.html]
+-  [WebGL test #4]
+-    expected: FAIL
+diff --git a/tests/wpt/webgl/meta/conformance2/rendering/framebuffer-render-to-layer.html.ini b/tests/wpt/webgl/meta/conformance2/rendering/framebuffer-render-to-layer.html.ini
+index 3c3e0549142..7a2ee288305 100644
+--- a/tests/wpt/webgl/meta/conformance2/rendering/framebuffer-render-to-layer.html.ini
++++ b/tests/wpt/webgl/meta/conformance2/rendering/framebuffer-render-to-layer.html.ini
+@@ -1,61 +1,4 @@
+ [framebuffer-render-to-layer.html]
+-  [WebGL test #190]
+-    expected: FAIL
+-
+-  [WebGL test #192]
+-    expected: FAIL
+-
+-  [WebGL test #194]
+-    expected: FAIL
+-
+-  [WebGL test #195]
+-    expected: FAIL
+-
+-  [WebGL test #197]
+-    expected: FAIL
+-
+-  [WebGL test #199]
+-    expected: FAIL
+-
+-  [WebGL test #206]
+-    expected: FAIL
+-
+-  [WebGL test #213]
+-    expected: FAIL
+-
+-  [WebGL test #361]
+-    expected: FAIL
+-
+-  [WebGL test #368]
+-    expected: FAIL
+-
+-  [WebGL test #385]
+-    expected: FAIL
+-
+-  [WebGL test #387]
+-    expected: FAIL
+-
+-  [WebGL test #389]
+-    expected: FAIL
+-
+-  [WebGL test #391]
+-    expected: FAIL
+-
+-  [WebGL test #393]
+-    expected: FAIL
+-
+-  [WebGL test #395]
+-    expected: FAIL
+-
+-  [WebGL test #397]
+-    expected: FAIL
+-
+-  [WebGL test #399]
+-    expected: FAIL
+-
+-  [WebGL test #401]
+-    expected: FAIL
+-
+   [WebGL test #403]
+     expected: FAIL
+ 
+@@ -71,15 +14,6 @@
+   [WebGL test #411]
+     expected: FAIL
+ 
+-  [WebGL test #412]
+-    expected: FAIL
+-
+-  [WebGL test #414]
+-    expected: FAIL
+-
+-  [WebGL test #416]
+-    expected: FAIL
+-
+   [WebGL test #417]
+     expected: FAIL
+ 
+@@ -89,431 +23,80 @@
+   [WebGL test #421]
+     expected: FAIL
+ 
+-  [WebGL test #422]
+-    expected: FAIL
+-
+-  [WebGL test #424]
+-    expected: FAIL
+-
+-  [WebGL test #426]
+-    expected: FAIL
+-
+-  [WebGL test #427]
+-    expected: FAIL
+-
+-  [WebGL test #429]
+-    expected: FAIL
+-
+-  [WebGL test #431]
+-    expected: FAIL
+-
+-  [WebGL test #432]
+-    expected: FAIL
+-
+-  [WebGL test #434]
+-    expected: FAIL
+-
+-  [WebGL test #436]
+-    expected: FAIL
+-
+-  [WebGL test #437]
+-    expected: FAIL
+-
+-  [WebGL test #439]
+-    expected: FAIL
+-
+-  [WebGL test #441]
+-    expected: FAIL
+-
+-  [WebGL test #442]
+-    expected: FAIL
+-
+-  [WebGL test #444]
+-    expected: FAIL
+-
+-  [WebGL test #446]
+-    expected: FAIL
+-
+-  [WebGL test #447]
+-    expected: FAIL
+-
+-  [WebGL test #449]
+-    expected: FAIL
+-
+-  [WebGL test #451]
+-    expected: FAIL
+-
+-  [WebGL test #453]
+-    expected: FAIL
+-
+-  [WebGL test #455]
+-    expected: FAIL
+-
+-  [WebGL test #457]
+-    expected: FAIL
+-
+-  [WebGL test #458]
+-    expected: FAIL
+-
+-  [WebGL test #460]
+-    expected: FAIL
+-
+-  [WebGL test #462]
+-    expected: FAIL
+-
+-  [WebGL test #463]
+-    expected: FAIL
+-
+-  [WebGL test #465]
+-    expected: FAIL
+-
+-  [WebGL test #467]
+-    expected: FAIL
+-
+-  [WebGL test #468]
+-    expected: FAIL
+-
+-  [WebGL test #470]
+-    expected: FAIL
+-
+-  [WebGL test #472]
+-    expected: FAIL
+-
+-  [WebGL test #473]
+-    expected: FAIL
+-
+-  [WebGL test #475]
+-    expected: FAIL
+-
+-  [WebGL test #477]
+-    expected: FAIL
+-
+-  [WebGL test #478]
+-    expected: FAIL
+-
+-  [WebGL test #480]
+-    expected: FAIL
+-
+-  [WebGL test #482]
+-    expected: FAIL
+-
+-  [WebGL test #483]
+-    expected: FAIL
+-
+-  [WebGL test #485]
+-    expected: FAIL
+-
+-  [WebGL test #487]
+-    expected: FAIL
+-
+-  [WebGL test #488]
+-    expected: FAIL
+-
+-  [WebGL test #490]
+-    expected: FAIL
+-
+-  [WebGL test #492]
+-    expected: FAIL
+-
+-  [WebGL test #493]
+-    expected: FAIL
+-
+-  [WebGL test #495]
+-    expected: FAIL
+-
+-  [WebGL test #497]
+-    expected: FAIL
+-
+-  [WebGL test #499]
+-    expected: FAIL
+-
+-  [WebGL test #500]
+-    expected: FAIL
+-
+-  [WebGL test #501]
+-    expected: FAIL
+-
+-  [WebGL test #502]
+-    expected: FAIL
+-
+-  [WebGL test #503]
+-    expected: FAIL
+-
+-  [WebGL test #504]
+-    expected: FAIL
+-
+-  [WebGL test #505]
+-    expected: FAIL
+-
+-  [WebGL test #506]
+-    expected: FAIL
+-
+-  [WebGL test #507]
+-    expected: FAIL
+-
+-  [WebGL test #508]
+-    expected: FAIL
+-
+-  [WebGL test #509]
+-    expected: FAIL
+-
+-  [WebGL test #510]
+-    expected: FAIL
+-
+-  [WebGL test #511]
+-    expected: FAIL
+-
+-  [WebGL test #512]
+-    expected: FAIL
+-
+-  [WebGL test #513]
+-    expected: FAIL
+-
+-  [WebGL test #514]
+-    expected: FAIL
+-
+-  [WebGL test #515]
+-    expected: FAIL
+-
+-  [WebGL test #516]
+-    expected: FAIL
+-
+-  [WebGL test #518]
+-    expected: FAIL
+-
+-  [WebGL test #520]
+-    expected: FAIL
+-
+-  [WebGL test #522]
+-    expected: FAIL
+-
+-  [WebGL test #523]
+-    expected: FAIL
+-
+-  [WebGL test #525]
+-    expected: FAIL
+-
+-  [WebGL test #527]
+-    expected: FAIL
+-
+-  [WebGL test #528]
+-    expected: FAIL
+-
+-  [WebGL test #530]
+-    expected: FAIL
+-
+-  [WebGL test #532]
+-    expected: FAIL
+-
+-  [WebGL test #533]
+-    expected: FAIL
+-
+-  [WebGL test #535]
+-    expected: FAIL
+-
+-  [WebGL test #537]
+-    expected: FAIL
+-
+-  [WebGL test #538]
+-    expected: FAIL
+-
+-  [WebGL test #540]
+-    expected: FAIL
+-
+-  [WebGL test #542]
+-    expected: FAIL
+-
+-  [WebGL test #543]
+-    expected: FAIL
+-
+-  [WebGL test #545]
+-    expected: FAIL
+-
+-  [WebGL test #547]
+-    expected: FAIL
+-
+-  [WebGL test #548]
+-    expected: FAIL
+-
+-  [WebGL test #550]
+-    expected: FAIL
+-
+-  [WebGL test #552]
+-    expected: FAIL
+-
+-  [WebGL test #553]
+-    expected: FAIL
+-
+-  [WebGL test #555]
+-    expected: FAIL
+-
+-  [WebGL test #557]
+-    expected: FAIL
+-
+-  [WebGL test #558]
+-    expected: FAIL
+-
+-  [WebGL test #560]
+-    expected: FAIL
+-
+-  [WebGL test #562]
+-    expected: FAIL
+-
+-  [WebGL test #563]
+-    expected: FAIL
+-
+-  [WebGL test #565]
+-    expected: FAIL
+-
+-  [WebGL test #567]
+-    expected: FAIL
+-
+-  [WebGL test #569]
+-    expected: FAIL
+-
+-  [WebGL test #571]
+-    expected: FAIL
+-
+-  [WebGL test #573]
+-    expected: FAIL
+-
+-  [WebGL test #574]
+-    expected: FAIL
+-
+-  [WebGL test #576]
+-    expected: FAIL
+-
+-  [WebGL test #578]
+-    expected: FAIL
+-
+-  [WebGL test #579]
+-    expected: FAIL
+-
+-  [WebGL test #581]
+-    expected: FAIL
+-
+-  [WebGL test #583]
+-    expected: FAIL
+-
+-  [WebGL test #584]
+-    expected: FAIL
+-
+-  [WebGL test #586]
+-    expected: FAIL
+-
+-  [WebGL test #588]
+-    expected: FAIL
+-
+-  [WebGL test #589]
+-    expected: FAIL
+-
+-  [WebGL test #591]
+-    expected: FAIL
+-
+-  [WebGL test #593]
+-    expected: FAIL
+-
+-  [WebGL test #594]
+-    expected: FAIL
+-
+-  [WebGL test #596]
+-    expected: FAIL
+-
+-  [WebGL test #598]
+-    expected: FAIL
+-
+-  [WebGL test #599]
+-    expected: FAIL
+-
+-  [WebGL test #601]
+-    expected: FAIL
+-
+-  [WebGL test #603]
+-    expected: FAIL
+-
+-  [WebGL test #604]
+-    expected: FAIL
+-
+-  [WebGL test #606]
+-    expected: FAIL
+-
+-  [WebGL test #608]
+-    expected: FAIL
+-
+-  [WebGL test #609]
++  [WebGL test #224]
+     expected: FAIL
+ 
+-  [WebGL test #611]
++  [WebGL test #231]
+     expected: FAIL
+ 
+-  [WebGL test #613]
++  [WebGL test #379]
+     expected: FAIL
+ 
+-  [WebGL test #614]
++  [WebGL test #386]
+     expected: FAIL
+ 
+-  [WebGL test #616]
++  [WebGL test #413]
+     expected: FAIL
+ 
+-  [WebGL test #618]
++  [WebGL test #415]
+     expected: FAIL
+ 
+-  [WebGL test #620]
++  [WebGL test #423]
+     expected: FAIL
+ 
+-  [WebGL test #621]
++  [WebGL test #680]
+     expected: FAIL
+ 
+-  [WebGL test #622]
++  [WebGL test #682]
+     expected: FAIL
+ 
+-  [WebGL test #623]
++  [WebGL test #684]
+     expected: FAIL
+ 
+-  [WebGL test #624]
++  [WebGL test #686]
+     expected: FAIL
+ 
+-  [WebGL test #625]
++  [WebGL test #688]
+     expected: FAIL
+ 
+-  [WebGL test #626]
++  [WebGL test #690]
+     expected: FAIL
+ 
+-  [WebGL test #627]
++  [WebGL test #692]
+     expected: FAIL
+ 
+-  [WebGL test #628]
++  [WebGL test #694]
+     expected: FAIL
+ 
+-  [WebGL test #629]
++  [WebGL test #696]
+     expected: FAIL
+ 
+-  [WebGL test #630]
++  [WebGL test #981]
+     expected: FAIL
+ 
+-  [WebGL test #631]
++  [WebGL test #983]
+     expected: FAIL
+ 
+-  [WebGL test #632]
++  [WebGL test #985]
+     expected: FAIL
+ 
+-  [WebGL test #633]
++  [WebGL test #987]
+     expected: FAIL
+ 
+-  [WebGL test #634]
++  [WebGL test #989]
+     expected: FAIL
+ 
+-  [WebGL test #635]
++  [WebGL test #991]
+     expected: FAIL
+ 
+-  [WebGL test #636]
++  [WebGL test #993]
+     expected: FAIL
+ 
+-  [WebGL test #637]
++  [WebGL test #995]
+     expected: FAIL
+ 
+-  [WebGL test #638]
++  [WebGL test #997]
+     expected: FAIL
+ 
+-  [WebGL test #639]
++  [WebGL test #999]
+     expected: FAIL
+diff --git a/tests/wpt/webgl/meta/conformance2/rendering/fs-color-type-mismatch-color-buffer-type.html.ini b/tests/wpt/webgl/meta/conformance2/rendering/fs-color-type-mismatch-color-buffer-type.html.ini
+index b5acdb04fc7..30187b3e1a1 100644
+--- a/tests/wpt/webgl/meta/conformance2/rendering/fs-color-type-mismatch-color-buffer-type.html.ini
++++ b/tests/wpt/webgl/meta/conformance2/rendering/fs-color-type-mismatch-color-buffer-type.html.ini
+@@ -5,21 +5,12 @@
+   [WebGL test #13]
+     expected: FAIL
+ 
+-  [WebGL test #2]
+-    expected: FAIL
+-
+   [WebGL test #3]
+     expected: FAIL
+ 
+-  [WebGL test #4]
+-    expected: FAIL
+-
+   [WebGL test #5]
+     expected: FAIL
+ 
+-  [WebGL test #6]
+-    expected: FAIL
+-
+   [WebGL test #7]
+     expected: FAIL
+ 
+diff --git a/tests/wpt/webgl/meta/conformance2/rendering/vertex-id.html.ini b/tests/wpt/webgl/meta/conformance2/rendering/vertex-id.html.ini
+index b47abc312cb..b5502ebe2d0 100644
+--- a/tests/wpt/webgl/meta/conformance2/rendering/vertex-id.html.ini
++++ b/tests/wpt/webgl/meta/conformance2/rendering/vertex-id.html.ini
+@@ -2,45 +2,24 @@
+   [WebGL test #10]
+     expected: FAIL
+ 
+-  [WebGL test #11]
+-    expected: FAIL
+-
+   [WebGL test #12]
+     expected: FAIL
+ 
+-  [WebGL test #13]
+-    expected: FAIL
+-
+   [WebGL test #14]
+     expected: FAIL
+ 
+-  [WebGL test #15]
+-    expected: FAIL
+-
+   [WebGL test #16]
+     expected: FAIL
+ 
+-  [WebGL test #17]
+-    expected: FAIL
+-
+   [WebGL test #18]
+     expected: FAIL
+ 
+-  [WebGL test #19]
+-    expected: FAIL
+-
+   [WebGL test #20]
+     expected: FAIL
+ 
+-  [WebGL test #21]
+-    expected: FAIL
+-
+   [WebGL test #22]
+     expected: FAIL
+ 
+-  [WebGL test #23]
+-    expected: FAIL
+-
+   [WebGL test #24]
+     expected: FAIL
+ 
+@@ -53,99 +32,51 @@
+   [WebGL test #27]
+     expected: FAIL
+ 
+-  [WebGL test #28]
+-    expected: FAIL
+-
+   [WebGL test #29]
+     expected: FAIL
+ 
+-  [WebGL test #3]
+-    expected: FAIL
+-
+-  [WebGL test #30]
+-    expected: FAIL
+-
+   [WebGL test #31]
+     expected: FAIL
+ 
+-  [WebGL test #32]
+-    expected: FAIL
+-
+   [WebGL test #33]
+     expected: FAIL
+ 
+-  [WebGL test #34]
+-    expected: FAIL
+-
+   [WebGL test #35]
+     expected: FAIL
+ 
+-  [WebGL test #36]
+-    expected: FAIL
+-
+   [WebGL test #37]
+     expected: FAIL
+ 
+-  [WebGL test #38]
+-    expected: FAIL
+-
+   [WebGL test #39]
+     expected: FAIL
+ 
+   [WebGL test #4]
+     expected: FAIL
+ 
+-  [WebGL test #40]
+-    expected: FAIL
+-
+   [WebGL test #41]
+     expected: FAIL
+ 
+-  [WebGL test #42]
+-    expected: FAIL
+-
+   [WebGL test #43]
+     expected: FAIL
+ 
+-  [WebGL test #44]
+-    expected: FAIL
+-
+   [WebGL test #45]
+     expected: FAIL
+ 
+-  [WebGL test #46]
+-    expected: FAIL
+-
+   [WebGL test #47]
+     expected: FAIL
+ 
+-  [WebGL test #48]
+-    expected: FAIL
+-
+   [WebGL test #49]
+     expected: FAIL
+ 
+-  [WebGL test #50]
+-    expected: FAIL
+-
+   [WebGL test #51]
+     expected: FAIL
+ 
+-  [WebGL test #52]
+-    expected: FAIL
+-
+   [WebGL test #53]
+     expected: FAIL
+ 
+-  [WebGL test #54]
+-    expected: FAIL
+-
+   [WebGL test #55]
+     expected: FAIL
+ 
+-  [WebGL test #56]
+-    expected: FAIL
+-
+   [WebGL test #58]
+     expected: FAIL
+ 
+@@ -170,11 +101,5 @@
+   [WebGL test #64]
+     expected: FAIL
+ 
+-  [WebGL test #7]
+-    expected: FAIL
+-
+   [WebGL test #8]
+     expected: FAIL
+-
+-  [WebGL test #9]
+-    expected: FAIL
+diff --git a/tests/wpt/webgl/meta/conformance2/textures/misc/copy-texture-cube-map-AMD-bug.html.ini b/tests/wpt/webgl/meta/conformance2/textures/misc/copy-texture-cube-map-AMD-bug.html.ini
+deleted file mode 100644
+index fabeaa7c4ce..00000000000
+--- a/tests/wpt/webgl/meta/conformance2/textures/misc/copy-texture-cube-map-AMD-bug.html.ini
++++ /dev/null
+@@ -1,114 +0,0 @@
+-[copy-texture-cube-map-AMD-bug.html]
+-  [WebGL test #10]
+-    expected: FAIL
+-
+-  [WebGL test #11]
+-    expected: FAIL
+-
+-  [WebGL test #12]
+-    expected: FAIL
+-
+-  [WebGL test #13]
+-    expected: FAIL
+-
+-  [WebGL test #14]
+-    expected: FAIL
+-
+-  [WebGL test #15]
+-    expected: FAIL
+-
+-  [WebGL test #17]
+-    expected: FAIL
+-
+-  [WebGL test #18]
+-    expected: FAIL
+-
+-  [WebGL test #19]
+-    expected: FAIL
+-
+-  [WebGL test #20]
+-    expected: FAIL
+-
+-  [WebGL test #21]
+-    expected: FAIL
+-
+-  [WebGL test #22]
+-    expected: FAIL
+-
+-  [WebGL test #23]
+-    expected: FAIL
+-
+-  [WebGL test #24]
+-    expected: FAIL
+-
+-  [WebGL test #25]
+-    expected: FAIL
+-
+-  [WebGL test #26]
+-    expected: FAIL
+-
+-  [WebGL test #27]
+-    expected: FAIL
+-
+-  [WebGL test #28]
+-    expected: FAIL
+-
+-  [WebGL test #29]
+-    expected: FAIL
+-
+-  [WebGL test #3]
+-    expected: FAIL
+-
+-  [WebGL test #31]
+-    expected: FAIL
+-
+-  [WebGL test #32]
+-    expected: FAIL
+-
+-  [WebGL test #33]
+-    expected: FAIL
+-
+-  [WebGL test #34]
+-    expected: FAIL
+-
+-  [WebGL test #35]
+-    expected: FAIL
+-
+-  [WebGL test #36]
+-    expected: FAIL
+-
+-  [WebGL test #37]
+-    expected: FAIL
+-
+-  [WebGL test #38]
+-    expected: FAIL
+-
+-  [WebGL test #39]
+-    expected: FAIL
+-
+-  [WebGL test #4]
+-    expected: FAIL
+-
+-  [WebGL test #40]
+-    expected: FAIL
+-
+-  [WebGL test #41]
+-    expected: FAIL
+-
+-  [WebGL test #42]
+-    expected: FAIL
+-
+-  [WebGL test #5]
+-    expected: FAIL
+-
+-  [WebGL test #6]
+-    expected: FAIL
+-
+-  [WebGL test #7]
+-    expected: FAIL
+-
+-  [WebGL test #8]
+-    expected: FAIL
+-
+-  [WebGL test #9]
+-    expected: FAIL
+diff --git a/tests/wpt/webgl/meta/conformance2/textures/misc/copy-texture-image-same-texture.html.ini b/tests/wpt/webgl/meta/conformance2/textures/misc/copy-texture-image-same-texture.html.ini
+index ba0473bdbac..e5220c01564 100644
+--- a/tests/wpt/webgl/meta/conformance2/textures/misc/copy-texture-image-same-texture.html.ini
++++ b/tests/wpt/webgl/meta/conformance2/textures/misc/copy-texture-image-same-texture.html.ini
+@@ -1,18 +1,12 @@
+ [copy-texture-image-same-texture.html]
+-  [WebGL test #11]
+-    expected: FAIL
+-
+   [WebGL test #16]
+     expected: FAIL
+ 
+   [WebGL test #18]
+     expected: FAIL
+ 
+-  [WebGL test #2]
+-    expected: FAIL
+-
+   [WebGL test #3]
+     expected: FAIL
+ 
+-  [WebGL test #8]
++  [WebGL test #5]
+     expected: FAIL
+diff --git a/tests/wpt/webgl/meta/conformance2/textures/misc/copy-texture-image.html.ini b/tests/wpt/webgl/meta/conformance2/textures/misc/copy-texture-image.html.ini
+deleted file mode 100644
+index d6505be2f14..00000000000
+--- a/tests/wpt/webgl/meta/conformance2/textures/misc/copy-texture-image.html.ini
++++ /dev/null
+@@ -1,180 +0,0 @@
+-[copy-texture-image.html]
+-  [WebGL test #22]
+-    expected: FAIL
+-
+-  [WebGL test #24]
+-    expected: FAIL
+-
+-  [WebGL test #26]
+-    expected: FAIL
+-
+-  [WebGL test #28]
+-    expected: FAIL
+-
+-  [WebGL test #30]
+-    expected: FAIL
+-
+-  [WebGL test #32]
+-    expected: FAIL
+-
+-  [WebGL test #34]
+-    expected: FAIL
+-
+-  [WebGL test #36]
+-    expected: FAIL
+-
+-  [WebGL test #46]
+-    expected: FAIL
+-
+-  [WebGL test #48]
+-    expected: FAIL
+-
+-  [WebGL test #49]
+-    expected: FAIL
+-
+-  [WebGL test #50]
+-    expected: FAIL
+-
+-  [WebGL test #51]
+-    expected: FAIL
+-
+-  [WebGL test #52]
+-    expected: FAIL
+-
+-  [WebGL test #53]
+-    expected: FAIL
+-
+-  [WebGL test #54]
+-    expected: FAIL
+-
+-  [WebGL test #55]
+-    expected: FAIL
+-
+-  [WebGL test #56]
+-    expected: FAIL
+-
+-  [WebGL test #57]
+-    expected: FAIL
+-
+-  [WebGL test #58]
+-    expected: FAIL
+-
+-  [WebGL test #59]
+-    expected: FAIL
+-
+-  [WebGL test #60]
+-    expected: FAIL
+-
+-  [WebGL test #61]
+-    expected: FAIL
+-
+-  [WebGL test #62]
+-    expected: FAIL
+-
+-  [WebGL test #63]
+-    expected: FAIL
+-
+-  [WebGL test #64]
+-    expected: FAIL
+-
+-  [WebGL test #65]
+-    expected: FAIL
+-
+-  [WebGL test #66]
+-    expected: FAIL
+-
+-  [WebGL test #67]
+-    expected: FAIL
+-
+-  [WebGL test #68]
+-    expected: FAIL
+-
+-  [WebGL test #69]
+-    expected: FAIL
+-
+-  [WebGL test #70]
+-    expected: FAIL
+-
+-  [WebGL test #71]
+-    expected: FAIL
+-
+-  [WebGL test #72]
+-    expected: FAIL
+-
+-  [WebGL test #73]
+-    expected: FAIL
+-
+-  [WebGL test #74]
+-    expected: FAIL
+-
+-  [WebGL test #75]
+-    expected: FAIL
+-
+-  [WebGL test #76]
+-    expected: FAIL
+-
+-  [WebGL test #77]
+-    expected: FAIL
+-
+-  [WebGL test #78]
+-    expected: FAIL
+-
+-  [WebGL test #79]
+-    expected: FAIL
+-
+-  [WebGL test #80]
+-    expected: FAIL
+-
+-  [WebGL test #81]
+-    expected: FAIL
+-
+-  [WebGL test #82]
+-    expected: FAIL
+-
+-  [WebGL test #83]
+-    expected: FAIL
+-
+-  [WebGL test #84]
+-    expected: FAIL
+-
+-  [WebGL test #85]
+-    expected: FAIL
+-
+-  [WebGL test #86]
+-    expected: FAIL
+-
+-  [WebGL test #87]
+-    expected: FAIL
+-
+-  [WebGL test #88]
+-    expected: FAIL
+-
+-  [WebGL test #89]
+-    expected: FAIL
+-
+-  [WebGL test #90]
+-    expected: FAIL
+-
+-  [WebGL test #91]
+-    expected: FAIL
+-
+-  [WebGL test #92]
+-    expected: FAIL
+-
+-  [WebGL test #93]
+-    expected: FAIL
+-
+-  [WebGL test #94]
+-    expected: FAIL
+-
+-  [WebGL test #95]
+-    expected: FAIL
+-
+-  [WebGL test #96]
+-    expected: FAIL
+-
+-  [WebGL test #97]
+-    expected: FAIL
+-
+-  [WebGL test #98]
+-    expected: FAIL
+diff --git a/tests/wpt/webgl/meta/conformance2/textures/misc/tex-input-validation.html.ini b/tests/wpt/webgl/meta/conformance2/textures/misc/tex-input-validation.html.ini
+index c5762f65df8..ec824fe97a4 100644
+--- a/tests/wpt/webgl/meta/conformance2/textures/misc/tex-input-validation.html.ini
++++ b/tests/wpt/webgl/meta/conformance2/textures/misc/tex-input-validation.html.ini
+@@ -3,9 +3,6 @@
+   [WebGL test #24]
+     expected: FAIL
+ 
+-  [WebGL test #41]
+-    expected: FAIL
+-
+   [WebGL test #52]
+     expected: FAIL
+ 

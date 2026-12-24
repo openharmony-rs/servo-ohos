@@ -1,0 +1,481 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Maxim Gorin <code@mxmgorin.dev>
+Date: Fri, 4 Dec 2026 19:34:19 +0000
+Subject: [PATCH] backport: webgl: Convert DOM sources by format instead of
+ internal format (#50490)
+
+This makes texImage2D and texImage3D convert DOM sources based on the
+upload format and type instead of the texture's internal format. It also
+adds support for conversions to RED, RG, and integer formats with
+UNSIGNED_BYTE.
+
+Testing: More conformance tests now pass.
+Part of #42368
+
+Signed-off-by: Maxim Gorin <code@mxmgorin.dev>
+
+Fork note: upstream f4baaccb23e, which landed on upstream main after the
+0.8.0 release branch diverged from it (not in 0.8.0 or 0.9.0). Taken with
+the backports of #50581, #50590 and #50654 that follow it: the backport
+of #50241 earlier in this series lets texSubImage2D pass DOM sources with
+RED, RG, integer, DEPTH_COMPONENT and DEPTH_STENCIL formats on to the
+WebGL thread, which had no conversion for them and panicked there
+(unreachable!); on the base they failed with INVALID_ENUM. This patch
+converts by upload format and adds the UNSIGNED_BYTE conversions for RED,
+RG and the integer formats. The code is upstream's. Upstream deletes the
+expectation files of 20 tex-2d tests in conformance2/textures/image,
+which pass there; here they get `expected: ERROR`: the tests no longer
+crash, but stop with a TypeError at their first texSubImage2D call with a
+width, a height and a TexImageSource, an overload that #50280 adds and
+that is not on this branch (tex-2d-rgba8-rgba-unsigned_byte.html already
+expects that error).
+Drop this patch at the first sync onto a release that contains #50490.
+
+Validation: release build with the QuickJS engine; a page that uploads ImageData with texSubImage2D, one servoshell per case, over 76 format/type cases: at the tip of this series none of the 18 cases that panicked the WebGL thread before the backports of #50490, #50581, #50590 and #50654 panics (R8, RG8, R8UI, RG8UI and RGBA8UI read back the uploaded values, the others are rejected or not renderable), and 20 texImage2D/texSubImage2D cases that panicked on the base no longer do; the other 4 base panics, with UNSIGNED_INT_*_REV types, are fixed by the backport of #50712 later in this series, so no case panics at the tip. The 20 tex-2d tests end with ERROR instead of CRASH and every subtest they run passes; the series' WPT run is described in its first patch.
+AI-assisted: Yes (agent session; backported by the agent, which replaced the deleted expectation files)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ components/webgl/webgl_thread.rs              | 72 ++++++++++---------
+ .../tex-2d-r11f_g11f_b10f-rgb-float.html.ini  |  4 +-
+ ...-2d-r11f_g11f_b10f-rgb-half_float.html.ini |  4 +-
+ .../tex-2d-r8-red-unsigned_byte.html.ini      |  4 +-
+ ...2d-r8ui-red_integer-unsigned_byte.html.ini |  4 +-
+ .../tex-2d-rg8-rg-unsigned_byte.html.ini      |  4 +-
+ ...2d-rg8ui-rg_integer-unsigned_byte.html.ini |  4 +-
+ .../image/tex-2d-rgb16f-rgb-float.html.ini    |  4 +-
+ .../tex-2d-rgb565-rgb-unsigned_byte.html.ini  |  4 +-
+ ...d-rgb565-rgb-unsigned_short_5_6_5.html.ini |  4 +-
+ ...tex-2d-rgb5_a1-rgba-unsigned_byte.html.ini |  4 +-
+ ...b5_a1-rgba-unsigned_short_5_5_5_1.html.ini |  4 +-
+ ...-rgb8ui-rgb_integer-unsigned_byte.html.ini |  4 +-
+ .../image/tex-2d-rgb9_e5-rgb-float.html.ini   |  4 +-
+ .../tex-2d-rgb9_e5-rgb-half_float.html.ini    |  4 +-
+ .../image/tex-2d-rgba16f-rgba-float.html.ini  |  4 +-
+ .../tex-2d-rgba4-rgba-unsigned_byte.html.ini  |  4 +-
+ ...rgba4-rgba-unsigned_short_4_4_4_4.html.ini |  4 +-
+ ...gba8ui-rgba_integer-unsigned_byte.html.ini |  4 +-
+ .../tex-2d-srgb8-rgb-unsigned_byte.html.ini   |  4 +-
+ ...d-srgb8_alpha8-rgba-unsigned_byte.html.ini |  4 +-
+ 21 files changed, 58 insertions(+), 94 deletions(-)
+
+diff --git a/components/webgl/webgl_thread.rs b/components/webgl/webgl_thread.rs
+index 3e10215b461..7d6b5f3f8a0 100644
+--- a/components/webgl/webgl_thread.rs
++++ b/components/webgl/webgl_thread.rs
+@@ -1691,7 +1691,7 @@ impl WebGLImpl {
+                 ref data,
+             } => {
+                 let pixels = prepare_pixels(
+-                    internal_format,
++                    format,
+                     data_type,
+                     size,
+                     unpacking_alignment,
+@@ -1732,7 +1732,7 @@ impl WebGLImpl {
+                 ref data,
+             } => {
+                 let pixels = prepare_pixels(
+-                    internal_format,
++                    format,
+                     data_type,
+                     size,
+                     unpacking_alignment,
+@@ -2970,7 +2970,7 @@ fn map_dot_separated<F: Fn(&str, &mut String)>(s: &str, f: F) -> String {
+ 
+ #[expect(clippy::too_many_arguments)]
+ fn prepare_pixels(
+-    internal_format: TexFormat,
++    format: TexFormat,
+     data_type: TexDataType,
+     size: Size2D<u32>,
+     unpacking_alignment: u32,
+@@ -2988,7 +2988,7 @@ fn prepare_pixels(
+                 }
+                 premultiply_inplace(TexFormat::RGBA, TexDataType::UnsignedByte, pixels.to_mut());
+             } else {
+-                premultiply_inplace(internal_format, data_type, pixels.to_mut());
++                premultiply_inplace(format, data_type, pixels.to_mut());
+             }
+         },
+         Some(AlphaTreatment::Unmultiply) => {
+@@ -2999,19 +2999,14 @@ fn prepare_pixels(
+     }
+ 
+     if let Some(pixel_format) = pixel_format {
+-        pixels = image_to_tex_image_data(
+-            pixel_format,
+-            internal_format,
+-            data_type,
+-            pixels.into_owned(),
+-        )
+-        .into();
++        pixels =
++            image_to_tex_image_data(pixel_format, format, data_type, pixels.into_owned()).into();
+     }
+ 
+     if y_axis_treatment == YAxisTreatment::Flipped {
+         // FINISHME: Consider doing premultiply and flip in a single mutable Vec.
+         pixels = flip_pixels_y(
+-            internal_format,
++            format,
+             data_type,
+             size.width as usize,
+             size.height as usize,
+@@ -3043,9 +3038,9 @@ fn image_to_tex_image_data(
+ 
+     match (format, data_type) {
+         (TexFormat::RGBA, TexDataType::UnsignedByte) |
+-        (TexFormat::RGBA8, TexDataType::UnsignedByte) => pixels,
++        (TexFormat::RGBAInteger, TexDataType::UnsignedByte) => pixels,
+         (TexFormat::RGB, TexDataType::UnsignedByte) |
+-        (TexFormat::RGB8, TexDataType::UnsignedByte) => {
++        (TexFormat::RGBInteger, TexDataType::UnsignedByte) => {
+             for i in 0..pixel_count {
+                 let rgb = {
+                     let rgb = &pixels[i * 4..i * 4 + 3];
+@@ -3064,7 +3059,9 @@ fn image_to_tex_image_data(
+             pixels.truncate(pixel_count);
+             pixels
+         },
+-        (TexFormat::Luminance, TexDataType::UnsignedByte) => {
++        (TexFormat::Luminance, TexDataType::UnsignedByte) |
++        (TexFormat::Red, TexDataType::UnsignedByte) |
++        (TexFormat::RedInteger, TexDataType::UnsignedByte) => {
+             for i in 0..pixel_count {
+                 let p = pixels[i * 4];
+                 pixels[i] = p;
+@@ -3084,6 +3081,19 @@ fn image_to_tex_image_data(
+             pixels.truncate(pixel_count * 2);
+             pixels
+         },
++        (TexFormat::RG, TexDataType::UnsignedByte) |
++        (TexFormat::RGInteger, TexDataType::UnsignedByte) => {
++            for i in 0..pixel_count {
++                let (r, g) = {
++                    let rgba = &pixels[i * 4..i * 4 + 4];
++                    (rgba[0], rgba[1])
++                };
++                pixels[i * 2] = r;
++                pixels[i * 2 + 1] = g;
++            }
++            pixels.truncate(pixel_count * 2);
++            pixels
++        },
+         (TexFormat::RGBA, TexDataType::UnsignedShort4444) => {
+             for i in 0..pixel_count {
+                 let p = {
+@@ -3125,7 +3135,7 @@ fn image_to_tex_image_data(
+             pixels.truncate(pixel_count * 2);
+             pixels
+         },
+-        (TexFormat::RGBA, TexDataType::Float) | (TexFormat::RGBA32f, TexDataType::Float) => {
++        (TexFormat::RGBA, TexDataType::Float) => {
+             let mut rgbaf32 = Vec::<u8>::with_capacity(pixel_count * 16);
+             for rgba8 in pixels.chunks(4) {
+                 rgbaf32.write_f32::<NativeEndian>(rgba8[0] as f32).unwrap();
+@@ -3136,7 +3146,7 @@ fn image_to_tex_image_data(
+             rgbaf32
+         },
+ 
+-        (TexFormat::RGB, TexDataType::Float) | (TexFormat::RGB32f, TexDataType::Float) => {
++        (TexFormat::RGB, TexDataType::Float) => {
+             let mut rgbf32 = Vec::<u8>::with_capacity(pixel_count * 12);
+             for rgba8 in pixels.chunks(4) {
+                 rgbf32.write_f32::<NativeEndian>(rgba8[0] as f32).unwrap();
+@@ -3146,7 +3156,7 @@ fn image_to_tex_image_data(
+             rgbf32
+         },
+ 
+-        (TexFormat::Alpha, TexDataType::Float) | (TexFormat::Alpha32f, TexDataType::Float) => {
++        (TexFormat::Alpha, TexDataType::Float) => {
+             for rgba8 in pixels.chunks_mut(4) {
+                 let p = rgba8[3] as f32;
+                 NativeEndian::write_f32(rgba8, p);
+@@ -3154,8 +3164,7 @@ fn image_to_tex_image_data(
+             pixels
+         },
+ 
+-        (TexFormat::Luminance, TexDataType::Float) |
+-        (TexFormat::Luminance32f, TexDataType::Float) => {
++        (TexFormat::Luminance, TexDataType::Float) => {
+             for rgba8 in pixels.chunks_mut(4) {
+                 let p = rgba8[0] as f32;
+                 NativeEndian::write_f32(rgba8, p);
+@@ -3163,8 +3172,7 @@ fn image_to_tex_image_data(
+             pixels
+         },
+ 
+-        (TexFormat::LuminanceAlpha, TexDataType::Float) |
+-        (TexFormat::LuminanceAlpha32f, TexDataType::Float) => {
++        (TexFormat::LuminanceAlpha, TexDataType::Float) => {
+             let mut data = Vec::<u8>::with_capacity(pixel_count * 8);
+             for rgba8 in pixels.chunks(4) {
+                 data.write_f32::<NativeEndian>(rgba8[0] as f32).unwrap();
+@@ -3173,8 +3181,7 @@ fn image_to_tex_image_data(
+             data
+         },
+ 
+-        (TexFormat::RGBA, TexDataType::HalfFloat) |
+-        (TexFormat::RGBA16f, TexDataType::HalfFloat) => {
++        (TexFormat::RGBA, TexDataType::HalfFloat) => {
+             let mut rgbaf16 = Vec::<u8>::with_capacity(pixel_count * 8);
+             for rgba8 in pixels.chunks(4) {
+                 rgbaf16
+@@ -3193,7 +3200,7 @@ fn image_to_tex_image_data(
+             rgbaf16
+         },
+ 
+-        (TexFormat::RGB, TexDataType::HalfFloat) | (TexFormat::RGB16f, TexDataType::HalfFloat) => {
++        (TexFormat::RGB, TexDataType::HalfFloat) => {
+             let mut rgbf16 = Vec::<u8>::with_capacity(pixel_count * 6);
+             for rgba8 in pixels.chunks(4) {
+                 rgbf16
+@@ -3208,8 +3215,7 @@ fn image_to_tex_image_data(
+             }
+             rgbf16
+         },
+-        (TexFormat::Alpha, TexDataType::HalfFloat) |
+-        (TexFormat::Alpha16f, TexDataType::HalfFloat) => {
++        (TexFormat::Alpha, TexDataType::HalfFloat) => {
+             for i in 0..pixel_count {
+                 let p = f16::from_f32(pixels[i * 4 + 3] as f32).to_bits();
+                 NativeEndian::write_u16(&mut pixels[i * 2..i * 2 + 2], p);
+@@ -3217,8 +3223,7 @@ fn image_to_tex_image_data(
+             pixels.truncate(pixel_count * 2);
+             pixels
+         },
+-        (TexFormat::Luminance, TexDataType::HalfFloat) |
+-        (TexFormat::Luminance16f, TexDataType::HalfFloat) => {
++        (TexFormat::Luminance, TexDataType::HalfFloat) => {
+             for i in 0..pixel_count {
+                 let p = f16::from_f32(pixels[i * 4] as f32).to_bits();
+                 NativeEndian::write_u16(&mut pixels[i * 2..i * 2 + 2], p);
+@@ -3226,8 +3231,7 @@ fn image_to_tex_image_data(
+             pixels.truncate(pixel_count * 2);
+             pixels
+         },
+-        (TexFormat::LuminanceAlpha, TexDataType::HalfFloat) |
+-        (TexFormat::LuminanceAlpha16f, TexDataType::HalfFloat) => {
++        (TexFormat::LuminanceAlpha, TexDataType::HalfFloat) => {
+             for rgba8 in pixels.chunks_mut(4) {
+                 let lum = f16::from_f32(rgba8[0] as f32).to_bits();
+                 let a = f16::from_f32(rgba8[3] as f32).to_bits();
+@@ -3285,15 +3289,15 @@ fn premultiply_inplace(format: TexFormat, data_type: TexDataType, pixels: &mut [
+ 
+ /// Flips the pixels in the Vec on the Y axis.
+ fn flip_pixels_y(
+-    internal_format: TexFormat,
++    format: TexFormat,
+     data_type: TexDataType,
+     width: usize,
+     height: usize,
+     unpacking_alignment: usize,
+     pixels: Vec<u8>,
+ ) -> Vec<u8> {
+-    let cpp = (data_type.element_size() * internal_format.components() /
+-        data_type.components_per_element()) as usize;
++    let cpp = (data_type.element_size() * format.components() / data_type.components_per_element())
++        as usize;
+ 
+     let stride = (width * cpp + unpacking_alignment - 1) & !(unpacking_alignment - 1);
+ 
+diff --git a/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-r11f_g11f_b10f-rgb-float.html.ini b/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-r11f_g11f_b10f-rgb-float.html.ini
+index ecea205298e..bd7a9cb8005 100644
+--- a/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-r11f_g11f_b10f-rgb-float.html.ini
++++ b/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-r11f_g11f_b10f-rgb-float.html.ini
+@@ -1,4 +1,2 @@
+ [tex-2d-r11f_g11f_b10f-rgb-float.html]
+-  expected:
+-    if os == "linux": CRASH
+-    if os == "mac": CRASH
++  expected: ERROR
+diff --git a/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-r11f_g11f_b10f-rgb-half_float.html.ini b/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-r11f_g11f_b10f-rgb-half_float.html.ini
+index 22db41985ec..b4ecd865f68 100644
+--- a/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-r11f_g11f_b10f-rgb-half_float.html.ini
++++ b/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-r11f_g11f_b10f-rgb-half_float.html.ini
+@@ -1,4 +1,2 @@
+ [tex-2d-r11f_g11f_b10f-rgb-half_float.html]
+-  expected:
+-    if os == "linux": CRASH
+-    if os == "mac": CRASH
++  expected: ERROR
+diff --git a/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-r8-red-unsigned_byte.html.ini b/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-r8-red-unsigned_byte.html.ini
+index e812ed09174..f7faf2305ed 100644
+--- a/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-r8-red-unsigned_byte.html.ini
++++ b/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-r8-red-unsigned_byte.html.ini
+@@ -1,4 +1,2 @@
+ [tex-2d-r8-red-unsigned_byte.html]
+-  expected:
+-    if os == "linux": CRASH
+-    if os == "mac": CRASH
++  expected: ERROR
+diff --git a/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-r8ui-red_integer-unsigned_byte.html.ini b/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-r8ui-red_integer-unsigned_byte.html.ini
+index 9489c1006f9..175d5c77883 100644
+--- a/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-r8ui-red_integer-unsigned_byte.html.ini
++++ b/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-r8ui-red_integer-unsigned_byte.html.ini
+@@ -1,4 +1,2 @@
+ [tex-2d-r8ui-red_integer-unsigned_byte.html]
+-  expected:
+-    if os == "linux": CRASH
+-    if os == "mac": CRASH
++  expected: ERROR
+diff --git a/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rg8-rg-unsigned_byte.html.ini b/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rg8-rg-unsigned_byte.html.ini
+index b36ad9d27e1..13b108bcecf 100644
+--- a/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rg8-rg-unsigned_byte.html.ini
++++ b/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rg8-rg-unsigned_byte.html.ini
+@@ -1,4 +1,2 @@
+ [tex-2d-rg8-rg-unsigned_byte.html]
+-  expected:
+-    if os == "linux": CRASH
+-    if os == "mac": CRASH
++  expected: ERROR
+diff --git a/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rg8ui-rg_integer-unsigned_byte.html.ini b/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rg8ui-rg_integer-unsigned_byte.html.ini
+index afd0147b1d7..eaa46bec3fa 100644
+--- a/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rg8ui-rg_integer-unsigned_byte.html.ini
++++ b/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rg8ui-rg_integer-unsigned_byte.html.ini
+@@ -1,4 +1,2 @@
+ [tex-2d-rg8ui-rg_integer-unsigned_byte.html]
+-  expected:
+-    if os == "linux": CRASH
+-    if os == "mac": CRASH
++  expected: ERROR
+diff --git a/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rgb16f-rgb-float.html.ini b/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rgb16f-rgb-float.html.ini
+index 900e4d24da7..9f08e8aebc7 100644
+--- a/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rgb16f-rgb-float.html.ini
++++ b/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rgb16f-rgb-float.html.ini
+@@ -1,4 +1,2 @@
+ [tex-2d-rgb16f-rgb-float.html]
+-  expected:
+-    if os == "linux": CRASH
+-    if os == "mac": CRASH
++  expected: ERROR
+diff --git a/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rgb565-rgb-unsigned_byte.html.ini b/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rgb565-rgb-unsigned_byte.html.ini
+index c5350a71353..3e936bf3dc3 100644
+--- a/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rgb565-rgb-unsigned_byte.html.ini
++++ b/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rgb565-rgb-unsigned_byte.html.ini
+@@ -1,4 +1,2 @@
+ [tex-2d-rgb565-rgb-unsigned_byte.html]
+-  expected:
+-    if os == "linux": CRASH
+-    if os == "mac": CRASH
++  expected: ERROR
+diff --git a/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rgb565-rgb-unsigned_short_5_6_5.html.ini b/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rgb565-rgb-unsigned_short_5_6_5.html.ini
+index 95f428a5193..a433a4d36d1 100644
+--- a/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rgb565-rgb-unsigned_short_5_6_5.html.ini
++++ b/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rgb565-rgb-unsigned_short_5_6_5.html.ini
+@@ -1,4 +1,2 @@
+ [tex-2d-rgb565-rgb-unsigned_short_5_6_5.html]
+-  expected:
+-    if os == "linux": CRASH
+-    if os == "mac": CRASH
++  expected: ERROR
+diff --git a/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rgb5_a1-rgba-unsigned_byte.html.ini b/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rgb5_a1-rgba-unsigned_byte.html.ini
+index b10420954eb..e7faf1259d4 100644
+--- a/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rgb5_a1-rgba-unsigned_byte.html.ini
++++ b/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rgb5_a1-rgba-unsigned_byte.html.ini
+@@ -1,4 +1,2 @@
+ [tex-2d-rgb5_a1-rgba-unsigned_byte.html]
+-  expected:
+-    if os == "linux": CRASH
+-    if os == "mac": CRASH
++  expected: ERROR
+diff --git a/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rgb5_a1-rgba-unsigned_short_5_5_5_1.html.ini b/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rgb5_a1-rgba-unsigned_short_5_5_5_1.html.ini
+index 2cf427b0b8a..74604e15238 100644
+--- a/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rgb5_a1-rgba-unsigned_short_5_5_5_1.html.ini
++++ b/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rgb5_a1-rgba-unsigned_short_5_5_5_1.html.ini
+@@ -1,4 +1,2 @@
+ [tex-2d-rgb5_a1-rgba-unsigned_short_5_5_5_1.html]
+-  expected:
+-    if os == "linux": CRASH
+-    if os == "mac": CRASH
++  expected: ERROR
+diff --git a/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rgb8ui-rgb_integer-unsigned_byte.html.ini b/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rgb8ui-rgb_integer-unsigned_byte.html.ini
+index 61254f4359d..5b08a616444 100644
+--- a/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rgb8ui-rgb_integer-unsigned_byte.html.ini
++++ b/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rgb8ui-rgb_integer-unsigned_byte.html.ini
+@@ -1,4 +1,2 @@
+ [tex-2d-rgb8ui-rgb_integer-unsigned_byte.html]
+-  expected:
+-    if os == "linux": CRASH
+-    if os == "mac": CRASH
++  expected: ERROR
+diff --git a/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rgb9_e5-rgb-float.html.ini b/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rgb9_e5-rgb-float.html.ini
+index 5b5f064b49b..c4270e3bc45 100644
+--- a/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rgb9_e5-rgb-float.html.ini
++++ b/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rgb9_e5-rgb-float.html.ini
+@@ -1,4 +1,2 @@
+ [tex-2d-rgb9_e5-rgb-float.html]
+-  expected:
+-    if os == "linux": CRASH
+-    if os == "mac": CRASH
++  expected: ERROR
+diff --git a/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rgb9_e5-rgb-half_float.html.ini b/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rgb9_e5-rgb-half_float.html.ini
+index 450c635f2e7..320178b58d3 100644
+--- a/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rgb9_e5-rgb-half_float.html.ini
++++ b/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rgb9_e5-rgb-half_float.html.ini
+@@ -1,4 +1,2 @@
+ [tex-2d-rgb9_e5-rgb-half_float.html]
+-  expected:
+-    if os == "linux": CRASH
+-    if os == "mac": CRASH
++  expected: ERROR
+diff --git a/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rgba16f-rgba-float.html.ini b/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rgba16f-rgba-float.html.ini
+index b069927129a..90110fbb683 100644
+--- a/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rgba16f-rgba-float.html.ini
++++ b/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rgba16f-rgba-float.html.ini
+@@ -1,4 +1,2 @@
+ [tex-2d-rgba16f-rgba-float.html]
+-  expected:
+-    if os == "linux": CRASH
+-    if os == "mac": CRASH
++  expected: ERROR
+diff --git a/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rgba4-rgba-unsigned_byte.html.ini b/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rgba4-rgba-unsigned_byte.html.ini
+index 21b2e88fcee..30f7dd3e2b4 100644
+--- a/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rgba4-rgba-unsigned_byte.html.ini
++++ b/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rgba4-rgba-unsigned_byte.html.ini
+@@ -1,4 +1,2 @@
+ [tex-2d-rgba4-rgba-unsigned_byte.html]
+-  expected:
+-    if os == "linux": CRASH
+-    if os == "mac": CRASH
++  expected: ERROR
+diff --git a/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rgba4-rgba-unsigned_short_4_4_4_4.html.ini b/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rgba4-rgba-unsigned_short_4_4_4_4.html.ini
+index f83d4546fad..c3051226923 100644
+--- a/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rgba4-rgba-unsigned_short_4_4_4_4.html.ini
++++ b/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rgba4-rgba-unsigned_short_4_4_4_4.html.ini
+@@ -1,4 +1,2 @@
+ [tex-2d-rgba4-rgba-unsigned_short_4_4_4_4.html]
+-  expected:
+-    if os == "linux": CRASH
+-    if os == "mac": CRASH
++  expected: ERROR
+diff --git a/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rgba8ui-rgba_integer-unsigned_byte.html.ini b/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rgba8ui-rgba_integer-unsigned_byte.html.ini
+index b3f3663caf9..2427a96967c 100644
+--- a/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rgba8ui-rgba_integer-unsigned_byte.html.ini
++++ b/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rgba8ui-rgba_integer-unsigned_byte.html.ini
+@@ -1,4 +1,2 @@
+ [tex-2d-rgba8ui-rgba_integer-unsigned_byte.html]
+-  expected:
+-    if os == "linux": CRASH
+-    if os == "mac": CRASH
++  expected: ERROR
+diff --git a/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-srgb8-rgb-unsigned_byte.html.ini b/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-srgb8-rgb-unsigned_byte.html.ini
+index f7d7caf974d..fde885152db 100644
+--- a/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-srgb8-rgb-unsigned_byte.html.ini
++++ b/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-srgb8-rgb-unsigned_byte.html.ini
+@@ -1,4 +1,2 @@
+ [tex-2d-srgb8-rgb-unsigned_byte.html]
+-  expected:
+-    if os == "linux": CRASH
+-    if os == "mac": CRASH
++  expected: ERROR
+diff --git a/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-srgb8_alpha8-rgba-unsigned_byte.html.ini b/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-srgb8_alpha8-rgba-unsigned_byte.html.ini
+index e1a889145a0..5d1ce318a90 100644
+--- a/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-srgb8_alpha8-rgba-unsigned_byte.html.ini
++++ b/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-srgb8_alpha8-rgba-unsigned_byte.html.ini
+@@ -1,4 +1,2 @@
+ [tex-2d-srgb8_alpha8-rgba-unsigned_byte.html]
+-  expected:
+-    if os == "linux": CRASH
+-    if os == "mac": CRASH
++  expected: ERROR

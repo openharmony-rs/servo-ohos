@@ -1,0 +1,157 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Maxim Gorin <code@mxmgorin.dev>
+Date: Mon, 7 Dec 2026 17:22:18 +0000
+Subject: [PATCH] backport: webgl: Convert RED and RG DOM sources to float
+ (#50581)
+
+This makes `texImage2D` and `texImage3D` accept `RED` and `RG` DOM
+sources with `FLOAT` and `HALF_FLOAT`.
+
+Testing: 6 conformance tests that previously hit `unreachable!` now
+pass.
+Part of #42368
+
+Signed-off-by: Maxim Gorin <code@mxmgorin.dev>
+
+Fork note: upstream 3bca5e9cc14, which landed on upstream main after the
+0.8.0 release branch diverged from it (not in 0.8.0 or 0.9.0). Taken for
+the texSubImage2D uploads of DOM sources with RED or RG and FLOAT or
+HALF_FLOAT into R16F, R32F, RG16F and RG32F images, which the backport of
+#50241 accepts and which panicked the WebGL thread without this patch. The
+code is upstream's. Upstream deletes the expectation files of the six
+tex-2d tests it fixes in conformance2/textures/image; here they get
+`expected: ERROR`, for the reason given in the backport of #50490
+(texSubImage2D with a size and a TexImageSource, #50280, is not on this
+branch).
+Drop this patch at the first sync onto a release that contains #50581.
+
+Validation: release build with the QuickJS engine; at the tip of this series texSubImage2D of ImageData with RED or RG and FLOAT or HALF_FLOAT into R16F, R32F, RG16F and RG32F images no longer panics the WebGL thread and reads back the uploaded values divided by 255 (with the backport of #50654); the six tex-2d tests end with ERROR instead of CRASH and every subtest they run passes; the series' WPT run is described in its first patch.
+AI-assisted: Yes (agent session; backported by the agent, which replaced the deleted expectation files)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ components/webgl/webgl_thread.rs              | 25 +++++++++++++++++--
+ .../image/tex-2d-r16f-red-float.html.ini      |  4 +--
+ .../image/tex-2d-r16f-red-half_float.html.ini |  4 +--
+ .../image/tex-2d-r32f-red-float.html.ini      |  4 +--
+ .../image/tex-2d-rg16f-rg-float.html.ini      |  4 +--
+ .../image/tex-2d-rg16f-rg-half_float.html.ini |  4 +--
+ .../image/tex-2d-rg32f-rg-float.html.ini      |  4 +--
+ 7 files changed, 29 insertions(+), 20 deletions(-)
+
+diff --git a/components/webgl/webgl_thread.rs b/components/webgl/webgl_thread.rs
+index 7d6b5f3f8a0..6fdf3f0492b 100644
+--- a/components/webgl/webgl_thread.rs
++++ b/components/webgl/webgl_thread.rs
+@@ -3164,7 +3164,7 @@ fn image_to_tex_image_data(
+             pixels
+         },
+ 
+-        (TexFormat::Luminance, TexDataType::Float) => {
++        (TexFormat::Luminance, TexDataType::Float) | (TexFormat::Red, TexDataType::Float) => {
+             for rgba8 in pixels.chunks_mut(4) {
+                 let p = rgba8[0] as f32;
+                 NativeEndian::write_f32(rgba8, p);
+@@ -3181,6 +3181,17 @@ fn image_to_tex_image_data(
+             data
+         },
+ 
++        (TexFormat::RG, TexDataType::Float) => {
++            let mut data = Vec::<u8>::with_capacity(pixel_count * 8);
++            for rgba8 in pixels.chunks(4) {
++                data.write_f32::<NativeEndian>(rgba8[0] as f32)
++                    .expect("Writing to a Vec cannot fail");
++                data.write_f32::<NativeEndian>(rgba8[1] as f32)
++                    .expect("Writing to a Vec cannot fail");
++            }
++            data
++        },
++
+         (TexFormat::RGBA, TexDataType::HalfFloat) => {
+             let mut rgbaf16 = Vec::<u8>::with_capacity(pixel_count * 8);
+             for rgba8 in pixels.chunks(4) {
+@@ -3223,7 +3234,8 @@ fn image_to_tex_image_data(
+             pixels.truncate(pixel_count * 2);
+             pixels
+         },
+-        (TexFormat::Luminance, TexDataType::HalfFloat) => {
++        (TexFormat::Luminance, TexDataType::HalfFloat) |
++        (TexFormat::Red, TexDataType::HalfFloat) => {
+             for i in 0..pixel_count {
+                 let p = f16::from_f32(pixels[i * 4] as f32).to_bits();
+                 NativeEndian::write_u16(&mut pixels[i * 2..i * 2 + 2], p);
+@@ -3240,6 +3252,15 @@ fn image_to_tex_image_data(
+             }
+             pixels
+         },
++        (TexFormat::RG, TexDataType::HalfFloat) => {
++            for rgba8 in pixels.chunks_mut(4) {
++                let r = f16::from_f32(rgba8[0] as f32).to_bits();
++                let g = f16::from_f32(rgba8[1] as f32).to_bits();
++                NativeEndian::write_u16(&mut rgba8[0..2], r);
++                NativeEndian::write_u16(&mut rgba8[2..4], g);
++            }
++            pixels
++        },
+ 
+         // Validation should have ensured that we only hit the
+         // above cases, but we haven't turned the (format, type)
+diff --git a/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-r16f-red-float.html.ini b/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-r16f-red-float.html.ini
+index f7e86d4aa12..40fdc37be06 100644
+--- a/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-r16f-red-float.html.ini
++++ b/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-r16f-red-float.html.ini
+@@ -1,4 +1,2 @@
+ [tex-2d-r16f-red-float.html]
+-  expected:
+-    if os == "linux": CRASH
+-    if os == "mac": CRASH
++  expected: ERROR
+diff --git a/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-r16f-red-half_float.html.ini b/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-r16f-red-half_float.html.ini
+index 8e313e50ea4..673b7a9f69f 100644
+--- a/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-r16f-red-half_float.html.ini
++++ b/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-r16f-red-half_float.html.ini
+@@ -1,4 +1,2 @@
+ [tex-2d-r16f-red-half_float.html]
+-  expected:
+-    if os == "linux": CRASH
+-    if os == "mac": CRASH
++  expected: ERROR
+diff --git a/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-r32f-red-float.html.ini b/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-r32f-red-float.html.ini
+index 696908b3724..36783cb020a 100644
+--- a/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-r32f-red-float.html.ini
++++ b/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-r32f-red-float.html.ini
+@@ -1,4 +1,2 @@
+ [tex-2d-r32f-red-float.html]
+-  expected:
+-    if os == "linux": CRASH
+-    if os == "mac": CRASH
++  expected: ERROR
+diff --git a/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rg16f-rg-float.html.ini b/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rg16f-rg-float.html.ini
+index a9f33f170a5..10ab97d9cb3 100644
+--- a/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rg16f-rg-float.html.ini
++++ b/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rg16f-rg-float.html.ini
+@@ -1,4 +1,2 @@
+ [tex-2d-rg16f-rg-float.html]
+-  expected:
+-    if os == "linux": CRASH
+-    if os == "mac": CRASH
++  expected: ERROR
+diff --git a/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rg16f-rg-half_float.html.ini b/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rg16f-rg-half_float.html.ini
+index 01fb2932cc5..f44fb50297a 100644
+--- a/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rg16f-rg-half_float.html.ini
++++ b/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rg16f-rg-half_float.html.ini
+@@ -1,4 +1,2 @@
+ [tex-2d-rg16f-rg-half_float.html]
+-  expected:
+-    if os == "linux": CRASH
+-    if os == "mac": CRASH
++  expected: ERROR
+diff --git a/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rg32f-rg-float.html.ini b/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rg32f-rg-float.html.ini
+index de6667775af..f25e18b0317 100644
+--- a/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rg32f-rg-float.html.ini
++++ b/tests/wpt/webgl/meta/conformance2/textures/image/tex-2d-rg32f-rg-float.html.ini
+@@ -1,4 +1,2 @@
+ [tex-2d-rg32f-rg-float.html]
+-  expected:
+-    if os == "linux": CRASH
+-    if os == "mac": CRASH
++  expected: ERROR

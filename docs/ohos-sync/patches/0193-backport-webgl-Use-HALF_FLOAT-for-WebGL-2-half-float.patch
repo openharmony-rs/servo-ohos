@@ -1,0 +1,298 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Maxim Gorin <code@mxmgorin.dev>
+Date: Mon, 14 Dec 2026 16:03:38 +0000
+Subject: [PATCH] backport: webgl: Use HALF_FLOAT for WebGL 2 half-float
+ uploads (#50831)
+
+This makes WebGL 2 half-float textures such as `RGBA16F` work on GLES.
+Previously it selected the wrong type which caused black canvas in some
+three.js scenes.
+
+WebGL 1 with `OES_texture_half_float` also loses its textures on GLES,
+but for a different reason, so it is left for a follow-up.
+
+Testing: Added unit test which fails without this change. Also added a
+WPT test, but it pases on desktop GL, so CI doesn't fail. To reproduce
+manually, run it on GLES locally (wayland only):
+`SURFMAN_FORCE_GLES=1 ./mach test-wpt
+tests/wpt/tests/webgl/texImage-half-float-after-getExtension.html`
+
+Signed-off-by: Maxim Gorin <code@mxmgorin.dev>
+
+Fork note: upstream 790a64369d5, which landed on upstream main after the
+0.8.0 release branch diverged from it (not in 0.8.0 or 0.9.0). On OpenGL
+ES drivers that list GL_OES_texture_half_float, WebGL 2 half-float uploads
+(RGBA16F, RG16F, ...) were sent as HALF_FLOAT_OES, which OpenGL ES 3
+rejects for sized formats. tests/unit/script/Cargo.toml has no
+[dev-dependencies] table on this branch (upstream added one with `fonts`
+earlier), so the table is added with `stylo` only.
+tests/wpt/meta/MANIFEST.json, which upstream stopped tracking in #49906,
+gets the entry for the new WPT test. Two of its subtests are expected to
+fail: their drawArrays reports INVALID_OPERATION because #50012 (skip
+built-in inputs such as gl_VertexID when validating WebGL 2 draw
+attributes) is not on this branch; the sampled colors are right.
+Drop this patch at the first sync onto a release that contains #50831.
+
+Validation: `./mach test-unit --release -p script webgl` with the QuickJS engine passes webgl2_half_float_upload_on_gles_with_oes_texture_half_float; at the tip of this series texImage-half-float-after-getExtension.html passes its "renders" subtest (fails on the base) and fails the two "samples" subtests on the base and the tip (#50012). Only desktop GL was available: the OpenGL ES path itself was not run.
+AI-assisted: Yes (agent session; backported by the agent, which resolved the conflict in tests/unit/script/Cargo.toml, regenerated the manifest and added the expectation file)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ Cargo.lock                                    |  1 +
+ .../script/dom/webgl/extensions/extensions.rs | 14 +--
+ components/script/test.rs                     | 24 ++++++
+ tests/unit/script/Cargo.toml                  |  5 +-
+ tests/unit/script/lib.rs                      |  2 +
+ tests/unit/script/webgl_extensions.rs         | 18 ++++
+ tests/wpt/meta/MANIFEST.json                  |  7 ++
+ ...age-half-float-after-getExtension.html.ini |  6 ++
+ ...exImage-half-float-after-getExtension.html | 86 +++++++++++++++++++
+ 9 files changed, 157 insertions(+), 6 deletions(-)
+ create mode 100644 tests/unit/script/webgl_extensions.rs
+ create mode 100644 tests/wpt/meta/webgl/texImage-half-float-after-getExtension.html.ini
+ create mode 100644 tests/wpt/tests/webgl/texImage-half-float-after-getExtension.html
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 2278f78f365..7988d3c6398 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -8003,6 +8003,7 @@ dependencies = [
+  "servo-embedder-traits",
+  "servo-script",
+  "servo-url",
++ "stylo",
+  "tempfile",
+ ]
+ 
+diff --git a/components/script/dom/webgl/extensions/extensions.rs b/components/script/dom/webgl/extensions/extensions.rs
+index 9639fa92e4c..1c23e2c1783 100644
+--- a/components/script/dom/webgl/extensions/extensions.rs
++++ b/components/script/dom/webgl/extensions/extensions.rs
+@@ -482,12 +482,16 @@ impl WebGLExtensions {
+     }
+ 
+     pub(crate) fn effective_type(&self, type_: u32) -> u32 {
+-        if type_ == OESTextureHalfFloatConstants::HALF_FLOAT_OES &&
+-            !self.supports_gl_extension("GL_OES_texture_half_float")
+-        {
+-            return glow::HALF_FLOAT;
++        if type_ != OESTextureHalfFloatConstants::HALF_FLOAT_OES {
++            return type_;
++        }
++        match self.webgl_version {
++            WebGLVersion::WebGL1 if self.supports_gl_extension("GL_OES_texture_half_float") => {
++                type_
++            },
++            // WebGL 2 runs on GL 3 or GLES 3, whose sized half-float formats take HALF_FLOAT.
++            WebGLVersion::WebGL1 | WebGLVersion::WebGL2 => glow::HALF_FLOAT,
+         }
+-        type_
+     }
+ 
+     pub(crate) fn is_gles(&self) -> bool {
+diff --git a/components/script/test.rs b/components/script/test.rs
+index e4f979352a2..0bdd68587dd 100644
+--- a/components/script/test.rs
++++ b/components/script/test.rs
+@@ -104,3 +104,27 @@ pub mod unminify {
+     pub use crate::dom::html::htmlscriptelement::substitute_with_local_script;
+     pub use crate::unminify::create_output_file;
+ }
++
++#[cfg(feature = "webgl")]
++pub mod webgl {
++    pub use glow::{HALF_FLOAT, HALF_FLOAT_OES};
++    use servo_canvas_traits::webgl::WebGLSLVersion;
++    pub use servo_canvas_traits::webgl::{GlType, WebGLVersion};
++
++    use crate::dom::webgl::extensions::WebGLExtensions;
++
++    /// Returns the data type an upload of `type_` sends to a GL context listing `gl_extensions`.
++    #[cfg_attr(crown, expect(crown::unrooted_must_root))]
++    pub fn effective_type(
++        webgl_version: WebGLVersion,
++        api_type: GlType,
++        gl_extensions: &str,
++        type_: u32,
++    ) -> u32 {
++        // Upload types do not depend on the GLSL version.
++        let glsl_version = WebGLSLVersion { major: 0, minor: 0 };
++        let extensions = WebGLExtensions::new(webgl_version, api_type, glsl_version);
++        extensions.init_once(|| gl_extensions.to_owned());
++        extensions.effective_type(type_)
++    }
++}
+diff --git a/tests/unit/script/Cargo.toml b/tests/unit/script/Cargo.toml
+index 2b3a6b16eaf..c5f2e5f9822 100644
+--- a/tests/unit/script/Cargo.toml
++++ b/tests/unit/script/Cargo.toml
+@@ -16,7 +16,10 @@ embedder_traits = { workspace = true }
+ encoding_rs = { workspace = true }
+ euclid = { workspace = true }
+ keyboard-types = { workspace = true }
+-script = { workspace = true }
++script = { workspace = true, features = ["webgl"] }
+ servo-base = { workspace = true }
+ servo-url = { workspace = true }
+ tempfile = { workspace = true }
++
++[dev-dependencies]
++stylo = { workspace = true }
+diff --git a/tests/unit/script/lib.rs b/tests/unit/script/lib.rs
+index 021577d8ff1..ebfd9ed8ddf 100644
+--- a/tests/unit/script/lib.rs
++++ b/tests/unit/script/lib.rs
+@@ -18,6 +18,8 @@ mod textinput;
+ mod timeranges;
+ #[cfg(test)]
+ mod unminify;
++#[cfg(test)]
++mod webgl_extensions;
+ 
+ /**
+ ```compile_fail,E0277
+diff --git a/tests/unit/script/webgl_extensions.rs b/tests/unit/script/webgl_extensions.rs
+new file mode 100644
+index 00000000000..13496b6f22a
+--- /dev/null
++++ b/tests/unit/script/webgl_extensions.rs
+@@ -0,0 +1,18 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use script::test::webgl::{GlType, HALF_FLOAT, HALF_FLOAT_OES, WebGLVersion, effective_type};
++use style::thread_state::{self, ThreadState};
++
++#[test]
++fn webgl2_half_float_upload_on_gles_with_oes_texture_half_float() {
++    thread_state::initialize(ThreadState::SCRIPT);
++    let type_ = effective_type(
++        WebGLVersion::WebGL2,
++        GlType::Gles,
++        "GL_OES_texture_half_float",
++        HALF_FLOAT_OES,
++    );
++    assert_eq!(type_, HALF_FLOAT);
++}
+diff --git a/tests/wpt/meta/MANIFEST.json b/tests/wpt/meta/MANIFEST.json
+index f8fa4d0e90d..e8cdaa9647f 100644
+--- a/tests/wpt/meta/MANIFEST.json
++++ b/tests/wpt/meta/MANIFEST.json
+@@ -1460847,6 +1460847,13 @@
+       {}
+      ]
+     ],
++    "texImage-half-float-after-getExtension.html": [
++     "4cd010f6d29d785ce92c2ba8f37c5fd4654ce6a1",
++     [
++      null,
++      {}
++     ]
++    ],
+     "texImage-half-float-type.html": [
+      "78930d896877774c93af2b2341191ce858aa182a",
+      [
+diff --git a/tests/wpt/meta/webgl/texImage-half-float-after-getExtension.html.ini b/tests/wpt/meta/webgl/texImage-half-float-after-getExtension.html.ini
+new file mode 100644
+index 00000000000..8af76a3831e
+--- /dev/null
++++ b/tests/wpt/meta/webgl/texImage-half-float-after-getExtension.html.ini
+@@ -0,0 +1,6 @@
++[texImage-half-float-after-getExtension.html]
++  [texImage2D RGBA16F/HALF_FLOAT samples]
++    expected: FAIL
++
++  [texImage3D RGBA16F/HALF_FLOAT samples]
++    expected: FAIL
+diff --git a/tests/wpt/tests/webgl/texImage-half-float-after-getExtension.html b/tests/wpt/tests/webgl/texImage-half-float-after-getExtension.html
+new file mode 100644
+index 00000000000..4cd010f6d29
+--- /dev/null
++++ b/tests/wpt/tests/webgl/texImage-half-float-after-getExtension.html
+@@ -0,0 +1,86 @@
++<!doctype html>
++<meta charset="utf-8">
++<title>WebGL 2 half-float textures keep their storage after getExtension</title>
++<link rel="author" title="mxmgorin" href="mailto:code@mxmgorin.dev">
++<link rel="help" href="https://registry.khronos.org/webgl/specs/latest/2.0/">
++<script src="/resources/testharness.js"></script>
++<script src="/resources/testharnessreport.js"></script>
++<script>
++
++// Half-float 1.0.
++const ONE = 0x3C00;
++const RED = new Uint16Array([ONE, 0, 0, ONE]);
++
++function context() {
++    const canvas = document.createElement("canvas");
++    canvas.width = canvas.height = 1;
++    const gl = canvas.getContext("webgl2");
++    gl.getExtension("EXT_color_buffer_float");
++    return gl;
++}
++
++function sample(gl, sampler, coord) {
++    const vs = `#version 300 es
++        void main() {
++            vec2 p[3] = vec2[3](vec2(-1, -1), vec2(3, -1), vec2(-1, 3));
++            gl_Position = vec4(p[gl_VertexID], 0, 1);
++        }`;
++    const fs = `#version 300 es
++        precision highp float;
++        precision highp sampler3D;
++        uniform ${sampler} t;
++        out vec4 color;
++        void main() { color = texture(t, ${coord}); }`;
++    const program = gl.createProgram();
++    for (const [type, source] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
++        const shader = gl.createShader(type);
++        gl.shaderSource(shader, source);
++        gl.compileShader(shader);
++        gl.attachShader(program, shader);
++    }
++    gl.linkProgram(program);
++    gl.useProgram(program);
++    gl.drawArrays(gl.TRIANGLES, 0, 3);
++    const pixel = new Uint8Array(4);
++    gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
++    return Array.from(pixel);
++}
++
++function nearest(gl, target) {
++    gl.texParameteri(target, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
++    gl.texParameteri(target, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
++}
++
++test(function() {
++    const gl = context();
++    const texture = gl.createTexture();
++    gl.bindTexture(gl.TEXTURE_2D, texture);
++    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, 1, 1, 0, gl.RGBA, gl.HALF_FLOAT, null);
++    gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer());
++    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
++    gl.clearColor(1, 0, 0, 1);
++    gl.clear(gl.COLOR_BUFFER_BIT);
++    const pixel = new Float32Array(4);
++    gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.FLOAT, pixel);
++    assert_array_equals(Array.from(pixel), [1, 0, 0, 1]);
++    assert_equals(gl.getError(), gl.NO_ERROR);
++}, "texImage2D RGBA16F/HALF_FLOAT renders");
++
++test(function() {
++    const gl = context();
++    gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
++    nearest(gl, gl.TEXTURE_2D);
++    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, 1, 1, 0, gl.RGBA, gl.HALF_FLOAT, RED);
++    assert_array_equals(sample(gl, "sampler2D", "vec2(0.5)"), [255, 0, 0, 255]);
++    assert_equals(gl.getError(), gl.NO_ERROR);
++}, "texImage2D RGBA16F/HALF_FLOAT samples");
++
++test(function() {
++    const gl = context();
++    gl.bindTexture(gl.TEXTURE_3D, gl.createTexture());
++    nearest(gl, gl.TEXTURE_3D);
++    gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGBA16F, 1, 1, 1, 0, gl.RGBA, gl.HALF_FLOAT, RED);
++    assert_array_equals(sample(gl, "sampler3D", "vec3(0.5)"), [255, 0, 0, 255]);
++    assert_equals(gl.getError(), gl.NO_ERROR);
++}, "texImage3D RGBA16F/HALF_FLOAT samples");
++</script>
