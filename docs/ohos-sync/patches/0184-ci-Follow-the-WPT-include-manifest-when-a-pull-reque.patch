@@ -1,0 +1,222 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jonathan Schwender <schwenderjonathan@gmail.com>
+Date: Thu, 24 Dec 2026 13:47:28 +0000
+Subject: [PATCH] ci: Follow the WPT include manifest when a pull request runs
+ changed test directories
+
+A pull request that changes WPT tests or expectations runs the directories
+of those tests. `./mach test-wpt` reads tests/wpt/include.ini only when it
+is given no paths: with a path, every test below it runs, also the
+directories the manifest skips. Those have no expectations, so each of
+their tests that fails is reported as unexpected. Pull requests #73 and #74
+changed expectations in css/css-sizing, and their QuickJS WPT job reported
+the same 53 stable unexpected results, all in
+css/css-sizing/contain-intrinsic-size, which the manifest skips because
+Servo does not implement the property.
+
+The job selection now reads the manifest. A changed directory that the
+manifest skips is left out, and for every directory below a changed one
+where the manifest changes between running and skipping, the run gets the
+directory as a path to run or as an `--exclude` option, so that it selects
+what a run without paths would select there.
+
+Validation: `./mach test-scripts` passes (the script's 14 tests, two of them new). For the changed files of #74 the selection is the same ten directories as before plus `--exclude ./tests/wpt/tests/css/css-sizing/contain-intrinsic-size`. `./mach test-wpt --release --js-engine quickjs ./tests/wpt/tests/css/css-sizing --exclude ./tests/wpt/tests/css/css-sizing/contain-intrinsic-size` ran 765 tests, none of them from the excluded directory, with no unexpected result.
+AI-assisted: Yes (agent session; change and tests written by the agent)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ .github/workflows/main.yml |   1 +
+ python/servo/pr_jobs.py    | 118 ++++++++++++++++++++++++++++++++++---
+ 2 files changed, 112 insertions(+), 7 deletions(-)
+
+diff --git a/.github/workflows/main.yml b/.github/workflows/main.yml
+index b6ebc510566..655434046c7 100644
+--- a/.github/workflows/main.yml
++++ b/.github/workflows/main.yml
+@@ -32,6 +32,7 @@ jobs:
+             python/servo/__init__.py
+             python/servo/pr_jobs.py
+             python/servo/try_parser.py
++            tests/wpt/include.ini
+             .github/actions/setup-python
+             .python-version
+             uv.lock
+diff --git a/python/servo/pr_jobs.py b/python/servo/pr_jobs.py
+index 8bbee72b50a..886766daf3d 100644
+--- a/python/servo/pr_jobs.py
++++ b/python/servo/pr_jobs.py
+@@ -15,7 +15,9 @@ Every pull request runs the Linux unit tests and lint. On top of that:
+ - The QuickJS workflow or the servo-quickjs pin: the QuickJS build, its devtools tests and the whole
+   QuickJS WPT suite.
+ - WPT tests or expectations: a Linux WPT run of the directories of those tests, with SpiderMonkey
+-  and QuickJS, or of the whole suites for more than `MAX_DIRECTORIES` directories.
++  and QuickJS, or of the whole suites for more than `MAX_DIRECTORIES` directories. `./mach test-wpt`
++  ignores `tests/wpt/include.ini` when it is given paths, so the run is told which directories
++  that file skips.
+ - Files that no build or test reads, such as documentation: nothing.
+ - Anything else: the OHOS and QuickJS builds and the whole Linux WPT suite. The whole QuickJS WPT
+   suite runs on every ohos-main push (ohos-main-wpt.yml).
+@@ -81,6 +83,12 @@ WPT_ROOTS = {
+     "tests/wpt/mozilla/meta/": "tests/wpt/mozilla/tests/",
+ }
+ 
++# The URL prefixes of the test roots, which the sections of the include manifest start with.
++WPT_URL_PREFIXES = {"tests/wpt/tests/": "", "tests/wpt/mozilla/tests/": "_mozilla/"}
++
++# Says which tests run. `./mach test-wpt` only reads it when it is given no paths.
++INCLUDE_MANIFEST = "tests/wpt/include.ini"
++
+ # Generated from the tests that change with them.
+ WPT_MANIFESTS = ("tests/wpt/meta/MANIFEST.json", "tests/wpt/mozilla/meta/MANIFEST.json")
+ 
+@@ -127,9 +135,47 @@ def outermost(directories: Iterable[str]) -> list[str]:
+     return result
+ 
+ 
+-def select(changed: Iterable[str], count_files: Callable[[str], int]) -> Config:
++def parse_include_manifest(text: str) -> dict[str, bool]:
++    """The `skip` value of every section of an include manifest, by the URL path of the section
++    ("" for the top level). Sections nest by two spaces of indentation."""
++    skips: dict[str, bool] = {}
++    path: list[str] = []
++    for line in text.splitlines():
++        entry = line.strip()
++        depth = (len(line) - len(line.lstrip())) // 2
++        if entry.startswith("[") and entry.endswith("]"):
++            path = [*path[:depth], entry[1:-1]]
++        elif entry.startswith("skip:"):
++            skips["/".join(path[:depth])] = entry.removeprefix("skip:").strip() == "true"
++    return skips
++
++
++def is_skipped(skips: dict[str, bool], url_path: str) -> bool:
++    parts = url_path.split("/") if url_path else []
++    for length in range(len(parts), -1, -1):
++        if (skip := skips.get("/".join(parts[:length]))) is not None:
++            return skip
++    return False
++
++
++def manifest_paths(skips: dict[str, bool], directory: str) -> tuple[list[str], list[str]]:
++    """The paths to run and the paths to exclude for a run of `directory` that follows the include
++    manifest: the directory unless the manifest skips it, and below it every directory where the
++    manifest changes between skipping and running."""
++    root, prefix = next(item for item in WPT_URL_PREFIXES.items() if directory.startswith(item[0]))
++    url_path = prefix + directory.removeprefix(root)
++    include = [] if is_skipped(skips, url_path) else [directory]
++    exclude = []
++    for section in sorted(skips):
++        if section.startswith(url_path + "/") and skips[section] != is_skipped(skips, section.rpartition("/")[0]):
++            (exclude if skips[section] else include).append(root + section.removeprefix(prefix))
++    return include, exclude
++
++
++def select(changed: Iterable[str], count_files: Callable[[str], int], include_manifest: str = "") -> Config:
+     """Chooses the jobs for the changed paths. `count_files` returns the number of files in a
+-    directory of the merged tree, 0 if it does not exist."""
++    directory of the merged tree, 0 if it does not exist. `include_manifest` is the text of
++    `INCLUDE_MANIFEST` in the merged tree."""
+     ohos = quickjs = full = False
+     directories = set()
+     for path in changed:
+@@ -145,7 +191,9 @@ def select(changed: Iterable[str], count_files: Callable[[str], int]) -> Config:
+             directories.add(directory)
+ 
+     counts = {directory: count_files(directory) for directory in outermost(directories)}
+-    counts = {directory: count for directory, count in counts.items() if count}
++    skips = parse_include_manifest(include_manifest)
++    paths = {directory: manifest_paths(skips, directory) for directory, count in counts.items() if count}
++    counts = {directory: counts[directory] for directory, (include, _) in paths.items() if include}
+     too_many = len(counts) > MAX_DIRECTORIES
+ 
+     if full or too_many:
+@@ -159,7 +207,11 @@ def select(changed: Iterable[str], count_files: Callable[[str], int]) -> Config:
+             *(["linux-wpt"] if counts else []),
+         ]
+         config = Config(" ".join(jobs))
+-    wpt_args = " ".join(f"./{directory}" for directory in counts)
++    # The paths to run come first: the options of `./mach test-wpt` cannot stand between them.
++    wpt_args = " ".join(
++        [f"./{path}" for directory in counts for path in paths[directory][0]]
++        + [f"--exclude ./{path}" for directory in counts for path in paths[directory][1]]
++    )
+     number_of_wpt_chunks = min(20, math.ceil(sum(counts.values()) / FILES_PER_CHUNK))
+     for job in config.matrix:
+         if job.workflow is Workflow.QUICKJS and (quickjs or counts):
+@@ -184,7 +236,8 @@ def main() -> None:
+     def count_files(directory: str) -> int:
+         return len(git("ls-tree", "-r", "--name-only", "HEAD", "--", directory).splitlines())
+ 
+-    print(select(changed, count_files).to_json())
++    with open(INCLUDE_MANIFEST) as include_manifest:
++        print(select(changed, count_files, include_manifest.read()).to_json())
+ 
+ 
+ if __name__ == "__main__":
+@@ -198,8 +251,31 @@ class TestSelect(unittest.TestCase):
+         "tests/wpt/mozilla/tests/mozilla/svg": 30,
+     }
+ 
++    INCLUDE_MANIFEST = """skip: true
++[_mozilla]
++  skip: false
++  [mozilla]
++    [webgl]
++      [slow]
++        skip: true
++[css]
++  skip: false
++  [css-sizing]
++    [contain-intrinsic-size]
++      skip: true
++      [parsing]
++        skip: false
++  [css-speech]
++    skip: true
++[dom]
++  skip: false
++"""
++
+     def select(self, *changed: str) -> dict:
+-        return json.loads(select(changed, lambda directory: self.FILES.get(directory, 0)).to_json())
++        def count_files(directory: str) -> int:
++            return self.FILES.get(directory, 0)
++
++        return json.loads(select(changed, count_files, self.INCLUDE_MANIFEST).to_json())
+ 
+     def jobs(self, *changed: str) -> list[tuple[str, bool, bool, str, int]]:
+         return [
+@@ -266,6 +342,34 @@ class TestSelect(unittest.TestCase):
+             ],
+         )
+ 
++    def test_tests_follow_the_include_manifest(self) -> None:
++        self.FILES = {"tests/wpt/tests/css/css-sizing": 1300, "tests/wpt/mozilla/tests/mozilla/webgl": 30}
++        sizing = "./tests/wpt/tests/css/css-sizing"
++        webgl = "./tests/wpt/mozilla/tests/mozilla/webgl"
++        wpt_args = (
++            f"{webgl} {sizing} {sizing}/contain-intrinsic-size/parsing"
++            f" --exclude {webgl}/slow --exclude {sizing}/contain-intrinsic-size"
++        )
++        self.assertEqual(
++            self.jobs(
++                "tests/wpt/meta/css/css-sizing/abspos-auto-sizing-fit-content-percentage-001.html.ini",
++                "tests/wpt/mozilla/meta/mozilla/webgl/clearcolor.html.ini",
++            ),
++            [("linux", True, True, wpt_args, 2), self.LINT, ("quickjs", False, True, wpt_args, 2)],
++        )
++
++    def test_skipped_directories_run_nothing(self) -> None:
++        self.FILES = {
++            "tests/wpt/tests/css/css-sizing/contain-intrinsic-size": 60,
++            "tests/wpt/tests/css/css-speech": 20,
++        }
++        parsing = "./tests/wpt/tests/css/css-sizing/contain-intrinsic-size/parsing"
++        self.assertEqual(
++            self.jobs("tests/wpt/tests/css/css-sizing/contain-intrinsic-size/auto-001.html"),
++            [("linux", True, True, parsing, 1), self.LINT, ("quickjs", False, True, parsing, 1)],
++        )
++        self.assertEqual(self.jobs("tests/wpt/tests/css/css-speech/test.html"), [self.LINUX, self.LINT])
++
+     def test_mozilla_tests_and_ohos_code(self) -> None:
+         self.assertEqual(
+             self.jobs("tests/wpt/mozilla/meta/mozilla/svg/svg-text-web-font.html.ini", "ports/arkweb/src/lib.rs"),

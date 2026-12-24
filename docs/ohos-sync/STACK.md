@@ -207,6 +207,8 @@ those scripts (they need network access). `check_stack.py` runs each with
 181. `docs: record patches 180 to 181 in the stack manifest` — B · none · watch: -
 182. `quickjs: Bump servo-quickjs for NaN-boxed values` — B · CI · watch: -
 183. `docs: record patches 182 to 183 in the stack manifest` — B · none · watch: -
+184. `ci: Follow the WPT include manifest when a pull request runs changed test directories` — A · CI · watch: tests/wpt/tests/tools/wptrunner/wptrunner/testloader.py tests/wpt/include.ini
+185. `docs: record patches 184 to 185 in the stack manifest` — B · none · watch: -
 
 ## Sync log
 
