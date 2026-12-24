@@ -10,4 +10,4 @@
 SERVO_QUICKJS_DEBUGGER = "1"
 
 [patch.crates-io]
-mozjs = { git = "https://github.com/openharmony-rs/servo-quickjs.git", rev = "3f87636a1ad9e5fd819ef67c52c5956e27517ee4" }
+mozjs = { git = "https://github.com/openharmony-rs/servo-quickjs.git", rev = "99de250dff765e6f28c5b83c63cfd12df6ece019" }
