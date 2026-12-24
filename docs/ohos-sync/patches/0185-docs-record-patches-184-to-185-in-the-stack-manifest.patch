@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jonathan Schwender <schwenderjonathan@gmail.com>
+Date: Thu, 24 Dec 2026 13:48:32 +0000
+Subject: [PATCH] docs: record patches 184 to 185 in the stack manifest
+
+The pull request job selection follows the WPT include manifest (184).
+Additive, covered by the script's own tests in CI.
+
+Validation: `uv run docs/ohos-sync/check_integrity.py` and `uv run docs/ohos-sync/check_stack.py base/2026-11-09` pass.
+AI-assisted: Yes (agent session; written by the agent)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ docs/ohos-sync/STACK.md | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/docs/ohos-sync/STACK.md b/docs/ohos-sync/STACK.md
+index c7ffe0506f9..616d07c7aad 100644
+--- a/docs/ohos-sync/STACK.md
++++ b/docs/ohos-sync/STACK.md
+@@ -207,6 +207,8 @@ those scripts (they need network access). `check_stack.py` runs each with
+ 181. `docs: record patches 180 to 181 in the stack manifest` — B · none · watch: -
+ 182. `quickjs: Bump servo-quickjs for NaN-boxed values` — B · CI · watch: -
+ 183. `docs: record patches 182 to 183 in the stack manifest` — B · none · watch: -
++184. `ci: Follow the WPT include manifest when a pull request runs changed test directories` — A · CI · watch: tests/wpt/tests/tools/wptrunner/wptrunner/testloader.py tests/wpt/include.ini
++185. `docs: record patches 184 to 185 in the stack manifest` — B · none · watch: -
+ 
+ ## Sync log
+ 
