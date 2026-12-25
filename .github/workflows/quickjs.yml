@@ -1,9 +1,9 @@
 # Builds servoshell on the QuickJS mozjs shim (openharmony-rs/servo-quickjs), and runs the devtools
-# tests and WPT with it, against the expectations with their `js_engine == "quickjs"` conditions.
-# Pull requests run WPT on the directories of the Linux WPT job, and the whole suite when they change
-# the shim pin (python/servo/pr_jobs.py). The merge queue runs both QuickJS builds, the eager
-# smoketest and devtools tests, and the lazy-binding regression suite. ohos-main-wpt.yml runs
-# the whole WPT suite on every ohos-main push.
+# tests, the unit tests and WPT with it, WPT against the expectations with their
+# `js_engine == "quickjs"` conditions. Pull requests run WPT on the directories of the Linux WPT job,
+# and the whole suite when they change the shim pin (python/servo/pr_jobs.py). The merge queue runs
+# both QuickJS builds, the eager smoketest, devtools tests and unit tests, and the lazy-binding
+# regression suite. ohos-main-wpt.yml runs the whole WPT suite on every ohos-main push.
 name: QuickJS
 on:
   workflow_call:
@@ -85,6 +85,12 @@ jobs:
       - name: Change Mirror Priorities
         if: ${{ runner.environment != 'self-hosted' }}
         uses: ./.github/actions/apt-mirrors
+      # The self-hosted runners have the same cargo-nextest.
+      - name: Install cargo nextest
+        if: ${{ runner.environment != 'self-hosted' }}
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest@0.9.140
       - name: Bootstrap dependencies
         if: ${{ runner.environment != 'self-hosted' }}
         timeout-minutes: 30
@@ -139,6 +145,12 @@ jobs:
       - name: Devtools tests
         timeout-minutes: 15
         run: ./mach test-devtools --profile "$PROFILE"
+      # The bytecode cache's tests are ignored: QuickJS builds don't cache bytecode.
+      - name: Unit tests
+        env:
+          NEXTEST_RETRIES: 2 # https://github.com/servo/servo/issues/30683
+          LANG: en-US
+        run: ./mach test-unit --profile "$PROFILE" --js-engine quickjs --nextest-profile ci
       # Package and test the default build first. The second build writes to the same profile.
       - name: Build with lazy DOM binding
         run: ./mach build --profile "$PROFILE" --js-engine quickjs --features alloc_stub,materialize_stats,js/lazy-binding
