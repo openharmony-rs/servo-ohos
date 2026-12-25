@@ -57,6 +57,8 @@ fn test_cache_entries() {
     webview.load(url.as_url().clone());
     let delegate_clone = delegate.clone();
     servo_test.spin(move || !delegate_clone.url_changed.get());
+    // The cache lists a response once its body has ended, which can be after the URL changed.
+    servo_test.spin(|| network_manager.cache_entries().is_empty());
 
     let _ = server.close();
 
@@ -82,9 +84,10 @@ fn test_clear_cache() {
 
     servo_test.spin(move || !delegate.url_changed.get());
 
-    let _ = server.close();
-
     let network_manager = servo_test.servo().network_manager();
+    servo_test.spin(|| network_manager.cache_entries().is_empty());
+
+    let _ = server.close();
 
     let cache_entries = network_manager.cache_entries();
     assert_eq!(cache_entries.len(), 1);
