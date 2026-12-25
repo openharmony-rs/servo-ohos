@@ -771,13 +771,19 @@ fn main() {
 
     // See nextest custom test harness requirements:
     // <https://nexte.st/docs/design/custom-test-harnesses/>
-    if args.iter().any(|arg| arg == "--ignored") {
+    let ignored = args.iter().any(|arg| arg == "--ignored");
+    // QuickJS builds don't cache bytecode, so there the tests are ignored: listed and run only
+    // with `--ignored`.
+    let requested = ignored == cfg!(feature = "js-quickjs");
+    if args.iter().any(|arg| arg == "--list") {
+        if requested {
+            for (name, _) in TESTS {
+                println!("{name}: test");
+            }
+        }
         return;
     }
-    if args.iter().any(|arg| arg == "--list") {
-        for (name, _) in TESTS {
-            println!("{name}: test");
-        }
+    if !requested {
         return;
     }
     let exact = args.iter().any(|arg| arg == "--exact");
