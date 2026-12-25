@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jonathan Schwender <schwenderjonathan@gmail.com>
+Date: Fri, 25 Dec 2026 15:42:43 +0000
+Subject: [PATCH] servo: Wait for the cache entry in the network manager tests
+
+`test_cache_entries` and `test_clear_cache` read the HTTP cache as soon as the
+URL has changed. Upstream's cache lists a response when its headers arrive,
+which is always before that. Since "net: Rebuild the HTTP cache on
+http-cache-rules and a streaming store", ours lists it once the body has ended
+and the entry is committed, which can be later. The tests then rarely failed
+with an empty list.
+
+Wait for the entry in both tests, and close the server only afterwards.
+
+Validation: with the cache commit delayed by 500 ms (`tokio::time::sleep` before `writer.commit()` in components/net/http_cache/tee.rs), both tests fail without this commit and pass with it. Without the delay, 2000 runs each on a loaded machine found no failed assertion; before, test_clear_cache failed with 0 entries in 1 of 3500 runs. `./mach test-unit` passes (1298 tests).
+AI-assisted: Yes (agent session; diagnosed and written by the agent)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ components/servo/tests/network_manager.rs | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/components/servo/tests/network_manager.rs b/components/servo/tests/network_manager.rs
+index 292aad7c19a..aef15b2d4db 100644
+--- a/components/servo/tests/network_manager.rs
++++ b/components/servo/tests/network_manager.rs
+@@ -57,6 +57,8 @@ fn test_cache_entries() {
+     webview.load(url.as_url().clone());
+     let delegate_clone = delegate.clone();
+     servo_test.spin(move || !delegate_clone.url_changed.get());
++    // The cache lists a response once its body has ended, which can be after the URL changed.
++    servo_test.spin(|| network_manager.cache_entries().is_empty());
+ 
+     let _ = server.close();
+ 
+@@ -82,9 +84,10 @@ fn test_clear_cache() {
+ 
+     servo_test.spin(move || !delegate.url_changed.get());
+ 
+-    let _ = server.close();
+-
+     let network_manager = servo_test.servo().network_manager();
++    servo_test.spin(|| network_manager.cache_entries().is_empty());
++
++    let _ = server.close();
+ 
+     let cache_entries = network_manager.cache_entries();
+     assert_eq!(cache_entries.len(), 1);

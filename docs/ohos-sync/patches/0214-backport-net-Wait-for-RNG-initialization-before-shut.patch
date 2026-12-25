@@ -1,0 +1,129 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jonathan Schwender <schwenderjonathan@gmail.com>
+Date: Wed, 16 Dec 2026 10:45:23 +0000
+Subject: [PATCH] backport: net: Wait for RNG initialization before shutdown
+ (#50898)
+
+As an optimization for servo startup time, we previously moved the RNG
+initialization to another thread, since it takes a significant amount of
+time and doesn't need to block script. However, this can cause issues in
+fast executions of servo, e.g. in some unit-tests (rarely). If the RNG
+initialization happens during shutdown, after aws-lc destructors already
+have run, then an abort can be observed in aws-lc. Since we probably
+shouldn't initialize the RNG after shutdown, we now join the thread and
+avoid this race. In normal executions of servo this should not be
+observable, in some unit-tests this might prolong the runtime slightly.
+
+Testing: The aborts were previously (rarely) observed on
+`test_page_zoom`, but it's inherently racy so it's not really possible
+to add a reliable regression test for this. A too fast unit-test also
+wouldn't reproduce the issue, since the RNG initialization needs to race
+with the aws-lc destructors having run already to reproduce the abort.
+Fixes: #50874
+
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+
+Fork note: upstream 482d1b148b1, which came after Servo 0.8.0, backported
+without code changes. Here the abort shows up as a rare segfault of a short
+`servo` API test that has already passed. Drop this patch at the first sync
+onto a release that contains #50898.
+
+Validation: `test_page_zoom` segfaults at exit in 94 of 5000 runs without this commit and in 0 of 5000 with it, both measured at the same time, with the same median runtime (0.11 s). `./mach test-tidy`, `./mach clippy --locked`, `./mach test-unit` (1298 tests) and its doc tests, and the checked-release builds with crown and for OpenHarmony (default and harmonyos) pass.
+AI-assisted: Yes (agent session; the agent applied the upstream commit and added the fork note, Validation and these trailers)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ components/net/connector.rs | 13 ++++++++++---
+ components/servo/servo.rs   | 10 +++++++++-
+ 2 files changed, 19 insertions(+), 4 deletions(-)
+
+diff --git a/components/net/connector.rs b/components/net/connector.rs
+index b1bf34315b0..1eec745f1f8 100644
+--- a/components/net/connector.rs
++++ b/components/net/connector.rs
+@@ -7,6 +7,7 @@ use std::collections::hash_map::HashMap;
+ use std::convert::TryFrom;
+ use std::error::Error;
+ use std::sync::{Arc, LazyLock};
++use std::thread::JoinHandle;
+ use std::time::Duration;
+ use std::{fmt, io};
+ 
+@@ -421,8 +422,10 @@ static RUSTLS_PLATFORM_VERIFIER_CACHE: LazyLock<Arc<rustls_platform_verifier::Ve
+ /// which on my system takes around 30-50ms according to samply, spent in
+ /// `tree_jitter_initialize_once`. If we don't call this function, then
+ /// the initialization will happen much later, on a tokio runtime thread.
++/// The returned handle must be joined when servo exits, since aws-lc will abort
++/// if the seed happens after it's destructors ran, which can happen in fast runs.
+ #[inline]
+-pub fn prewarm_tls() {
++pub fn prewarm_tls() -> Option<JoinHandle<()>> {
+     #[servo_tracing::instrument]
+     fn prewarm_tls_impl() {
+         let mut sink = [0u8; 32];
+@@ -432,11 +435,15 @@ pub fn prewarm_tls() {
+         // since the resource manager thread will do that during startup.
+     }
+ 
+-    if let Err(error) = std::thread::Builder::new()
++    match std::thread::Builder::new()
+         .name("Net-TLS-prewarm".into())
+         .spawn(prewarm_tls_impl)
+     {
+-        warn!("Failed to spawn thread to prewarm TLS: {error:?}");
++        Ok(handle) => Some(handle),
++        Err(error) => {
++            warn!("Failed to spawn thread to prewarm TLS: {error:?}");
++            None
++        },
+     }
+ }
+ 
+diff --git a/components/servo/servo.rs b/components/servo/servo.rs
+index c9b851f7078..725328b5b39 100644
+--- a/components/servo/servo.rs
++++ b/components/servo/servo.rs
+@@ -6,6 +6,7 @@ use std::cell::{Cell, Ref, RefCell, RefMut};
+ use std::cmp::max;
+ use std::rc::{Rc, Weak};
+ use std::sync::Arc;
++use std::thread::JoinHandle;
+ use std::time::Duration;
+ 
+ use accesskit::ActionRequest;
+@@ -288,6 +289,9 @@ struct ServoInner {
+     /// Geolocation watches that have been handed to a GeolocationDelegate grouped by the pipeline
+     /// that asked for them.
+     geolocation_watches: RefCell<FxHashMap<PipelineId, Vec<GeolocationWatchId>>>,
++    /// This thread needs to be joined when exiting to prevent us initializing the RNG
++    /// during shutdown, which caused aborts.
++    tls_prewarm_thread: Option<JoinHandle<()>>,
+ }
+ 
+ impl ServoInner {
+@@ -965,6 +969,9 @@ impl Drop for ServoInner {
+         while self.spin_event_loop() {
+             std::thread::sleep(Duration::from_micros(500));
+         }
++        if let Some(join_handle) = self.tls_prewarm_thread.take() {
++            let _ = join_handle.join();
++        }
+     }
+ }
+ 
+@@ -1111,7 +1118,7 @@ impl Servo {
+             private_storage_threads.clone(),
+         );
+ 
+-        net::connector::prewarm_tls();
++        let tls_prewarm_thread = net::connector::prewarm_tls();
+ 
+         #[cfg(feature = "multiprocess")]
+         if opts::get().multiprocess {
+@@ -1146,6 +1153,7 @@ impl Servo {
+             pending_handled_input_events: Default::default(),
+             event_loop_waker,
+             geolocation_watches: Default::default(),
++            tls_prewarm_thread,
+         }))
+     }
+ 

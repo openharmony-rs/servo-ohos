@@ -234,6 +234,11 @@ those scripts (they need network access). `check_stack.py` runs each with
 208. `docs: record patches 205 to 208 in the stack manifest` — B · none · watch: -
 209. `backport: deps: Bump p521 to 0.14.1 and ecdsa to 0.17.1 (#50693)` — B · CI · watch: -
 210. `docs: record patches 209 to 210 in the stack manifest` — B · none · watch: -
+211. `backport: servo (unit tests): Don't cache favicon response (#49714)` — B · CI · watch: -
+212. `servo: Wait for the cache entry in the network manager tests` — B · CI · watch: components/servo/network_manager.rs
+213. `backport: storage: Update rusqlite to 0.44 and fork sea-query-rusqlite (#51076)` — B · CI · watch: -
+214. `backport: net: Wait for RNG initialization before shutdown (#50898)` — B · CI · watch: -
+215. `docs: record patches 211 to 215 in the stack manifest` — B · none · watch: -
 
 ## Sync log
 

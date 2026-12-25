@@ -1,0 +1,675 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jan Varga <jvarga@igalia.com>
+Date: Thu, 24 Dec 2026 05:54:35 +0000
+Subject: [PATCH] backport: storage: Update rusqlite to 0.44 and fork
+ sea-query-rusqlite (#51076)
+
+The rusqlite 0.38 which bundles SQLite 3.51.1 can deadlock when one
+thread
+closes a database while another one opens it. IndexedDB does that when a
+page
+deletes a database while a request is still running, and then all
+IndexedDB
+work hangs. This causes intermittent timeouts in the IndexedDB tests.
+SQLite
+fixed the deadlock in 3.51.2, and rusqlite 0.44 bundles 3.55.0.
+
+The latest sea-query-rusqlite still requires rusqlite 0.38:
+https://github.com/SeaQL/sea-query/issues/1130
+Fork it in third_party until it supports a newer version. The fork
+leaves out
+the bindings for optional value types, which Servo doesn't use.
+
+This also removes the exception for RUSTSEC-2026-0459, and updates
+hashlink to
+the version rusqlite uses.
+
+Testing: Existing unit and WPT tests. On mac,
+`idbcursor-request-source.any.js` timed out in 51 of 1000 runs before,
+and in
+none with this change.
+
+Signed-off-by: Jan Varga <jvarga@igalia.com>
+
+Fork note: upstream 463eb72c4b2, which came after Servo 0.8.0, backported by
+hand. On ohos-main the deadlock shows up as a timeout of servo-storage's
+`webstorage::clear_data_for_sites_local`. Differences to upstream:
+
+- components/vedro doesn't exist here, so its part is left out.
+- sea-query-rusqlite is listed in the workspace's members, because this fork
+  excludes third_party for the vendored crates there. The crate itself is
+  unchanged.
+- Cargo.lock is regenerated, with only the changes that rusqlite and hashlink
+  need.
+
+Builds with only the RDB backend don't contain SQLite and aren't affected.
+Drop this patch at the first sync onto a release that contains #51076.
+
+Validation: `webstorage::clear_data_for_sites_local` hangs in 68 of 5000 runs with SQLite 3.51.1 and in 0 of 5000 with this commit, both measured at the same time. `./mach test-tidy` passes without the RUSTSEC-2026-0459 exception. `./mach clippy --locked`, `./mach test-unit` (1298 tests) and its doc tests, and the checked-release builds with crown and for OpenHarmony (default and harmonyos) pass. WPT IndexedDB/ and webstorage/ on the checked-release build with SpiderMonkey: 874 tests, all as expected. A profile written by the old build opens in the new one with its localStorage and IndexedDB data, and the other way round.
+AI-assisted: Yes (agent session; backported by the agent, which left out the vedro part, added the workspace member and regenerated Cargo.lock)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ .github/dependabot.yml                        |   4 -
+ Cargo.lock                                    |  47 ++--
+ Cargo.toml                                    |   7 +-
+ components/storage/shared/mod.rs              |   4 +-
+ deny.toml                                     |   3 -
+ third_party/sea-query-rusqlite/Cargo.toml     |  18 ++
+ third_party/sea-query-rusqlite/LICENSE-APACHE | 201 ++++++++++++++++++
+ third_party/sea-query-rusqlite/LICENSE-MIT    |  25 +++
+ third_party/sea-query-rusqlite/src/lib.rs     | 109 ++++++++++
+ 9 files changed, 380 insertions(+), 38 deletions(-)
+ create mode 100644 third_party/sea-query-rusqlite/Cargo.toml
+ create mode 100644 third_party/sea-query-rusqlite/LICENSE-APACHE
+ create mode 100644 third_party/sea-query-rusqlite/LICENSE-MIT
+ create mode 100644 third_party/sea-query-rusqlite/src/lib.rs
+
+diff --git a/.github/dependabot.yml b/.github/dependabot.yml
+index 9561363f91b..4f6b15a9745 100644
+--- a/.github/dependabot.yml
++++ b/.github/dependabot.yml
+@@ -65,10 +65,6 @@ updates:
+         - rustls-webpki
+         - webpki-roots
+         - webpki-root-certs
+-    sea-query-related:
+-      patterns:
+-        - "sea-query"
+-        - "sea-query-rusqlite"
+     serde-related:
+       patterns:
+         - "serde"
+diff --git a/Cargo.lock b/Cargo.lock
+index cc61fdafbea..51ea86f2f94 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -3883,11 +3883,11 @@ dependencies = [
+ 
+ [[package]]
+ name = "hashlink"
+-version = "0.11.1"
++version = "0.12.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "824e001ac4f3012dd16a264bec811403a67ca9deb6c102fc5049b32c4574b35f"
++checksum = "8fe4badf6aa94b0c8888a01da97c6c5b5757556ca683880f3bc77ff3ca3d2aae"
+ dependencies = [
+- "hashbrown 0.16.1",
++ "hashbrown 0.17.1",
+ ]
+ 
+ [[package]]
+@@ -5106,12 +5106,13 @@ dependencies = [
+ 
+ [[package]]
+ name = "libsqlite3-sys"
+-version = "0.36.0"
++version = "0.41.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "95b4103cffefa72eb8428cb6b47d6627161e51c2739fc5e3b734584157bc642a"
++checksum = "7afda52a0fe64b054cb7027592478e1121f85e3a81cb767e9920eeb4578572aa"
+ dependencies = [
+  "cc",
+  "pkg-config",
++ "sqlite-wasm-rs",
+  "vcpkg",
+ ]
+ 
+@@ -7725,11 +7726,10 @@ dependencies = [
+ 
+ [[package]]
+ name = "rsqlite-vfs"
+-version = "0.1.1"
++version = "0.2.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "c51c9ae4df8a7fba42103df5c621fa3c37eccf3a3c650879e90fc48b11cc192c"
++checksum = "353b74f9810d5b085b6c42c9d86a5f0fdb795553235cdd48753b32e3809d18a7"
+ dependencies = [
+- "hashbrown 0.16.1",
+  "thiserror 2.0.21",
+ ]
+ 
+@@ -7765,9 +7765,9 @@ dependencies = [
+ 
+ [[package]]
+ name = "rusqlite"
+-version = "0.38.0"
++version = "0.44.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "f1c93dd1c9683b438c392c492109cb702b8090b2bfc8fed6f6e4eb4523f17af3"
++checksum = "18c59678a9392184cbb205d0b162dd5a96950101ed44679c7afbe676dd6e2cb9"
+ dependencies = [
+  "bitflags 2.13.2",
+  "fallible-iterator",
+@@ -7775,7 +7775,6 @@ dependencies = [
+  "hashlink",
+  "libsqlite3-sys",
+  "smallvec",
+- "sqlite-wasm-rs",
+ ]
+ 
+ [[package]]
+@@ -8043,16 +8042,6 @@ dependencies = [
+  "thiserror 2.0.21",
+ ]
+ 
+-[[package]]
+-name = "sea-query-rusqlite"
+-version = "0.8.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "1ec6038023c8517c623e5bf9606b3c54d40bc8296bb6b2986040428dd84deddd"
+-dependencies = [
+- "rusqlite",
+- "sea-query",
+-]
+-
+ [[package]]
+ name = "sec1"
+ version = "0.8.1"
+@@ -9786,6 +9775,14 @@ dependencies = [
+  "trait-set",
+ ]
+ 
++[[package]]
++name = "servo-sea-query-rusqlite"
++version = "0.8.0"
++dependencies = [
++ "rusqlite",
++ "sea-query",
++]
++
+ [[package]]
+ name = "servo-storage"
+ version = "0.8.0"
+@@ -9798,7 +9795,6 @@ dependencies = [
+  "rusqlite",
+  "rustc-hash 2.1.3",
+  "sea-query",
+- "sea-query-rusqlite",
+  "serde",
+  "servo-base",
+  "servo-config",
+@@ -9807,6 +9803,7 @@ dependencies = [
+  "servo-net-traits",
+  "servo-profile",
+  "servo-profile-traits",
++ "servo-sea-query-rusqlite",
+  "servo-storage-traits",
+  "servo-url",
+  "tempfile",
+@@ -10395,14 +10392,12 @@ checksum = "3a0219bd7d979d58245a4f41f695e1ac9f8befdffadd7f61f1bae9e39abc6620"
+ 
+ [[package]]
+ name = "sqlite-wasm-rs"
+-version = "0.5.5"
++version = "0.7.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "dc3efc0da82635d7e1ced0053bbbfa8c7ab9645d0bf36ceb4f7127bb85315d75"
++checksum = "96a699020b511fe064f00451f05c8730f19da4d06a1c979e601737569e8ab468"
+ dependencies = [
+  "cc",
+- "js-sys",
+  "rsqlite-vfs",
+- "wasm-bindgen",
+ ]
+ 
+ [[package]]
+diff --git a/Cargo.toml b/Cargo.toml
+index 7d4d14d5e42..2d7f1b58525 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -9,6 +9,7 @@ members = [
+     "ports/servoshell",
+     "tests/capi",
+     "tests/unit/*",
++    "third_party/sea-query-rusqlite",
+ ]
+ default-members = ["ports/servoshell"]
+ exclude = [".cargo", "support/crown", "third_party"]
+@@ -124,7 +125,7 @@ gstreamer-video = "0.25"
+ gstreamer-webrtc = { version = "0.25", features = ["v1_18"] }
+ half = "2"
+ harfbuzz-sys = { version = "0.8", default-features = false }
+-hashlink = "0.11"
++hashlink = "0.12"
+ headers = "0.4"
+ hilog = "0.2.2"
+ hitrace = { version = "0.2.0", features = ["api-19", "tracing-rs"] }
+@@ -223,14 +224,13 @@ regex = "1.12"
+ resvg = "0.48.1"
+ rfd = "0.17.2"
+ rsa = "=0.10.0-rc.19"
+-rusqlite = { version = "0.38", features = ["bundled"] }
++rusqlite = { version = "0.44", features = ["bundled"] }
+ rustc-demangle = "0.1"
+ rustc-hash = "2.1.2"
+ rustls = { version = "0.23", default-features = false, features = ["logging", "std", "tls12"] }
+ rustls-pki-types = "1.14"
+ rustls-platform-verifier = "0.7.0"
+ sea-query = { version = "1.0.1", default-features = false, features = ["backend-sqlite", "derive"] }
+-sea-query-rusqlite = "0.8.0"
+ selectors = "0.42.0"
+ serde = "1.0.228"
+ serde_bytes = "0.11"
+@@ -344,6 +344,7 @@ script_bindings = { package = "servo-script-bindings", version = "=0.8.0", path
+ script_traits = { package = "servo-script-traits", version = "=0.8.0", path = "components/shared/script" }
+ script_webcrypto = { package = "servo-script-webcrypto", version = "=0.8.0", path = "components/script_webcrypto" }
+ script_webgpu = { package = "servo-script-webgpu", version = "=0.8.0", path = "components/script_webgpu" }
++sea-query-rusqlite = { package = "servo-sea-query-rusqlite", version = "=0.8.0", path = "third_party/sea-query-rusqlite" }
+ servo = { version = "=0.8.0", path = "components/servo", default-features = false }
+ servo-allocator = { version = "=0.8.0", path = "components/allocator" }
+ servo-background-hang-monitor = { version = "=0.8.0", path = "components/background_hang_monitor" }
+diff --git a/components/storage/shared/mod.rs b/components/storage/shared/mod.rs
+index 442b315753d..4cef9d090df 100644
+--- a/components/storage/shared/mod.rs
++++ b/components/storage/shared/mod.rs
+@@ -86,7 +86,7 @@ pub(crate) fn is_sqlite_disk_full_error(error: &RusqliteError) -> bool {
+         RusqliteError::SqliteFailure(sqlite_err, _) => {
+             // High confidence "database or disk is full".
+             if sqlite_err.code == ffi::ErrorCode::DiskFull ||
+-                sqlite_err.extended_code == ffi::SQLITE_FULL
++                sqlite_err.extended_code.get() == ffi::SQLITE_FULL
+             {
+                 return true;
+             }
+@@ -94,7 +94,7 @@ pub(crate) fn is_sqlite_disk_full_error(error: &RusqliteError) -> bool {
+             // Only treat IO errors as quota-related if ENOSPC is present.
+             if saw_enospc &&
+                 matches!(
+-                    sqlite_err.extended_code,
++                    sqlite_err.extended_code.get(),
+                     ffi::SQLITE_IOERR |
+                         ffi::SQLITE_IOERR_WRITE |
+                         ffi::SQLITE_IOERR_FSYNC |
+diff --git a/deny.toml b/deny.toml
+index 5c821491ba3..6d26da9e2bf 100644
+--- a/deny.toml
++++ b/deny.toml
+@@ -50,9 +50,6 @@ ignore = [
+     # using `zbus`.
+     "RUSTSEC-2026-0372",
+ 
+-    # rusqlite can not be independently updated as sea-query-rusqlite needs update.
+-    "RUSTSEC-2026-0459",
+-
+     # chrono is unmaintained and will be replaced by probably jiff.
+     "RUSTSEC-2026-0543",
+     # The crate `cookie` 0.16 is used by `webdriver` 0.54.0,
+diff --git a/third_party/sea-query-rusqlite/Cargo.toml b/third_party/sea-query-rusqlite/Cargo.toml
+new file mode 100644
+index 00000000000..90f4330945c
+--- /dev/null
++++ b/third_party/sea-query-rusqlite/Cargo.toml
+@@ -0,0 +1,18 @@
++[package]
++name = "servo-sea-query-rusqlite"
++version.workspace = true
++authors = [ "Ivan Krivosheev <py.krivosheev@gmail.com>" ]
++edition.workspace = true
++publish.workspace = true
++description = "Binder traits for connecting sea-query with Rusqlite"
++license = "MIT OR Apache-2.0"
++repository.workspace = true
++categories = [ "database" ]
++keywords = [ "database", "sql", "sqlite" ]
++rust-version.workspace = true
++
++[lib]
++
++[dependencies]
++sea-query = { workspace = true }
++rusqlite = { workspace = true, features = ["fallible_uint"] }
+diff --git a/third_party/sea-query-rusqlite/LICENSE-APACHE b/third_party/sea-query-rusqlite/LICENSE-APACHE
+new file mode 100644
+index 00000000000..f8e5e5ea034
+--- /dev/null
++++ b/third_party/sea-query-rusqlite/LICENSE-APACHE
+@@ -0,0 +1,201 @@
++                              Apache License
++                        Version 2.0, January 2004
++                     http://www.apache.org/licenses/
++
++TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
++
++1. Definitions.
++
++   "License" shall mean the terms and conditions for use, reproduction,
++   and distribution as defined by Sections 1 through 9 of this document.
++
++   "Licensor" shall mean the copyright owner or entity authorized by
++   the copyright owner that is granting the License.
++
++   "Legal Entity" shall mean the union of the acting entity and all
++   other entities that control, are controlled by, or are under common
++   control with that entity. For the purposes of this definition,
++   "control" means (i) the power, direct or indirect, to cause the
++   direction or management of such entity, whether by contract or
++   otherwise, or (ii) ownership of fifty percent (50%) or more of the
++   outstanding shares, or (iii) beneficial ownership of such entity.
++
++   "You" (or "Your") shall mean an individual or Legal Entity
++   exercising permissions granted by this License.
++
++   "Source" form shall mean the preferred form for making modifications,
++   including but not limited to software source code, documentation
++   source, and configuration files.
++
++   "Object" form shall mean any form resulting from mechanical
++   transformation or translation of a Source form, including but
++   not limited to compiled object code, generated documentation,
++   and conversions to other media types.
++
++   "Work" shall mean the work of authorship, whether in Source or
++   Object form, made available under the License, as indicated by a
++   copyright notice that is included in or attached to the work
++   (an example is provided in the Appendix below).
++
++   "Derivative Works" shall mean any work, whether in Source or Object
++   form, that is based on (or derived from) the Work and for which the
++   editorial revisions, annotations, elaborations, or other modifications
++   represent, as a whole, an original work of authorship. For the purposes
++   of this License, Derivative Works shall not include works that remain
++   separable from, or merely link (or bind by name) to the interfaces of,
++   the Work and Derivative Works thereof.
++
++   "Contribution" shall mean any work of authorship, including
++   the original version of the Work and any modifications or additions
++   to that Work or Derivative Works thereof, that is intentionally
++   submitted to Licensor for inclusion in the Work by the copyright owner
++   or by an individual or Legal Entity authorized to submit on behalf of
++   the copyright owner. For the purposes of this definition, "submitted"
++   means any form of electronic, verbal, or written communication sent
++   to the Licensor or its representatives, including but not limited to
++   communication on electronic mailing lists, source code control systems,
++   and issue tracking systems that are managed by, or on behalf of, the
++   Licensor for the purpose of discussing and improving the Work, but
++   excluding communication that is conspicuously marked or otherwise
++   designated in writing by the copyright owner as "Not a Contribution."
++
++   "Contributor" shall mean Licensor and any individual or Legal Entity
++   on behalf of whom a Contribution has been received by Licensor and
++   subsequently incorporated within the Work.
++
++2. Grant of Copyright License. Subject to the terms and conditions of
++   this License, each Contributor hereby grants to You a perpetual,
++   worldwide, non-exclusive, no-charge, royalty-free, irrevocable
++   copyright license to reproduce, prepare Derivative Works of,
++   publicly display, publicly perform, sublicense, and distribute the
++   Work and such Derivative Works in Source or Object form.
++
++3. Grant of Patent License. Subject to the terms and conditions of
++   this License, each Contributor hereby grants to You a perpetual,
++   worldwide, non-exclusive, no-charge, royalty-free, irrevocable
++   (except as stated in this section) patent license to make, have made,
++   use, offer to sell, sell, import, and otherwise transfer the Work,
++   where such license applies only to those patent claims licensable
++   by such Contributor that are necessarily infringed by their
++   Contribution(s) alone or by combination of their Contribution(s)
++   with the Work to which such Contribution(s) was submitted. If You
++   institute patent litigation against any entity (including a
++   cross-claim or counterclaim in a lawsuit) alleging that the Work
++   or a Contribution incorporated within the Work constitutes direct
++   or contributory patent infringement, then any patent licenses
++   granted to You under this License for that Work shall terminate
++   as of the date such litigation is filed.
++
++4. Redistribution. You may reproduce and distribute copies of the
++   Work or Derivative Works thereof in any medium, with or without
++   modifications, and in Source or Object form, provided that You
++   meet the following conditions:
++
++   (a) You must give any other recipients of the Work or
++       Derivative Works a copy of this License; and
++
++   (b) You must cause any modified files to carry prominent notices
++       stating that You changed the files; and
++
++   (c) You must retain, in the Source form of any Derivative Works
++       that You distribute, all copyright, patent, trademark, and
++       attribution notices from the Source form of the Work,
++       excluding those notices that do not pertain to any part of
++       the Derivative Works; and
++
++   (d) If the Work includes a "NOTICE" text file as part of its
++       distribution, then any Derivative Works that You distribute must
++       include a readable copy of the attribution notices contained
++       within such NOTICE file, excluding those notices that do not
++       pertain to any part of the Derivative Works, in at least one
++       of the following places: within a NOTICE text file distributed
++       as part of the Derivative Works; within the Source form or
++       documentation, if provided along with the Derivative Works; or,
++       within a display generated by the Derivative Works, if and
++       wherever such third-party notices normally appear. The contents
++       of the NOTICE file are for informational purposes only and
++       do not modify the License. You may add Your own attribution
++       notices within Derivative Works that You distribute, alongside
++       or as an addendum to the NOTICE text from the Work, provided
++       that such additional attribution notices cannot be construed
++       as modifying the License.
++
++   You may add Your own copyright statement to Your modifications and
++   may provide additional or different license terms and conditions
++   for use, reproduction, or distribution of Your modifications, or
++   for any such Derivative Works as a whole, provided Your use,
++   reproduction, and distribution of the Work otherwise complies with
++   the conditions stated in this License.
++
++5. Submission of Contributions. Unless You explicitly state otherwise,
++   any Contribution intentionally submitted for inclusion in the Work
++   by You to the Licensor shall be under the terms and conditions of
++   this License, without any additional terms or conditions.
++   Notwithstanding the above, nothing herein shall supersede or modify
++   the terms of any separate license agreement you may have executed
++   with Licensor regarding such Contributions.
++
++6. Trademarks. This License does not grant permission to use the trade
++   names, trademarks, service marks, or product names of the Licensor,
++   except as required for reasonable and customary use in describing the
++   origin of the Work and reproducing the content of the NOTICE file.
++
++7. Disclaimer of Warranty. Unless required by applicable law or
++   agreed to in writing, Licensor provides the Work (and each
++   Contributor provides its Contributions) on an "AS IS" BASIS,
++   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
++   implied, including, without limitation, any warranties or conditions
++   of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
++   PARTICULAR PURPOSE. You are solely responsible for determining the
++   appropriateness of using or redistributing the Work and assume any
++   risks associated with Your exercise of permissions under this License.
++
++8. Limitation of Liability. In no event and under no legal theory,
++   whether in tort (including negligence), contract, or otherwise,
++   unless required by applicable law (such as deliberate and grossly
++   negligent acts) or agreed to in writing, shall any Contributor be
++   liable to You for damages, including any direct, indirect, special,
++   incidental, or consequential damages of any character arising as a
++   result of this License or out of the use or inability to use the
++   Work (including but not limited to damages for loss of goodwill,
++   work stoppage, computer failure or malfunction, or any and all
++   other commercial damages or losses), even if such Contributor
++   has been advised of the possibility of such damages.
++
++9. Accepting Warranty or Additional Liability. While redistributing
++   the Work or Derivative Works thereof, You may choose to offer,
++   and charge a fee for, acceptance of support, warranty, indemnity,
++   or other liability obligations and/or rights consistent with this
++   License. However, in accepting such obligations, You may act only
++   on Your own behalf and on Your sole responsibility, not on behalf
++   of any other Contributor, and only if You agree to indemnify,
++   defend, and hold each Contributor harmless for any liability
++   incurred by, or claims asserted against, such Contributor by reason
++   of your accepting any such warranty or additional liability.
++
++END OF TERMS AND CONDITIONS
++
++APPENDIX: How to apply the Apache License to your work.
++
++   To apply the Apache License to your work, attach the following
++   boilerplate notice, with the fields enclosed by brackets "[]"
++   replaced with your own identifying information. (Don't include
++   the brackets!)  The text should be enclosed in the appropriate
++   comment syntax for the file format. We also recommend that a
++   file or class name and description of purpose be included on the
++   same "printed page" as the copyright notice for easier
++   identification within third-party archives.
++
++Copyright [yyyy] [name of copyright owner]
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++	http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
+\ No newline at end of file
+diff --git a/third_party/sea-query-rusqlite/LICENSE-MIT b/third_party/sea-query-rusqlite/LICENSE-MIT
+new file mode 100644
+index 00000000000..14bf0d7d5d8
+--- /dev/null
++++ b/third_party/sea-query-rusqlite/LICENSE-MIT
+@@ -0,0 +1,25 @@
++Copyright (c) 2020 Tsang Hao Fung
++
++Permission is hereby granted, free of charge, to any
++person obtaining a copy of this software and associated
++documentation files (the "Software"), to deal in the
++Software without restriction, including without
++limitation the rights to use, copy, modify, merge,
++publish, distribute, sublicense, and/or sell copies of
++the Software, and to permit persons to whom the Software
++is furnished to do so, subject to the following
++conditions:
++
++The above copyright notice and this permission notice
++shall be included in all copies or substantial portions
++of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
++ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
++TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
++PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
++SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
++CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
++OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
++IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
++DEALINGS IN THE SOFTWARE.
+\ No newline at end of file
+diff --git a/third_party/sea-query-rusqlite/src/lib.rs b/third_party/sea-query-rusqlite/src/lib.rs
+new file mode 100644
+index 00000000000..ef3572c792c
+--- /dev/null
++++ b/third_party/sea-query-rusqlite/src/lib.rs
+@@ -0,0 +1,109 @@
++// Forked from sea-query-rusqlite 0.8.0 (MIT OR Apache-2.0):
++// https://github.com/SeaQL/sea-query/tree/f4f75ea470ce25572f3d3c856d6ebf1b10d6f62f/sea-query-rusqlite
++//
++// Adapted for rusqlite 0.44, without the bindings for optional value types.
++//
++// The upstream crate still requires rusqlite 0.38:
++// https://github.com/SeaQL/sea-query/issues/1130
++// SQLite updates already have to wait for a rusqlite release. Waiting for this
++// crate as well delays them too much, especially security fixes.
++//
++// This can go away when upstream supports a recent rusqlite, or when Servo
++// doesn't use SeaQuery anymore.
++
++#![forbid(unsafe_code)]
++
++pub use rusqlite;
++use rusqlite::types::{Assign, Null};
++use rusqlite::{Result, ToSql};
++use sea_query::query::*;
++use sea_query::{OptionEnum, QueryBuilder, Value};
++
++#[derive(Clone, Debug, PartialEq)]
++pub struct RusqliteValue(pub sea_query::Value);
++#[derive(Clone, Debug, PartialEq)]
++pub struct RusqliteValues(pub Vec<RusqliteValue>);
++
++impl RusqliteValues {
++    pub fn as_params(&self) -> Vec<&dyn ToSql> {
++        self.0
++            .iter()
++            .map(|x| {
++                let y: &dyn ToSql = x;
++                y
++            })
++            .collect()
++    }
++}
++
++pub trait RusqliteBinder {
++    fn build_rusqlite<T: QueryBuilder>(&self, query_builder: T) -> (String, RusqliteValues);
++}
++
++macro_rules! impl_rusqlite_binder {
++    ($l:ident) => {
++        impl RusqliteBinder for $l {
++            fn build_rusqlite<T: QueryBuilder>(
++                &self,
++                query_builder: T,
++            ) -> (String, RusqliteValues) {
++                let (query, values) = self.build(query_builder);
++                (
++                    query,
++                    RusqliteValues(values.into_iter().map(RusqliteValue).collect()),
++                )
++            }
++        }
++    };
++}
++
++impl_rusqlite_binder!(SelectStatement);
++impl_rusqlite_binder!(UpdateStatement);
++impl_rusqlite_binder!(InsertStatement);
++impl_rusqlite_binder!(DeleteStatement);
++impl_rusqlite_binder!(WithQuery);
++
++impl ToSql for RusqliteValue {
++    fn to_sql(&self, out: Assign<'_>) -> Result<()> {
++        macro_rules! opt_string_to_sql {
++            ( $v: expr ) => {
++                match $v {
++                    Some(v) => v.to_sql(out),
++                    None => Null.to_sql(out),
++                }
++            };
++        }
++
++        match &self.0 {
++            Value::Bool(v) => v.to_sql(out),
++            Value::TinyInt(v) => v.to_sql(out),
++            Value::SmallInt(v) => v.to_sql(out),
++            Value::Int(v) => v.to_sql(out),
++            Value::BigInt(v) => v.to_sql(out),
++            Value::TinyUnsigned(v) => v.to_sql(out),
++            Value::SmallUnsigned(v) => v.to_sql(out),
++            Value::Unsigned(v) => v.to_sql(out),
++            Value::BigUnsigned(v) => v.to_sql(out),
++            Value::Float(v) => v.to_sql(out),
++            Value::Double(v) => v.to_sql(out),
++            Value::String(v) => match v {
++                Some(v) => v.as_str().to_sql(out),
++                None => Null.to_sql(out),
++            },
++            Value::Enum(v) => match v {
++                OptionEnum::Some(v) => v.value.as_ref().to_sql(out),
++                OptionEnum::None(_) => Null.to_sql(out),
++            },
++            Value::Char(v) => opt_string_to_sql!(v.map(|v| v.to_string())),
++            Value::Bytes(v) => match v {
++                Some(v) => v.as_slice().to_sql(out),
++                None => Null.to_sql(out),
++            },
++            // Embedders may enable additional SeaQuery value types through feature unification.
++            #[allow(unreachable_patterns)]
++            _ => Err(rusqlite::Error::ToSqlConversionFailure(
++                "unsupported SeaQuery value type".into(),
++            )),
++        }
++    }
++}

@@ -1,0 +1,101 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Euclid Ye <yezhizhenjiakang@gmail.com>
+Date: Sun, 8 Nov 2026 11:57:05 +0000
+Subject: [PATCH] backport: servo (unit tests): Don't cache favicon response
+ (#49714)
+
+The two unit tests are flaky in same way for having the same handler.
+When we spin until url_changed, we may or may have not received response
+for fallback favicon request.
+To play safe, let's just configure server to specify
+[no-store](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Cache-Control#no-store)
+in response.
+We also extract handler into a common function.
+
+Testing: Running 30 times locally always PASS. I do OOM in initial build
+tho :(
+Fixes: https://github.com/servo/servo/issues/49713
+
+Signed-off-by: Euclid Ye <yezhizhenjiakang@gmail.com>
+
+Fork note: upstream 07cea4a0949, which came after Servo 0.8.0, backported
+without code changes. Drop this patch at the first sync onto a release that
+contains #49714.
+
+Validation: `./mach test-unit` passes with this commit and the next one (1298 tests).
+AI-assisted: Yes (agent session; the agent applied the upstream commit and added the fork note, Validation and these trailers)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ components/servo/tests/network_manager.rs | 45 +++++++++++------------
+ 1 file changed, 21 insertions(+), 24 deletions(-)
+
+diff --git a/components/servo/tests/network_manager.rs b/components/servo/tests/network_manager.rs
+index 607cbd94497..292aad7c19a 100644
+--- a/components/servo/tests/network_manager.rs
++++ b/components/servo/tests/network_manager.rs
+@@ -15,6 +15,25 @@ use servo::{CacheEntry, WebViewBuilder};
+ 
+ use crate::common::{ServoTest, WebViewDelegateImpl, evaluate_javascript};
+ 
++fn cacheable_response_handler(
++    request: HyperRequest<Incoming>,
++    response: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>,
++) {
++    static MESSAGE: &'static [u8] = b"<!DOCTYPE html>\nHello";
++    // Don't cache response for fallback fetch for `favicon`.
++    if request.uri().path() == "/favicon.ico" {
++        response
++            .headers_mut()
++            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
++        return;
++    }
++    response.headers_mut().insert(
++        header::CACHE_CONTROL,
++        HeaderValue::from_static("max-age=3600"),
++    );
++    *response.body_mut() = make_body(MESSAGE.to_vec());
++}
++
+ #[test]
+ fn test_cache_entries() {
+     let servo_test = ServoTest::new();
+@@ -31,18 +50,7 @@ fn test_cache_entries() {
+     let cache_entries = network_manager.cache_entries();
+     assert_eq!(cache_entries.len(), 0);
+ 
+-    static MESSAGE: &'static [u8] = b"<!DOCTYPE html>\nHello";
+-    let handler =
+-        move |_: HyperRequest<Incoming>,
+-              response: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>| {
+-            response.headers_mut().insert(
+-                header::CACHE_CONTROL,
+-                HeaderValue::from_static("max-age=3600"),
+-            );
+-            *response.body_mut() = make_body(MESSAGE.to_vec());
+-        };
+-
+-    let (server, url) = make_server(handler);
++    let (server, url) = make_server(cacheable_response_handler);
+     let port = url.port().unwrap();
+ 
+     delegate.reset();
+@@ -63,18 +71,7 @@ fn test_cache_entries() {
+ fn test_clear_cache() {
+     let servo_test = ServoTest::new();
+ 
+-    static MESSAGE: &'static [u8] = b"<!DOCTYPE html>\nHello";
+-
+-    let handler =
+-        move |_: HyperRequest<Incoming>,
+-              response: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>| {
+-            response.headers_mut().insert(
+-                header::CACHE_CONTROL,
+-                HeaderValue::from_static("max-age=3600"),
+-            );
+-            *response.body_mut() = make_body(MESSAGE.to_vec());
+-        };
+-    let (server, url) = make_server(handler);
++    let (server, url) = make_server(cacheable_response_handler);
+ 
+     let delegate = Rc::new(WebViewDelegateImpl::default());
+ 
