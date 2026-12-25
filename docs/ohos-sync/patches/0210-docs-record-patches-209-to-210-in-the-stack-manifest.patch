@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jonathan Schwender <schwenderjonathan@gmail.com>
+Date: Fri, 25 Dec 2026 13:00:42 +0000
+Subject: [PATCH] docs: record patches 209 to 210 in the stack manifest
+
+The p521 bump for RUSTSEC-2026-0662 (209), a backport of an upstream
+commit. Tier B with CI coverage.
+
+Validation: `uv run docs/ohos-sync/check_integrity.py` passes.
+AI-assisted: Yes (agent session; written by the agent)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ docs/ohos-sync/STACK.md | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/docs/ohos-sync/STACK.md b/docs/ohos-sync/STACK.md
+index a52a6cd297c..5ccf196656d 100644
+--- a/docs/ohos-sync/STACK.md
++++ b/docs/ohos-sync/STACK.md
+@@ -232,6 +232,8 @@ those scripts (they need network access). `check_stack.py` runs each with
+ 206. `servo: List the bytecode cache tests as ignored on QuickJS` — B · CI · watch: -
+ 207. `ci: Run the unit tests on QuickJS` — B · CI · watch: -
+ 208. `docs: record patches 205 to 208 in the stack manifest` — B · none · watch: -
++209. `backport: deps: Bump p521 to 0.14.1 and ecdsa to 0.17.1 (#50693)` — B · CI · watch: -
++210. `docs: record patches 209 to 210 in the stack manifest` — B · none · watch: -
+ 
+ ## Sync log
+ 
