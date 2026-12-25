@@ -232,6 +232,8 @@ those scripts (they need network access). `check_stack.py` runs each with
 206. `servo: List the bytecode cache tests as ignored on QuickJS` — B · CI · watch: -
 207. `ci: Run the unit tests on QuickJS` — B · CI · watch: -
 208. `docs: record patches 205 to 208 in the stack manifest` — B · none · watch: -
+209. `backport: deps: Bump p521 to 0.14.1 and ecdsa to 0.17.1 (#50693)` — B · CI · watch: -
+210. `docs: record patches 209 to 210 in the stack manifest` — B · none · watch: -
 
 ## Sync log
 
