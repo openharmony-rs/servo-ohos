@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jonathan Schwender <schwenderjonathan@gmail.com>
+Date: Fri, 25 Dec 2026 09:02:02 +0000
+Subject: [PATCH] quickjs: Bump servo-quickjs for two fixes that the unit tests
+ need
+
+servo-quickjs b023585 brings, since 99de250,
+openharmony-rs/servo-quickjs#55:
+
+- JS_DefineDebuggerObject leaves a requested interrupt pending. The
+  shim installs its Debugger emulation by running script, which the
+  interrupt terminated, so a script thread that was told to exit while
+  it started failed the assertion on the result in DebuggerGlobalScope
+  and panicked. Two webview tests that drop a web view right after
+  creating it timed out that way.
+- LeaveRealm makes the old realm current after leaves that a resumed
+  panic skipped, as SpiderMonkey's does. The callback setup calls
+  EnterRealm and LeaveRealm without a guard, so with debug assertions a
+  panic in a native ended in an abort in the shim's LeaveRealm instead
+  of a panic of the script thread: the test of a panic in a web view
+  aborted.
+
+Other built-ins can still take a requested interrupt where SpiderMonkey
+runs no script (openharmony-rs/servo-quickjs#56).
+
+Validation: with this pin and the two patches after it, `./mach test-unit --profile checked-release --js-engine quickjs --nextest-profile ci` passes in 2 runs with the workflow step's environment (1283 tests pass, 15 are skipped, no test needs a retry); with the old pin the same command fails: the test of a panic in a web view aborts and a webview test times out, in all 3 tries each. Linux release build with `--js-engine quickjs`: `./mach smoketest` and `./mach test-devtools` (102 passed, 7 expected failures) pass, and so does tests/gc/lazy-binding/run.sh on a build with `alloc_stub,materialize_stats,js/lazy-binding`. `./mach build --ohos --profile checked-release --js-engine quickjs` builds and packages a signed HAP; it was not run on a device. The SpiderMonkey builds don't read the changed file. The whole WPT suite was not run on this commit locally: CI runs it with QuickJS for a pin change.
+AI-assisted: Yes (agent session; the agent bumped the pin, wrote this message and ran the checks above)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ support/quickjs/cargo-config.toml | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/support/quickjs/cargo-config.toml b/support/quickjs/cargo-config.toml
+index fcc12371607..94e895f511d 100644
+--- a/support/quickjs/cargo-config.toml
++++ b/support/quickjs/cargo-config.toml
+@@ -10,4 +10,4 @@
+ SERVO_QUICKJS_DEBUGGER = "1"
+ 
+ [patch.crates-io]
+-mozjs = { git = "https://github.com/openharmony-rs/servo-quickjs.git", rev = "99de250dff765e6f28c5b83c63cfd12df6ece019" }
++mozjs = { git = "https://github.com/openharmony-rs/servo-quickjs.git", rev = "b02358547c7f901ff9a183a6d42bf9a5f2646bdc" }

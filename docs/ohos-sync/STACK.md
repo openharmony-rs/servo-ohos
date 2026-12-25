@@ -228,6 +228,10 @@ those scripts (they need network access). `check_stack.py` runs each with
 202. `docs: record patches 186 to 202 in the stack manifest` — B · none · watch: -
 203. `quickjs: Bump servo-quickjs for the faster compiler and interpreter` — B · CI · watch: -
 204. `docs: record patches 203 to 204 in the stack manifest` — B · none · watch: -
+205. `quickjs: Bump servo-quickjs for two fixes that the unit tests need` — B · CI · watch: -
+206. `servo: List the bytecode cache tests as ignored on QuickJS` — B · CI · watch: -
+207. `ci: Run the unit tests on QuickJS` — B · CI · watch: -
+208. `docs: record patches 205 to 208 in the stack manifest` — B · none · watch: -
 
 ## Sync log
 

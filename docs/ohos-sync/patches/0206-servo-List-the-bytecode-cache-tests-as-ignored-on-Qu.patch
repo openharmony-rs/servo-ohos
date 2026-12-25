@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jonathan Schwender <schwenderjonathan@gmail.com>
+Date: Fri, 25 Dec 2026 04:44:27 +0000
+Subject: [PATCH] servo: List the bytecode cache tests as ignored on QuickJS
+
+QuickJS builds don't cache bytecode: they build the stub in
+code_cache_unsupported.rs. Each phase of these tests waits for a cache
+event that never comes there, so all 15 tests run into the test
+timeout of 20 seconds.
+
+Their harness now treats them as ignored in builds with the js-quickjs
+feature: it lists and runs them only with --ignored, so a unit test run
+on QuickJS reports them as skipped, a run of the ignored tests really
+runs them, and the binary started by hand runs none. Builds on
+SpiderMonkey list and run them as before. The patch that enables the
+cache on QuickJS removes the condition again.
+
+Validation: `./mach test-unit --profile checked-release --js-engine quickjs --nextest-profile ci` reports the 15 tests as skipped, where they timed out before. `./mach test-unit --profile checked-release` on SpiderMonkey runs 1298 tests, the 15 among them, and all pass; clippy passes, and so did its `--doc` run, the crown build and both OpenHarmony checked-release builds with signed HAPs, which don't build this file, on the first version of this patch. Started by hand, the QuickJS test binary runs nothing without `--ignored`; with `--ignored --exact` it runs the named test, which fails.
+AI-assisted: Yes (agent session; written and tested by the agent)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ components/servo/tests/code_cache.rs | 16 +++++++++++-----
+ 1 file changed, 11 insertions(+), 5 deletions(-)
+
+diff --git a/components/servo/tests/code_cache.rs b/components/servo/tests/code_cache.rs
+index a1513a416ea..49458d47b56 100644
+--- a/components/servo/tests/code_cache.rs
++++ b/components/servo/tests/code_cache.rs
+@@ -771,15 +771,21 @@ fn main() {
+ 
+     // See nextest custom test harness requirements:
+     // <https://nexte.st/docs/design/custom-test-harnesses/>
+-    if args.iter().any(|arg| arg == "--ignored") {
+-        return;
+-    }
++    let ignored = args.iter().any(|arg| arg == "--ignored");
++    // QuickJS builds don't cache bytecode, so there the tests are ignored: listed and run only
++    // with `--ignored`.
++    let requested = ignored == cfg!(feature = "js-quickjs");
+     if args.iter().any(|arg| arg == "--list") {
+-        for (name, _) in TESTS {
+-            println!("{name}: test");
++        if requested {
++            for (name, _) in TESTS {
++                println!("{name}: test");
++            }
+         }
+         return;
+     }
++    if !requested {
++        return;
++    }
+     let exact = args.iter().any(|arg| arg == "--exact");
+     let filters: Vec<_> = args[1..]
+         .iter()

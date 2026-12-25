@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jonathan Schwender <schwenderjonathan@gmail.com>
+Date: Fri, 25 Dec 2026 04:44:28 +0000
+Subject: [PATCH] ci: Run the unit tests on QuickJS
+
+No job ran Servo's unit tests on QuickJS: the QuickJS job builds, runs
+the smoketest, the devtools tests and WPT, and the unit test jobs build
+with SpiderMonkey. A first run on QuickJS found 18 tests that fail
+there: the 15 tests of the bytecode cache, which QuickJS builds don't
+have, two webview tests that panic at shutdown when the exit signal
+interrupts the install of the debugger emulation, and with debug
+assertions the test of a panic in a web view, which aborts in the
+shim's LeaveRealm. The previous patches ignore the first group and
+bump servo-quickjs for fixes of the other two.
+
+The step uses the retries and locale of the Linux unit test step. It
+runs after the devtools tests and before the lazy-binding build, which
+rebuilds the same profile with other features. On GitHub's runners the
+job now installs cargo-nextest the way the Linux job does, as its
+bootstrap step skips it; the image of the self-hosted runners has the
+same version. The doc tests are left to the SpiderMonkey jobs.
+
+Validation: `./mach test-unit --profile checked-release --js-engine quickjs --nextest-profile ci` with the step's environment, 10 runs: 1283 tests run, 1283 pass, 15 are skipped, no test needs a retry. Without the servo-quickjs fixes the same command fails: one webview test times out in all 3 tries and the test of a panic in a web view aborts in all 3. In CI the step passed on a self-hosted runner with the first version of this patch, which had no install step. The install step is the Linux job's and has not run yet: it needs a run on one of GitHub's runners. `./mach test-scripts` passes; `./mach test-tidy` reports only the known p521 advisory.
+AI-assisted: Yes (agent session; written and tested by the agent)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ .github/workflows/quickjs.yml | 22 +++++++++++++++++-----
+ python/servo/pr_jobs.py       |  4 ++--
+ 2 files changed, 19 insertions(+), 7 deletions(-)
+
+diff --git a/.github/workflows/quickjs.yml b/.github/workflows/quickjs.yml
+index 14b15e7f67f..1c017601d52 100644
+--- a/.github/workflows/quickjs.yml
++++ b/.github/workflows/quickjs.yml
+@@ -1,9 +1,9 @@
+ # Builds servoshell on the QuickJS mozjs shim (openharmony-rs/servo-quickjs), and runs the devtools
+-# tests and WPT with it, against the expectations with their `js_engine == "quickjs"` conditions.
+-# Pull requests run WPT on the directories of the Linux WPT job, and the whole suite when they change
+-# the shim pin (python/servo/pr_jobs.py). The merge queue runs both QuickJS builds, the eager
+-# smoketest and devtools tests, and the lazy-binding regression suite. ohos-main-wpt.yml runs
+-# the whole WPT suite on every ohos-main push.
++# tests, the unit tests and WPT with it, WPT against the expectations with their
++# `js_engine == "quickjs"` conditions. Pull requests run WPT on the directories of the Linux WPT job,
++# and the whole suite when they change the shim pin (python/servo/pr_jobs.py). The merge queue runs
++# both QuickJS builds, the eager smoketest, devtools tests and unit tests, and the lazy-binding
++# regression suite. ohos-main-wpt.yml runs the whole WPT suite on every ohos-main push.
+ name: QuickJS
+ on:
+   workflow_call:
+@@ -85,6 +85,12 @@ jobs:
+       - name: Change Mirror Priorities
+         if: ${{ runner.environment != 'self-hosted' }}
+         uses: ./.github/actions/apt-mirrors
++      # The self-hosted runners have the same cargo-nextest.
++      - name: Install cargo nextest
++        if: ${{ runner.environment != 'self-hosted' }}
++        uses: taiki-e/install-action@v2
++        with:
++          tool: nextest@0.9.140
+       - name: Bootstrap dependencies
+         if: ${{ runner.environment != 'self-hosted' }}
+         timeout-minutes: 30
+@@ -139,6 +145,12 @@ jobs:
+       - name: Devtools tests
+         timeout-minutes: 15
+         run: ./mach test-devtools --profile "$PROFILE"
++      # The bytecode cache's tests are ignored: QuickJS builds don't cache bytecode.
++      - name: Unit tests
++        env:
++          NEXTEST_RETRIES: 2 # https://github.com/servo/servo/issues/30683
++          LANG: en-US
++        run: ./mach test-unit --profile "$PROFILE" --js-engine quickjs --nextest-profile ci
+       # Package and test the default build first. The second build writes to the same profile.
+       - name: Build with lazy DOM binding
+         run: ./mach build --profile "$PROFILE" --js-engine quickjs --features alloc_stub,materialize_stats,js/lazy-binding
+diff --git a/python/servo/pr_jobs.py b/python/servo/pr_jobs.py
+index 886766daf3d..fb191649ebd 100644
+--- a/python/servo/pr_jobs.py
++++ b/python/servo/pr_jobs.py
+@@ -12,8 +12,8 @@
+ Every pull request runs the Linux unit tests and lint. On top of that:
+ 
+ - OHOS code: the OHOS build. The Linux WPT run never executes that code.
+-- The QuickJS workflow or the servo-quickjs pin: the QuickJS build, its devtools tests and the whole
+-  QuickJS WPT suite.
++- The QuickJS workflow or the servo-quickjs pin: the QuickJS build, its devtools and unit tests and the
++  whole QuickJS WPT suite.
+ - WPT tests or expectations: a Linux WPT run of the directories of those tests, with SpiderMonkey
+   and QuickJS, or of the whole suites for more than `MAX_DIRECTORIES` directories. `./mach test-wpt`
+   ignores `tests/wpt/include.ini` when it is given paths, so the run is told which directories
