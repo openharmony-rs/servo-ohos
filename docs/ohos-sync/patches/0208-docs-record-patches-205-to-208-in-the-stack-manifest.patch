@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jonathan Schwender <schwenderjonathan@gmail.com>
+Date: Fri, 25 Dec 2026 09:02:09 +0000
+Subject: [PATCH] docs: record patches 205 to 208 in the stack manifest
+
+The servo-quickjs pin moves to the shim's fixes for an interrupted
+debugger install and for LeaveRealm after a resumed panic (205), the
+bytecode cache's tests are listed as ignored on QuickJS (206) and the
+QuickJS job runs the unit tests (207). Tier B with CI coverage.
+
+Validation: `uv run docs/ohos-sync/check_integrity.py` and `uv run docs/ohos-sync/check_stack.py base/2026-11-09` pass.
+AI-assisted: Yes (agent session; written by the agent)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ docs/ohos-sync/STACK.md | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/docs/ohos-sync/STACK.md b/docs/ohos-sync/STACK.md
+index 1a177211dd1..a52a6cd297c 100644
+--- a/docs/ohos-sync/STACK.md
++++ b/docs/ohos-sync/STACK.md
+@@ -228,6 +228,10 @@ those scripts (they need network access). `check_stack.py` runs each with
+ 202. `docs: record patches 186 to 202 in the stack manifest` — B · none · watch: -
+ 203. `quickjs: Bump servo-quickjs for the faster compiler and interpreter` — B · CI · watch: -
+ 204. `docs: record patches 203 to 204 in the stack manifest` — B · none · watch: -
++205. `quickjs: Bump servo-quickjs for two fixes that the unit tests need` — B · CI · watch: -
++206. `servo: List the bytecode cache tests as ignored on QuickJS` — B · CI · watch: -
++207. `ci: Run the unit tests on QuickJS` — B · CI · watch: -
++208. `docs: record patches 205 to 208 in the stack manifest` — B · none · watch: -
+ 
+ ## Sync log
+ 
