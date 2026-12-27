@@ -239,6 +239,8 @@ those scripts (they need network access). `check_stack.py` runs each with
 213. `backport: storage: Update rusqlite to 0.44 and fork sea-query-rusqlite (#51076)` — B · CI · watch: -
 214. `backport: net: Wait for RNG initialization before shutdown (#50898)` — B · CI · watch: -
 215. `docs: record patches 211 to 215 in the stack manifest` — B · none · watch: -
+216. `quickjs: Bump servo-quickjs for five fixes to bytecode and modules` — B · CI · watch: -
+217. `docs: record patches 216 to 217 in the stack manifest` — B · none · watch: -
 
 ## Sync log
 

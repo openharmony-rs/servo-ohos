@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jonathan Schwender <schwenderjonathan@gmail.com>
+Date: Sun, 27 Dec 2026 08:33:41 +0000
+Subject: [PATCH] docs: record patches 216 to 217 in the stack manifest
+
+The servo-quickjs pin moves to the shim's fixes for module export names,
+bytecode writes, import attributes, modules dropped before they are
+linked and frontend stack quotas (216). Tier B with CI coverage.
+
+Validation: `uv run docs/ohos-sync/check_integrity.py` and `uv run docs/ohos-sync/check_stack.py base/2026-11-09` pass.
+AI-assisted: Yes (agent session; written by the agent)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ docs/ohos-sync/STACK.md | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/docs/ohos-sync/STACK.md b/docs/ohos-sync/STACK.md
+index dffcd0ed59b..4c098e2acb3 100644
+--- a/docs/ohos-sync/STACK.md
++++ b/docs/ohos-sync/STACK.md
+@@ -239,6 +239,8 @@ those scripts (they need network access). `check_stack.py` runs each with
+ 213. `backport: storage: Update rusqlite to 0.44 and fork sea-query-rusqlite (#51076)` — B · CI · watch: -
+ 214. `backport: net: Wait for RNG initialization before shutdown (#50898)` — B · CI · watch: -
+ 215. `docs: record patches 211 to 215 in the stack manifest` — B · none · watch: -
++216. `quickjs: Bump servo-quickjs for five fixes to bytecode and modules` — B · CI · watch: -
++217. `docs: record patches 216 to 217 in the stack manifest` — B · none · watch: -
+ 
+ ## Sync log
+ 
