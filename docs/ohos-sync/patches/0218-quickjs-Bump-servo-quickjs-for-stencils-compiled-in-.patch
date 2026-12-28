@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jonathan Schwender <schwenderjonathan@gmail.com>
+Date: Mon, 28 Dec 2026 12:01:49 +0000
+Subject: [PATCH] quickjs: Bump servo-quickjs for stencils compiled in the
+ page's realm
+
+servo-quickjs 03e3828 brings, since 42bff13,
+openharmony-rs/servo-quickjs#60:
+
+- A script or module compiled to a stencil with a context is compiled
+  in the caller's realm, and its first instantiation takes the code as
+  it is. Before, it was compiled in a runtime of its own and written to
+  bytecode, which the instantiation read. The stencil writes its
+  bytecode when an encoding, a second instantiation or the end of a
+  collection of delazifications needs it.
+- Functions keep a range in one copy of their script's text instead of
+  a copy each. This changes the bytecode version and the stencil
+  format.
+- Decoding a stencil can leave the bytecode in the caller's buffer.
+- Bytecode writes a string that fits in a byte as an 8-bit string.
+
+The shim's mozjs version and manifests are unchanged.
+
+Validation: `./mach test-unit --profile checked-release --js-engine quickjs --nextest-profile ci` passes on this commit (1283 tests; the bytecode cache's 15 are still ignored here). The pinned commit's tree equals the tree on which the shim's own gates passed (tests, also under ASan, lint, test262, contract, fuzz smoke). The SpiderMonkey builds don't read the changed file.
+AI-assisted: Yes (agent session; the agent bumped the pin and wrote this message)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ support/quickjs/cargo-config.toml | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/support/quickjs/cargo-config.toml b/support/quickjs/cargo-config.toml
+index f1e457d6ad5..1b1e8a90827 100644
+--- a/support/quickjs/cargo-config.toml
++++ b/support/quickjs/cargo-config.toml
+@@ -10,4 +10,4 @@
+ SERVO_QUICKJS_DEBUGGER = "1"
+ 
+ [patch.crates-io]
+-mozjs = { git = "https://github.com/openharmony-rs/servo-quickjs.git", rev = "42bff133863733ecbbb2f9bcae43b186eb97f421" }
++mozjs = { git = "https://github.com/openharmony-rs/servo-quickjs.git", rev = "03e38280e9467d61f3414113e85a2c9b3b870ff1" }

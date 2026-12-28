@@ -241,6 +241,9 @@ those scripts (they need network access). `check_stack.py` runs each with
 215. `docs: record patches 211 to 215 in the stack manifest` — B · none · watch: -
 216. `quickjs: Bump servo-quickjs for five fixes to bytecode and modules` — B · CI · watch: -
 217. `docs: record patches 216 to 217 in the stack manifest` — B · none · watch: -
+218. `quickjs: Bump servo-quickjs for stencils compiled in the page's realm` — B · CI · watch: -
+219. `script: Use the JavaScript bytecode cache with QuickJS` — B · CI · watch: -
+220. `docs: record patches 218 to 220 in the stack manifest` — B · none · watch: -
 
 ## Sync log
 

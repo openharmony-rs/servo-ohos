@@ -1,0 +1,248 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jonathan Schwender <schwenderjonathan@gmail.com>
+Date: Tue, 15 Dec 2026 15:23:41 +0000
+Subject: [PATCH] script: Use the JavaScript bytecode cache with QuickJS
+
+servo-quickjs implements what the cache needs from the engine: the
+stencil transcoding glue, AbortCollectingDelazifications,
+IsStencilCacheable and the build id. So QuickJS builds use
+code_cache.rs too, code_cache_unsupported.rs goes away, and the 15
+restart tests of components/servo/tests/code_cache.rs run on QuickJS.
+
+QuickJS compiles every function of a script when it compiles the
+script, and a cache hit skips that. Host, release build, one external
+script timed in the page, warm HTTP cache, median of 24 loads with the
+cache off and with a hit:
+
+- 170 KiB classic script: 21.6 and 11.6 ms
+- 398 KiB classic script: 68.3 and 53.7 ms
+- 716 KiB module: 54.8 and 20.5 ms
+- 1.2 MiB module: 82.3 and 26.4 ms
+- 2.2 MiB classic script: 91.8 and 37.8 ms
+- 2.5 MiB classic script: 137.8 and 35.7 ms
+
+A first load, which stores the entry, takes 1.00 to 1.01 times as long
+as a load with the cache off (the same scripts, 24 loads each, a new
+profile per load). An entry holds the bytecode and the script's text
+and is 2.1 to 2.8 times the size of the script: 0.5 to 6.2 MiB here.
+
+Validation: with QuickJS, `./mach test-unit --profile checked-release --js-engine quickjs --nextest-profile ci` twice: 1298 tests passed each time, the 15 of code_cache.rs among them; `./mach build --ohos --profile checked-release --js-engine quickjs` leaves a signed HAP; the numbers above are from `./mach build --release --js-engine quickjs`. `./mach clippy --js-engine quickjs -- -- --deny warnings` passes. With SpiderMonkey: `./mach clippy --locked -- -- --deny warnings`, `./mach test-unit --profile checked-release` (1298 passed) and its `--doc` run, and with `RUSTFLAGS="-D warnings"` the checked-release build with crown and the OpenHarmony checked-release builds of both flavors, each with a signed HAP. Not run: WPT, a device.
+AI-assisted: Yes (agent session; written and tested by the agent)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ .github/workflows/quickjs.yml                 |  1 -
+ components/script/dom/document/document.rs    |  2 -
+ components/script/event_loop/script_thread.rs |  1 -
+ .../scripting/code_cache_unsupported.rs       | 92 -------------------
+ components/script/scripting/mod.rs            |  4 -
+ .../script/scripting/script_execution.rs      |  2 -
+ components/servo/tests/code_cache.rs          | 16 +---
+ 7 files changed, 5 insertions(+), 113 deletions(-)
+ delete mode 100644 components/script/scripting/code_cache_unsupported.rs
+
+diff --git a/.github/workflows/quickjs.yml b/.github/workflows/quickjs.yml
+index 1c017601d52..804ae8850d4 100644
+--- a/.github/workflows/quickjs.yml
++++ b/.github/workflows/quickjs.yml
+@@ -145,7 +145,6 @@ jobs:
+       - name: Devtools tests
+         timeout-minutes: 15
+         run: ./mach test-devtools --profile "$PROFILE"
+-      # The bytecode cache's tests are ignored: QuickJS builds don't cache bytecode.
+       - name: Unit tests
+         env:
+           NEXTEST_RETRIES: 2 # https://github.com/servo/servo/issues/30683
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index 86f3ca8beaa..3f896633bc5 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -5603,7 +5603,6 @@ impl Document {
+         Some(top_level_site)
+     }
+ 
+-    #[cfg_attr(feature = "js-quickjs", expect(dead_code))]
+     pub(crate) fn code_cache_pending_count(&self) -> usize {
+         self.code_cache_pending.borrow().len()
+     }
+@@ -5611,7 +5610,6 @@ impl Document {
+     /// Queues a script for the bytecode cache: `add` pushes it, so that it is never unrooted. It
+     /// is encoded a moment after the load event, so that the functions the page ran during
+     /// loading are included, or after a deadline if the load never completes.
+-    #[cfg_attr(feature = "js-quickjs", expect(dead_code))]
+     pub(crate) fn add_code_cache_pending(&self, add: impl FnOnce(&mut Vec<PendingEncode>)) {
+         let first = self.code_cache_pending.borrow().is_empty();
+         add(&mut self.code_cache_pending.borrow_mut());
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index cd5ed8f66f6..d20c1b67885 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -4739,7 +4739,6 @@ impl ScriptThread {
+         with_script_thread(|script_thread| script_thread.online.get())
+     }
+ 
+-    #[cfg_attr(feature = "js-quickjs", expect(dead_code))]
+     pub(crate) fn code_cache_client() -> Option<SiteCodeCacheClient> {
+         with_script_thread(|script_thread| script_thread.code_cache.clone())
+     }
+diff --git a/components/script/scripting/code_cache_unsupported.rs b/components/script/scripting/code_cache_unsupported.rs
+deleted file mode 100644
+index 7028a7e7e05..00000000000
+--- a/components/script/scripting/code_cache_unsupported.rs
++++ /dev/null
+@@ -1,92 +0,0 @@
+-/* This Source Code Form is subject to the terms of the Mozilla Public
+- * License, v. 2.0. If a copy of the MPL was not distributed with this
+- * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+-
+-//! The interface of `code_cache` for JavaScript engines that cannot encode their compiled
+-//! scripts: no script is ever fetched for the cache, so all are compiled from source.
+-
+-use std::borrow::Cow;
+-use std::ffi::CStr;
+-use std::time::Duration;
+-
+-use encoding_rs::Encoding;
+-use js::context::JSContext;
+-use js::jsapi::{JSObject, JSTracer};
+-use js::rust::CompileOptionsWrapper;
+-use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
+-use net_traits::Metadata;
+-use script_bindings::trace::RootedTraceableBox;
+-use servo_url::ServoUrl;
+-
+-use crate::dom::bindings::trace::JSTraceable;
+-use crate::dom::document::Document;
+-use crate::dom::globalscope::GlobalScope;
+-use crate::dom::window::Window;
+-use crate::scripting::fetching_options::ScriptFetchOptions;
+-use crate::scripting::script_execution::{ClassicScript, ScriptOptions};
+-
+-pub(crate) const CODE_CACHE_DEADLINE: Duration = Duration::from_secs(30);
+-
+-pub(crate) enum CodeCacheFetch {}
+-
+-impl CodeCacheFetch {
+-    pub(crate) fn start(_: &Window, _: &Metadata) -> Option<CodeCacheFetch> {
+-        None
+-    }
+-
+-    pub(crate) fn process_chunk(&mut self, _: &[u8]) {
+-        match *self {}
+-    }
+-}
+-
+-pub(crate) enum PendingEncode {}
+-
+-#[expect(unsafe_code)]
+-unsafe impl JSTraceable for PendingEncode {
+-    unsafe fn trace(&self, _: *mut JSTracer) {
+-        match *self {}
+-    }
+-}
+-
+-impl MallocSizeOf for PendingEncode {
+-    fn size_of(&self, _: &mut MallocSizeOfOps) -> usize {
+-        match *self {}
+-    }
+-}
+-
+-#[expect(clippy::too_many_arguments)]
+-pub(crate) fn create_a_classic_script(
+-    _: &mut JSContext,
+-    _: &GlobalScope,
+-    _: &Document,
+-    fetch: CodeCacheFetch,
+-    _: &'static Encoding,
+-    _: Cow<'_, str>,
+-    _: ServoUrl,
+-    _: ScriptOptions,
+-    _: ScriptFetchOptions,
+-    _: Option<&'static CStr>,
+-) -> RootedTraceableBox<ClassicScript> {
+-    match fetch {}
+-}
+-
+-#[expect(clippy::too_many_arguments)]
+-pub(crate) fn compile_module(
+-    _: &mut JSContext,
+-    _: &GlobalScope,
+-    _: &Document,
+-    fetch: CodeCacheFetch,
+-    _: &str,
+-    _: &ServoUrl,
+-    _: &CompileOptionsWrapper,
+-    _: Option<&'static CStr>,
+-    _: u32,
+-) -> Option<*mut JSObject> {
+-    match fetch {}
+-}
+-
+-pub(crate) fn encode(_: &mut JSContext, _: &GlobalScope, pending: &[PendingEncode]) {
+-    if let Some(pending) = pending.first() {
+-        match *pending {}
+-    }
+-}
+diff --git a/components/script/scripting/mod.rs b/components/script/scripting/mod.rs
+index d116547eac5..7d216557f8e 100644
+--- a/components/script/scripting/mod.rs
++++ b/components/script/scripting/mod.rs
+@@ -2,10 +2,6 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+-#[cfg(not(feature = "js-quickjs"))]
+-pub(crate) mod code_cache;
+-#[cfg(feature = "js-quickjs")]
+-#[path = "code_cache_unsupported.rs"]
+ pub(crate) mod code_cache;
+ pub(crate) mod fetching_options;
+ pub(crate) mod import_map;
+diff --git a/components/script/scripting/script_execution.rs b/components/script/scripting/script_execution.rs
+index 10b99da8fc7..49b529fee0f 100644
+--- a/components/script/scripting/script_execution.rs
++++ b/components/script/scripting/script_execution.rs
+@@ -92,7 +92,6 @@ impl ClassicScript {
+     }
+ 
+     /// A script whose record is `record`, compiled or decoded by the caller.
+-    #[cfg_attr(feature = "js-quickjs", expect(dead_code))]
+     pub(crate) fn with_record(
+         record: *mut JSScript,
+         options: ScriptOptions,
+@@ -108,7 +107,6 @@ impl ClassicScript {
+ 
+     /// A script that failed to compile, whose error to rethrow is the pending exception. Without
+     /// a pending exception, it has neither a record nor an error and runs as aborted.
+-    #[cfg_attr(feature = "js-quickjs", expect(dead_code))]
+     pub(crate) fn with_pending_exception(
+         cx: &mut JSContext,
+         options: ScriptOptions,
+diff --git a/components/servo/tests/code_cache.rs b/components/servo/tests/code_cache.rs
+index 49458d47b56..a1513a416ea 100644
+--- a/components/servo/tests/code_cache.rs
++++ b/components/servo/tests/code_cache.rs
+@@ -771,19 +771,13 @@ fn main() {
+ 
+     // See nextest custom test harness requirements:
+     // <https://nexte.st/docs/design/custom-test-harnesses/>
+-    let ignored = args.iter().any(|arg| arg == "--ignored");
+-    // QuickJS builds don't cache bytecode, so there the tests are ignored: listed and run only
+-    // with `--ignored`.
+-    let requested = ignored == cfg!(feature = "js-quickjs");
+-    if args.iter().any(|arg| arg == "--list") {
+-        if requested {
+-            for (name, _) in TESTS {
+-                println!("{name}: test");
+-            }
+-        }
++    if args.iter().any(|arg| arg == "--ignored") {
+         return;
+     }
+-    if !requested {
++    if args.iter().any(|arg| arg == "--list") {
++        for (name, _) in TESTS {
++            println!("{name}: test");
++        }
+         return;
+     }
+     let exact = args.iter().any(|arg| arg == "--exact");
