@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jonathan Schwender <schwenderjonathan@gmail.com>
+Date: Mon, 28 Dec 2026 15:02:09 +0000
+Subject: [PATCH] docs: record patches 221 to 222 in the stack manifest
+
+Top-level documents of local files, and of schemes that an embedder
+lists, use the JavaScript bytecode cache (221). Tier B with CI
+coverage.
+
+Validation: `uv run docs/ohos-sync/check_integrity.py` and `uv run docs/ohos-sync/check_stack.py base/2026-11-09` pass.
+AI-assisted: Yes (agent session; written by the agent)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ docs/ohos-sync/STACK.md | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/docs/ohos-sync/STACK.md b/docs/ohos-sync/STACK.md
+index 9922721fa04..75621b4223c 100644
+--- a/docs/ohos-sync/STACK.md
++++ b/docs/ohos-sync/STACK.md
+@@ -244,6 +244,8 @@ those scripts (they need network access). `check_stack.py` runs each with
+ 218. `quickjs: Bump servo-quickjs for stencils compiled in the page's realm` — B · CI · watch: -
+ 219. `script: Use the JavaScript bytecode cache with QuickJS` — B · CI · watch: -
+ 220. `docs: record patches 218 to 220 in the stack manifest` — B · none · watch: -
++221. `script: Use the code cache for top-level documents of local files` — B · CI · watch: -
++222. `docs: record patches 221 to 222 in the stack manifest` — B · none · watch: -
+ 
+ ## Sync log
+ 

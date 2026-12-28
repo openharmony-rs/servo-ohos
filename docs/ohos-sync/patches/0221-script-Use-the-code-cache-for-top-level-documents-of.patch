@@ -1,0 +1,469 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jonathan Schwender <schwenderjonathan@gmail.com>
+Date: Mon, 28 Dec 2026 13:49:55 +0000
+Subject: [PATCH] script: Use the code cache for top-level documents of local
+ files
+
+The code cache keys its entries by the site of the document's event
+loop and by the top-level site. A page of a local file, or one that an
+embedder serves from a scheme of its own, has an opaque origin because
+of its scheme and so no site: its scripts were compiled from source on
+every load.
+
+A top-level document of a `file` URL, or of a scheme listed in the new
+pref `js_code_cache_local_schemes`, now takes the site
+`<scheme>://<host>` of its URL, for its event loop's cache client and
+as its top-level site. Documents in frames and documents that are
+sandboxed, by their creator or by their response, take none, and
+neither does a URL whose own origin is not opaque, whatever the pref
+lists. Such a document only uses the cache in the event loop that was
+made for its site. Entries are checked against the script's body like
+all others.
+
+A document without a site in an event loop that has a cache client now
+reports `diskcache:disabled reason=site` in the cache's trace.
+
+Not covered: a script that the embedder starts in a document before
+its parser has set the document's final sandboxing flags, and an error
+page shown for a URL of a listed scheme, are treated as their URL
+says.
+
+Ten generated pages loaded from `file://`, each with a framework of
+four scripts and three to eleven component scripts (host, release
+build with QuickJS, 5 loads per page): a second load completes the
+page in 0.82 times the time of a first load, and the four framework
+scripts in 0.30 times (medians over the pages). Every script comes
+from the cache; a page's entries take 3.6 MiB. A first load takes 1.00
+times as long as without this change.
+
+Validation: with QuickJS, `./mach test-unit --profile checked-release --js-engine quickjs --nextest-profile ci`: 1302 tests passed, with the three new tests of code_cache.rs and the new one of net's code_cache.rs; the test of frames fails when both top-level checks are removed, and the test of the embedder's scheme fails when the sandbox check is removed; `./mach clippy --js-engine quickjs -- -- --deny warnings` passes; the numbers above are from `./mach build --release --js-engine quickjs`. With SpiderMonkey: `./mach clippy --locked -- -- --deny warnings`, `./mach test-unit --profile checked-release` (1302 passed) and its `--doc` run, and with `RUSTFLAGS="-D warnings"` the checked-release build with crown and the OpenHarmony checked-release builds of both flavors, each with a signed HAP. Not run: WPT, a device.
+AI-assisted: Yes (agent session; written, tested and measured by the agent)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ components/config/prefs.rs                |   5 +
+ components/constellation/constellation.rs |  18 ++-
+ components/net/tests/code_cache.rs        |  16 ++-
+ components/script/scripting/code_cache.rs |  36 ++++-
+ components/servo/tests/code_cache.rs      | 166 +++++++++++++++++++++-
+ components/shared/net/code_cache.rs       |  16 ++-
+ 6 files changed, 240 insertions(+), 17 deletions(-)
+
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index 3202cd8f9e2..7b4d03e295f 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -287,6 +287,10 @@ pub struct Preferences {
+     /// fetch, instead of on the script thread when it asks. With content processes this is always
+     /// the case.
+     pub js_code_cache_reader_thread: bool,
++    /// Comma-separated URL schemes besides `file` whose top-level documents have an opaque origin
++    /// and still use the code cache, under the site `<scheme>://<host>`: an embedder's own scheme
++    /// for pages it ships.
++    pub js_code_cache_local_schemes: String,
+     /// The disk budget of the code cache, in bytes. One entry may take an eighth of it.
+     pub js_code_cache_size: i64,
+     /// Delay the answers of the code cache's reader thread by this long, for tests.
+@@ -595,6 +599,7 @@ impl Preferences {
+             js_code_cache_enabled: true,
+             js_code_cache_encode_delay_ms: 1000,
+             js_code_cache_reader_thread: false,
++            js_code_cache_local_schemes: String::new(),
+             js_code_cache_size: 128 * 1024 * 1024,
+             js_code_cache_testing_lookup_delay_ms: 0,
+             js_code_cache_trace: false,
+diff --git a/components/constellation/constellation.rs b/components/constellation/constellation.rs
+index b6373b968b4..c70b8e6d920 100644
+--- a/components/constellation/constellation.rs
++++ b/components/constellation/constellation.rs
+@@ -124,7 +124,7 @@ use layout_api::{LayoutFactory, ScriptThreadFactory};
+ use log::{debug, error, info, trace, warn};
+ use media::WindowGLContext;
+ use net::image_cache::ImageCacheFactoryImpl;
+-use net_traits::code_cache::{CodeCacheProvider, site_key};
++use net_traits::code_cache::{CodeCacheProvider, local_site_key, site_key};
+ use net_traits::pub_domains::registered_domain_name;
+ use net_traits::{self, AsyncRuntime, FetchThread, ResourceThreads};
+ use paint_api::{
+@@ -958,10 +958,10 @@ where
+         load_data: &LoadData,
+         is_private: bool,
+     ) -> Result<Rc<EventLoop>, SendError> {
+-        let registered_domain_name = if load_data
++        let sandboxed = load_data
+             .creation_sandboxing_flag_set
+-            .contains(SandboxingFlagSet::SANDBOXED_ORIGIN_BROWSING_CONTEXT_FLAG)
+-        {
++            .contains(SandboxingFlagSet::SANDBOXED_ORIGIN_BROWSING_CONTEXT_FLAG);
++        let registered_domain_name = if sandboxed {
+             None
+         } else {
+             registered_domain_name(&load_data.url)
+@@ -976,9 +976,13 @@ where
+             return Ok(event_loop);
+         }
+ 
+-        let code_cache_site = registered_domain_name
+-            .as_ref()
+-            .and_then(|_| site_key(&load_data.url.origin()));
++        let code_cache_site = match registered_domain_name {
++            Some(_) => site_key(&load_data.url.origin()),
++            None if !sandboxed && parent_pipeline_id.is_none() => {
++                local_site_key(&load_data.url, &pref!(js_code_cache_local_schemes))
++            },
++            None => None,
++        };
+         let event_loop = EventLoop::spawn(self, is_private, code_cache_site)?;
+         if let Some(registered_domain_name) = registered_domain_name {
+             self.set_event_loop(&event_loop, registered_domain_name, &webview_id);
+diff --git a/components/net/tests/code_cache.rs b/components/net/tests/code_cache.rs
+index 0878b6d0261..5d9619d5135 100644
+--- a/components/net/tests/code_cache.rs
++++ b/components/net/tests/code_cache.rs
+@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
+ use net::code_cache::{CodeCacheStore, Limits, LookupMode, WriteStrategy};
+ use net_traits::code_cache::{
+     CodeCacheClient, CodeCacheKey, CodeCacheLookup, CodeCacheLookupReply, CodeCacheRequest,
+-    CodeCacheValidation, site_key,
++    CodeCacheValidation, local_site_key, site_key,
+ };
+ use servo_base::generic_channel::{self, GenericSharedMemory};
+ use servo_url::ServoUrl;
+@@ -455,6 +455,20 @@ fn test_code_cache_site_key_has_the_scheme_and_registrable_domain() {
+     assert_eq!(site("data:text/html,x"), None);
+ }
+ 
++#[test]
++fn test_code_cache_local_site_key_is_for_listed_schemes_with_an_opaque_origin() {
++    let site = |url: &str, schemes: &str| local_site_key(&ServoUrl::parse(url).unwrap(), schemes);
++    assert_eq!(site("file:///a/b.html?c#d", "").as_deref(), Some("file://"));
++    assert_eq!(
++        site("app://pages/index.html", "other, app").as_deref(),
++        Some("app://pages")
++    );
++    assert_eq!(site("app:index.html", "app").as_deref(), Some("app://"));
++    assert_eq!(site("app://pages/index.html", ""), None);
++    assert_eq!(site("app://pages/index.html", "application"), None);
++    assert_eq!(site("https://example.com/", "https"), None);
++}
++
+ #[test]
+ fn test_code_cache_entries_are_locked_to_the_writing_site() {
+     let dir = tempfile::tempdir().unwrap();
+diff --git a/components/script/scripting/code_cache.rs b/components/script/scripting/code_cache.rs
+index 2674bfaab67..1583c691f30 100644
+--- a/components/script/scripting/code_cache.rs
++++ b/components/script/scripting/code_cache.rs
+@@ -20,6 +20,7 @@ use std::ptr;
+ use std::time::{Duration, Instant};
+ 
+ use aws_lc_rs::digest::{Context, SHA256, digest};
++use content_security_policy::sandboxing_directive::SandboxingFlagSet;
+ use encoding_rs::{Encoding, UTF_8};
+ use js::context::JSContext;
+ use js::gc::Handle;
+@@ -40,7 +41,7 @@ use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
+ use net_traits::Metadata;
+ use net_traits::code_cache::{
+     CodeCacheClient, CodeCacheEntry, CodeCacheKey, CodeCacheLookup, CodeCacheLookupReply,
+-    CodeCacheRequest, CodeCacheValidation, SiteCodeCacheClient, site_key,
++    CodeCacheRequest, CodeCacheValidation, SiteCodeCacheClient, local_site_key, site_key,
+ };
+ use net_traits::pub_domains::Site;
+ use script_bindings::js::JS_IsExceptionPending;
+@@ -101,17 +102,40 @@ impl CodeCacheFetch {
+             return None;
+         }
+         let SiteCodeCacheClient { site, client } = ScriptThread::code_cache_client()?;
++        let document = window.Document();
++        let origin = window.origin();
++        // A top-level document whose origin is opaque because of its scheme, not because it is
++        // sandboxed, takes the site of its URL.
++        let local_site = if !origin.is_tuple() &&
++            window.is_top_level() &&
++            !document.has_active_sandboxing_flag(
++                SandboxingFlagSet::SANDBOXED_ORIGIN_BROWSING_CONTEXT_FLAG,
++            ) {
++            local_site_key(&window.get_url(), &pref!(js_code_cache_local_schemes))
++        } else {
++            None
++        };
+         // A navigation that was redirected to another site stays in its event loop. Its document
+-        // must not reach that site's entries from a content process.
+-        if servo_config::opts::get().multiprocess &&
+-            site_key(window.origin().immutable()).as_deref() != Some(&site)
++        // must not reach that site's entries from a content process. A document that takes the
++        // site of its URL only uses the cache in the event loop that was made for that site.
++        if (servo_config::opts::get().multiprocess || local_site.is_some()) &&
++            site_key(origin.immutable())
++                .as_ref()
++                .or(local_site.as_ref()) !=
++                Some(&site)
+         {
+             trace(global, "diskcache:disabled reason=site", url);
+             return None;
+         }
+-        let top_level_site = match window.Document().determine_the_network_partition_key()? {
++        let top_level_site = match document.determine_the_network_partition_key()? {
+             Site::Tuple { scheme, host } => format!("{scheme}://{host}"),
+-            Site::Opaque(_) => return None,
++            Site::Opaque(_) => match local_site {
++                Some(local_site) => local_site,
++                None => {
++                    trace(global, "diskcache:disabled reason=site", url);
++                    return None;
++                },
++            },
+         };
+         let key = CodeCacheKey {
+             top_level_site,
+diff --git a/components/servo/tests/code_cache.rs b/components/servo/tests/code_cache.rs
+index a1513a416ea..5ecbfe755af 100644
+--- a/components/servo/tests/code_cache.rs
++++ b/components/servo/tests/code_cache.rs
+@@ -12,7 +12,9 @@
+ mod common;
+ 
+ use std::collections::HashMap;
++use std::future::Future;
+ use std::path::{Path, PathBuf};
++use std::pin::Pin;
+ use std::process::Command;
+ use std::rc::Rc;
+ use std::sync::{Arc, Mutex};
+@@ -25,6 +27,10 @@ use http_body_util::combinators::BoxBody;
+ use hyper::body::{Bytes, Incoming};
+ use hyper::{Request as HyperRequest, Response as HyperResponse};
+ use net::test_util::{Server, make_body, make_server, replace_host_table};
++use servo::protocol_handler::{
++    FetchContext, HttpStatus, ProtocolHandler, ProtocolRegistry, Request, ResourceFetchTiming,
++    Response, ResponseBody,
++};
+ use servo::{JSValue, Preferences, WebViewBuilder, run_content_process};
+ use servo_config::opts::Opts;
+ use servo_url::ServoUrl;
+@@ -179,11 +185,54 @@ struct PhaseOutput {
+     entries: Vec<Entry>,
+ }
+ 
++/// Serves a page at any URL of its scheme that loads `lib.js` next to it, as an embedder's scheme
++/// does, with a response header that sandboxes the page if `sandboxed`.
++struct AppProtocolHandler {
++    sandboxed: bool,
++}
++
++impl ProtocolHandler for AppProtocolHandler {
++    fn load(
++        &self,
++        request: &mut Request,
++        _context: &FetchContext,
++    ) -> Pin<Box<dyn Future<Output = Response> + Send>> {
++        let url = request.current_url();
++        let (content_type, body) = if url.path().ends_with("/lib.js") {
++            ("text/javascript", script("v1"))
++        } else {
++            (
++                "text/html",
++                "<!doctype html><script src='lib.js'></script>".to_owned(),
++            )
++        };
++        let mut response = Response::new(url, ResourceFetchTiming::new(request.timing_type()));
++        response.headers.insert(
++            http::header::CONTENT_TYPE,
++            HeaderValue::from_static(content_type),
++        );
++        if self.sandboxed && content_type == "text/html" {
++            response.headers.insert(
++                http::header::CONTENT_SECURITY_POLICY,
++                HeaderValue::from_static("sandbox allow-scripts"),
++            );
++        }
++        response.body = ResponseBody::Bytes(body.into_bytes().into());
++        response.status = HttpStatus::default();
++        Box::pin(std::future::ready(response))
++    }
++
++    fn is_fetchable(&self) -> bool {
++        true
++    }
++}
++
+ /// Runs a phase in a child process: loads `url` with the profile in `dir`. `flags` are
+ /// `--http-cache` (also keep the HTTP cache in `dir`), `--clear` (clear the caches before the
+ /// load), `--multiprocess`, `--hosts` (resolve `a.test` and `b.test` to the loopback address),
+ /// `--reader-thread` (read entries on a thread of the cache), `--lookup-delay=<ms>` (delay that
+-/// thread's answers to lookups) and `--cache-size=<bytes>`.
++/// thread's answers to lookups), `--cache-size=<bytes>`, `--app-scheme` (serve the scheme `app`
++/// and list it as a local scheme of the cache) and `--app-sandboxed` (with a sandboxed page).
+ fn run_phase(dir: &Path, url: &str, flags: &[&str]) -> PhaseOutput {
+     let output = Command::new(env::current_exe().unwrap())
+         .arg(PHASE)
+@@ -271,6 +320,98 @@ fn test_warm_start_uses_the_cache() {
+     server.server.close();
+ }
+ 
++/// A page of a local file uses the cache too, under the site `file://`.
++fn test_warm_start_uses_the_cache_for_local_files() {
++    let pages = tempfile::tempdir().unwrap();
++    fs::write(pages.path().join("lib.js"), script("v1")).unwrap();
++    fs::write(
++        pages.path().join("index.html"),
++        "<!doctype html><script src='lib.js'></script>",
++    )
++    .unwrap();
++    let url = url::Url::from_file_path(pages.path().join("index.html")).unwrap();
++
++    for flags in [&[][..], &["--multiprocess"]] {
++        let profile = tempfile::tempdir().unwrap();
++        let cold = run_phase(profile.path(), url.as_str(), flags);
++        assert_stored(&cold, "\"v1:41\"");
++        assert_eq!(cold.entries[0].site, "file://");
++        assert_eq!(cold.entries[0].top_level_site, "file://");
++
++        let warm = run_phase(profile.path(), url.as_str(), flags);
++        assert_used(&warm, "\"v1:41\"");
++    }
++}
++
++/// The scripts of frames in a local file's page are not cached: neither a frame of another local
++/// file nor a `srcdoc` frame, which shares the page's event loop, has a site. The page's result
++/// has what each frame's script reported, so both ran.
++fn test_local_files_in_frames_are_not_cached() {
++    let pages = tempfile::tempdir().unwrap();
++    fs::create_dir(pages.path().join("frame")).unwrap();
++    fs::write(pages.path().join("lib.js"), script("v1")).unwrap();
++    fs::write(pages.path().join("frame/other.js"), script("v2")).unwrap();
++    let report =
++        |frame| format!("<script>parent.postMessage('{frame}=' + window.result, '*');</script>");
++    fs::write(
++        pages.path().join("frame/index.html"),
++        format!(
++            "<!doctype html><script src='other.js'></script>{}",
++            report("file")
++        ),
++    )
++    .unwrap();
++    let srcdoc =
++        format!("<script src='frame/other.js'></script>{}", report("srcdoc")).replace('<', "&lt;");
++    fs::write(
++        pages.path().join("index.html"),
++        format!(
++            "<!doctype html><script>
++            var own, reports = [];
++            onmessage = event => reports.push(event.data);
++            Object.defineProperty(window, 'result', {{
++                get: () => [own, ...reports.sort()].join('+'),
++                set: value => own = value,
++            }});
++            </script>
++            <iframe src='frame/index.html'></iframe><iframe srcdoc=\"{srcdoc}\"></iframe>
++            <script src='lib.js'></script>"
++        ),
++    )
++    .unwrap();
++    let profile = tempfile::tempdir().unwrap();
++    let url = url::Url::from_file_path(pages.path().join("index.html")).unwrap();
++
++    let cold = run_phase(profile.path(), url.as_str(), &[]);
++    assert_stored(&cold, "\"v1:41+file=v2:41+srcdoc=v2:41\"");
++    let warm = run_phase(profile.path(), url.as_str(), &[]);
++    assert_used(&warm, "\"v1:41+file=v2:41+srcdoc=v2:41\"");
++}
++
++/// A page of a scheme that the embedder serves and lists in `js_code_cache_local_schemes` uses
++/// the cache under the site of its URL, unless its response sandboxes it.
++fn test_embedder_scheme_uses_the_cache_unless_sandboxed() {
++    let url = "app://pages/";
++    let profile = tempfile::tempdir().unwrap();
++    let cold = run_phase(profile.path(), url, &["--app-scheme"]);
++    assert_stored(&cold, "\"v1:41\"");
++    assert_eq!(cold.entries[0].site, "app://pages");
++    assert_eq!(cold.entries[0].top_level_site, "app://pages");
++    let warm = run_phase(profile.path(), url, &["--app-scheme"]);
++    assert_used(&warm, "\"v1:41\"");
++
++    // The sandboxed page does not use the entry that is there.
++    let sandboxed = run_phase(profile.path(), url, &["--app-scheme", "--app-sandboxed"]);
++    assert_eq!(
++        sandboxed.events,
++        ["diskcache:disabled reason=site"],
++        "{sandboxed:?}"
++    );
++    assert_eq!(sandboxed.result, "\"v1:41\"", "{sandboxed:?}");
++    assert_eq!(sandboxed.entries.len(), 1, "{sandboxed:?}");
++    assert_eq!(sandboxed.entries[0].uses, 0, "{sandboxed:?}");
++}
++
+ /// A module script is cached like a classic script.
+ fn test_warm_start_uses_the_cache_for_modules() {
+     let server = TestServer::start();
+@@ -614,7 +755,16 @@ fn phase(dir: PathBuf, url: String, flags: &[String]) {
+         {
+             preferences.js_code_cache_size = size.parse().unwrap();
+         }
+-        builder.opts(opts).preferences(preferences)
++        let mut protocols = ProtocolRegistry::default();
++        if flag("--app-scheme") {
++            preferences.js_code_cache_local_schemes = "app".to_owned();
++            let sandboxed = flag("--app-sandboxed");
++            let _ = protocols.register("app", AppProtocolHandler { sandboxed });
++        }
++        builder
++            .opts(opts)
++            .preferences(preferences)
++            .protocol_registry(protocols)
+     });
+     // After Servo is built: the host table reads its options.
+     if flag("--hosts") {
+@@ -698,6 +848,18 @@ const TESTS: &[(&str, fn())] = &[
+         "test_warm_start_uses_the_cache",
+         test_warm_start_uses_the_cache,
+     ),
++    (
++        "test_warm_start_uses_the_cache_for_local_files",
++        test_warm_start_uses_the_cache_for_local_files,
++    ),
++    (
++        "test_local_files_in_frames_are_not_cached",
++        test_local_files_in_frames_are_not_cached,
++    ),
++    (
++        "test_embedder_scheme_uses_the_cache_unless_sandboxed",
++        test_embedder_scheme_uses_the_cache_unless_sandboxed,
++    ),
+     (
+         "test_warm_start_uses_the_cache_for_modules",
+         test_warm_start_uses_the_cache_for_modules,
+diff --git a/components/shared/net/code_cache.rs b/components/shared/net/code_cache.rs
+index 785a0caeb10..869732398df 100644
+--- a/components/shared/net/code_cache.rs
++++ b/components/shared/net/code_cache.rs
+@@ -19,7 +19,7 @@
+ 
+ use serde::{Deserialize, Serialize};
+ use servo_base::generic_channel::{GenericCallback, GenericSender, GenericSharedMemory};
+-use servo_url::ImmutableOrigin;
++use servo_url::{ImmutableOrigin, ServoUrl};
+ 
+ use crate::pub_domains::Site;
+ 
+@@ -115,6 +115,20 @@ pub fn site_key(origin: &ImmutableOrigin) -> Option<String> {
+     }
+ }
+ 
++/// The site the cache files a top-level document of `url` under when its origin is opaque because
++/// of its scheme, if that scheme is `file` or one of the comma-separated `schemes`:
++/// `<scheme>://<host>`. Such documents (local files, an embedder's pages) have no site, but their
++/// scripts' entries are checked against the script's body like all others. A URL whose origin is
++/// not opaque has no such site, whatever `schemes` lists.
++pub fn local_site_key(url: &ServoUrl, schemes: &str) -> Option<String> {
++    let listed = url.scheme() == "file" ||
++        schemes
++            .split(',')
++            .any(|scheme| scheme.trim() == url.scheme());
++    (listed && !url.origin().is_tuple())
++        .then(|| format!("{}://{}", url.scheme(), url.host_str().unwrap_or_default()))
++}
++
+ /// The side of the cache that the constellation uses.
+ pub trait CodeCacheProvider: Send {
+     /// The client for the script event loop `writer`, whose documents all belong to `site`.
