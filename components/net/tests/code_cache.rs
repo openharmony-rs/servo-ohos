@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use net::code_cache::{CodeCacheStore, Limits, LookupMode, WriteStrategy};
 use net_traits::code_cache::{
     CodeCacheClient, CodeCacheKey, CodeCacheLookup, CodeCacheLookupReply, CodeCacheRequest,
-    CodeCacheValidation, site_key,
+    CodeCacheValidation, local_site_key, site_key,
 };
 use servo_base::generic_channel::{self, GenericSharedMemory};
 use servo_url::ServoUrl;
@@ -453,6 +453,20 @@ fn test_code_cache_site_key_has_the_scheme_and_registrable_domain() {
         Some("http://127.0.0.1")
     );
     assert_eq!(site("data:text/html,x"), None);
+}
+
+#[test]
+fn test_code_cache_local_site_key_is_for_listed_schemes_with_an_opaque_origin() {
+    let site = |url: &str, schemes: &str| local_site_key(&ServoUrl::parse(url).unwrap(), schemes);
+    assert_eq!(site("file:///a/b.html?c#d", "").as_deref(), Some("file://"));
+    assert_eq!(
+        site("app://pages/index.html", "other, app").as_deref(),
+        Some("app://pages")
+    );
+    assert_eq!(site("app:index.html", "app").as_deref(), Some("app://"));
+    assert_eq!(site("app://pages/index.html", ""), None);
+    assert_eq!(site("app://pages/index.html", "application"), None);
+    assert_eq!(site("https://example.com/", "https"), None);
 }
 
 #[test]

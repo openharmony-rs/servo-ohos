@@ -12,7 +12,9 @@
 mod common;
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::Command;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -25,6 +27,10 @@ use http_body_util::combinators::BoxBody;
 use hyper::body::{Bytes, Incoming};
 use hyper::{Request as HyperRequest, Response as HyperResponse};
 use net::test_util::{Server, make_body, make_server, replace_host_table};
+use servo::protocol_handler::{
+    FetchContext, HttpStatus, ProtocolHandler, ProtocolRegistry, Request, ResourceFetchTiming,
+    Response, ResponseBody,
+};
 use servo::{JSValue, Preferences, WebViewBuilder, run_content_process};
 use servo_config::opts::Opts;
 use servo_url::ServoUrl;
@@ -179,11 +185,54 @@ struct PhaseOutput {
     entries: Vec<Entry>,
 }
 
+/// Serves a page at any URL of its scheme that loads `lib.js` next to it, as an embedder's scheme
+/// does, with a response header that sandboxes the page if `sandboxed`.
+struct AppProtocolHandler {
+    sandboxed: bool,
+}
+
+impl ProtocolHandler for AppProtocolHandler {
+    fn load(
+        &self,
+        request: &mut Request,
+        _context: &FetchContext,
+    ) -> Pin<Box<dyn Future<Output = Response> + Send>> {
+        let url = request.current_url();
+        let (content_type, body) = if url.path().ends_with("/lib.js") {
+            ("text/javascript", script("v1"))
+        } else {
+            (
+                "text/html",
+                "<!doctype html><script src='lib.js'></script>".to_owned(),
+            )
+        };
+        let mut response = Response::new(url, ResourceFetchTiming::new(request.timing_type()));
+        response.headers.insert(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static(content_type),
+        );
+        if self.sandboxed && content_type == "text/html" {
+            response.headers.insert(
+                http::header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static("sandbox allow-scripts"),
+            );
+        }
+        response.body = ResponseBody::Bytes(body.into_bytes().into());
+        response.status = HttpStatus::default();
+        Box::pin(std::future::ready(response))
+    }
+
+    fn is_fetchable(&self) -> bool {
+        true
+    }
+}
+
 /// Runs a phase in a child process: loads `url` with the profile in `dir`. `flags` are
 /// `--http-cache` (also keep the HTTP cache in `dir`), `--clear` (clear the caches before the
 /// load), `--multiprocess`, `--hosts` (resolve `a.test` and `b.test` to the loopback address),
 /// `--reader-thread` (read entries on a thread of the cache), `--lookup-delay=<ms>` (delay that
-/// thread's answers to lookups) and `--cache-size=<bytes>`.
+/// thread's answers to lookups), `--cache-size=<bytes>`, `--app-scheme` (serve the scheme `app`
+/// and list it as a local scheme of the cache) and `--app-sandboxed` (with a sandboxed page).
 fn run_phase(dir: &Path, url: &str, flags: &[&str]) -> PhaseOutput {
     let output = Command::new(env::current_exe().unwrap())
         .arg(PHASE)
@@ -269,6 +318,98 @@ fn test_warm_start_uses_the_cache() {
     let warm = run_phase(profile.path(), url, &[]);
     assert_used(&warm, "\"v1:41\"");
     server.server.close();
+}
+
+/// A page of a local file uses the cache too, under the site `file://`.
+fn test_warm_start_uses_the_cache_for_local_files() {
+    let pages = tempfile::tempdir().unwrap();
+    fs::write(pages.path().join("lib.js"), script("v1")).unwrap();
+    fs::write(
+        pages.path().join("index.html"),
+        "<!doctype html><script src='lib.js'></script>",
+    )
+    .unwrap();
+    let url = url::Url::from_file_path(pages.path().join("index.html")).unwrap();
+
+    for flags in [&[][..], &["--multiprocess"]] {
+        let profile = tempfile::tempdir().unwrap();
+        let cold = run_phase(profile.path(), url.as_str(), flags);
+        assert_stored(&cold, "\"v1:41\"");
+        assert_eq!(cold.entries[0].site, "file://");
+        assert_eq!(cold.entries[0].top_level_site, "file://");
+
+        let warm = run_phase(profile.path(), url.as_str(), flags);
+        assert_used(&warm, "\"v1:41\"");
+    }
+}
+
+/// The scripts of frames in a local file's page are not cached: neither a frame of another local
+/// file nor a `srcdoc` frame, which shares the page's event loop, has a site. The page's result
+/// has what each frame's script reported, so both ran.
+fn test_local_files_in_frames_are_not_cached() {
+    let pages = tempfile::tempdir().unwrap();
+    fs::create_dir(pages.path().join("frame")).unwrap();
+    fs::write(pages.path().join("lib.js"), script("v1")).unwrap();
+    fs::write(pages.path().join("frame/other.js"), script("v2")).unwrap();
+    let report =
+        |frame| format!("<script>parent.postMessage('{frame}=' + window.result, '*');</script>");
+    fs::write(
+        pages.path().join("frame/index.html"),
+        format!(
+            "<!doctype html><script src='other.js'></script>{}",
+            report("file")
+        ),
+    )
+    .unwrap();
+    let srcdoc =
+        format!("<script src='frame/other.js'></script>{}", report("srcdoc")).replace('<', "&lt;");
+    fs::write(
+        pages.path().join("index.html"),
+        format!(
+            "<!doctype html><script>
+            var own, reports = [];
+            onmessage = event => reports.push(event.data);
+            Object.defineProperty(window, 'result', {{
+                get: () => [own, ...reports.sort()].join('+'),
+                set: value => own = value,
+            }});
+            </script>
+            <iframe src='frame/index.html'></iframe><iframe srcdoc=\"{srcdoc}\"></iframe>
+            <script src='lib.js'></script>"
+        ),
+    )
+    .unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    let url = url::Url::from_file_path(pages.path().join("index.html")).unwrap();
+
+    let cold = run_phase(profile.path(), url.as_str(), &[]);
+    assert_stored(&cold, "\"v1:41+file=v2:41+srcdoc=v2:41\"");
+    let warm = run_phase(profile.path(), url.as_str(), &[]);
+    assert_used(&warm, "\"v1:41+file=v2:41+srcdoc=v2:41\"");
+}
+
+/// A page of a scheme that the embedder serves and lists in `js_code_cache_local_schemes` uses
+/// the cache under the site of its URL, unless its response sandboxes it.
+fn test_embedder_scheme_uses_the_cache_unless_sandboxed() {
+    let url = "app://pages/";
+    let profile = tempfile::tempdir().unwrap();
+    let cold = run_phase(profile.path(), url, &["--app-scheme"]);
+    assert_stored(&cold, "\"v1:41\"");
+    assert_eq!(cold.entries[0].site, "app://pages");
+    assert_eq!(cold.entries[0].top_level_site, "app://pages");
+    let warm = run_phase(profile.path(), url, &["--app-scheme"]);
+    assert_used(&warm, "\"v1:41\"");
+
+    // The sandboxed page does not use the entry that is there.
+    let sandboxed = run_phase(profile.path(), url, &["--app-scheme", "--app-sandboxed"]);
+    assert_eq!(
+        sandboxed.events,
+        ["diskcache:disabled reason=site"],
+        "{sandboxed:?}"
+    );
+    assert_eq!(sandboxed.result, "\"v1:41\"", "{sandboxed:?}");
+    assert_eq!(sandboxed.entries.len(), 1, "{sandboxed:?}");
+    assert_eq!(sandboxed.entries[0].uses, 0, "{sandboxed:?}");
 }
 
 /// A module script is cached like a classic script.
@@ -614,7 +755,16 @@ fn phase(dir: PathBuf, url: String, flags: &[String]) {
         {
             preferences.js_code_cache_size = size.parse().unwrap();
         }
-        builder.opts(opts).preferences(preferences)
+        let mut protocols = ProtocolRegistry::default();
+        if flag("--app-scheme") {
+            preferences.js_code_cache_local_schemes = "app".to_owned();
+            let sandboxed = flag("--app-sandboxed");
+            let _ = protocols.register("app", AppProtocolHandler { sandboxed });
+        }
+        builder
+            .opts(opts)
+            .preferences(preferences)
+            .protocol_registry(protocols)
     });
     // After Servo is built: the host table reads its options.
     if flag("--hosts") {
@@ -697,6 +847,18 @@ const TESTS: &[(&str, fn())] = &[
     (
         "test_warm_start_uses_the_cache",
         test_warm_start_uses_the_cache,
+    ),
+    (
+        "test_warm_start_uses_the_cache_for_local_files",
+        test_warm_start_uses_the_cache_for_local_files,
+    ),
+    (
+        "test_local_files_in_frames_are_not_cached",
+        test_local_files_in_frames_are_not_cached,
+    ),
+    (
+        "test_embedder_scheme_uses_the_cache_unless_sandboxed",
+        test_embedder_scheme_uses_the_cache_unless_sandboxed,
     ),
     (
         "test_warm_start_uses_the_cache_for_modules",

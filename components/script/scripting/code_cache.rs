@@ -20,6 +20,7 @@ use std::ptr;
 use std::time::{Duration, Instant};
 
 use aws_lc_rs::digest::{Context, SHA256, digest};
+use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use encoding_rs::{Encoding, UTF_8};
 use js::context::JSContext;
 use js::gc::Handle;
@@ -40,7 +41,7 @@ use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
 use net_traits::Metadata;
 use net_traits::code_cache::{
     CodeCacheClient, CodeCacheEntry, CodeCacheKey, CodeCacheLookup, CodeCacheLookupReply,
-    CodeCacheRequest, CodeCacheValidation, SiteCodeCacheClient, site_key,
+    CodeCacheRequest, CodeCacheValidation, SiteCodeCacheClient, local_site_key, site_key,
 };
 use net_traits::pub_domains::Site;
 use script_bindings::js::JS_IsExceptionPending;
@@ -101,17 +102,40 @@ impl CodeCacheFetch {
             return None;
         }
         let SiteCodeCacheClient { site, client } = ScriptThread::code_cache_client()?;
+        let document = window.Document();
+        let origin = window.origin();
+        // A top-level document whose origin is opaque because of its scheme, not because it is
+        // sandboxed, takes the site of its URL.
+        let local_site = if !origin.is_tuple() &&
+            window.is_top_level() &&
+            !document.has_active_sandboxing_flag(
+                SandboxingFlagSet::SANDBOXED_ORIGIN_BROWSING_CONTEXT_FLAG,
+            ) {
+            local_site_key(&window.get_url(), &pref!(js_code_cache_local_schemes))
+        } else {
+            None
+        };
         // A navigation that was redirected to another site stays in its event loop. Its document
-        // must not reach that site's entries from a content process.
-        if servo_config::opts::get().multiprocess &&
-            site_key(window.origin().immutable()).as_deref() != Some(&site)
+        // must not reach that site's entries from a content process. A document that takes the
+        // site of its URL only uses the cache in the event loop that was made for that site.
+        if (servo_config::opts::get().multiprocess || local_site.is_some()) &&
+            site_key(origin.immutable())
+                .as_ref()
+                .or(local_site.as_ref()) !=
+                Some(&site)
         {
             trace(global, "diskcache:disabled reason=site", url);
             return None;
         }
-        let top_level_site = match window.Document().determine_the_network_partition_key()? {
+        let top_level_site = match document.determine_the_network_partition_key()? {
             Site::Tuple { scheme, host } => format!("{scheme}://{host}"),
-            Site::Opaque(_) => return None,
+            Site::Opaque(_) => match local_site {
+                Some(local_site) => local_site,
+                None => {
+                    trace(global, "diskcache:disabled reason=site", url);
+                    return None;
+                },
+            },
         };
         let key = CodeCacheKey {
             top_level_site,
