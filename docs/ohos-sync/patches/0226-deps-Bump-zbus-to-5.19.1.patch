@@ -1,0 +1,130 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jonathan Schwender <schwenderjonathan@gmail.com>
+Date: Mon, 28 Dec 2026 15:36:26 +0000
+Subject: [PATCH] deps: Bump zbus to 5.19.1
+
+RUSTSEC-2026-0724 is out for zbus 5.19.0: a message with an unknown header
+field can cut a program off from D-Bus. `./mach test-tidy` fails on it.
+zbus 5.19.1 has the fix. `cargo update -p zbus --precise 5.19.1` changes only
+Cargo.lock: zbus and zbus_macros move to 5.19.1, which take windows-sys 0.61
+and syn 3, both already in the lock file.
+
+Upstream Servo has not bumped it yet. Drop this patch at the first sync onto
+a release whose lock file has zbus 5.19.1 or later.
+
+Validation: `./mach test-tidy` passes with this commit and fails on the advisory without it. On this commit, with the three backports before it: `./mach clippy --locked -- -- --deny warnings`, `./mach test-unit --profile checked-release` and its `--doc` run, and with `RUSTFLAGS="-D warnings"` the checked-release build with crown and the OpenHarmony checked-release builds of both flavors, each with a signed HAP; with QuickJS, `./mach clippy --js-engine quickjs -- -- --deny warnings` and the unit-test step of the workflow (1302 tests). Not run: the whole WPT suite, a device.
+AI-assisted: Yes (agent session; the agent ran the update and wrote this message)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ Cargo.lock | 26 +++++++++++++-------------
+ 1 file changed, 13 insertions(+), 13 deletions(-)
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 51ea86f2f94..135af86fe4d 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -418,7 +418,7 @@ dependencies = [
+  "objc2-foundation 0.3.2",
+  "parking_lot",
+  "percent-encoding",
+- "windows-sys 0.52.0",
++ "windows-sys 0.61.2",
+  "wl-clipboard-rs",
+  "x11rb",
+ ]
+@@ -1858,7 +1858,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "d045de693cb712d0b22c6a64be5b953f67b3ce00ab5ad3dd5d8b441886ab8e1a"
+ dependencies = [
+  "quote",
+- "syn 2.0.119",
++ "syn 3.0.4",
+ ]
+ 
+ [[package]]
+@@ -2695,7 +2695,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
+ dependencies = [
+  "libc",
+- "windows-sys 0.52.0",
++ "windows-sys 0.61.2",
+ ]
+ 
+ [[package]]
+@@ -3272,7 +3272,7 @@ dependencies = [
+  "gobject-sys",
+  "libc",
+  "system-deps",
+- "windows-sys 0.52.0",
++ "windows-sys 0.61.2",
+ ]
+ 
+ [[package]]
+@@ -6556,7 +6556,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "7d8fae84b431384b68627d0f9b3b1245fcf9f46f6c0e3dc902e9dce64edd1967"
+ dependencies = [
+  "libc",
+- "windows-sys 0.52.0",
++ "windows-sys 0.61.2",
+ ]
+ 
+ [[package]]
+@@ -7841,7 +7841,7 @@ dependencies = [
+  "errno",
+  "libc",
+  "linux-raw-sys 0.12.1",
+- "windows-sys 0.52.0",
++ "windows-sys 0.61.2",
+ ]
+ 
+ [[package]]
+@@ -7898,7 +7898,7 @@ dependencies = [
+  "security-framework",
+  "security-framework-sys",
+  "webpki-root-certs",
+- "windows-sys 0.52.0",
++ "windows-sys 0.61.2",
+ ]
+ 
+ [[package]]
+@@ -10792,7 +10792,7 @@ dependencies = [
+  "getrandom 0.3.4",
+  "once_cell",
+  "rustix 1.1.5",
+- "windows-sys 0.52.0",
++ "windows-sys 0.61.2",
+ ]
+ 
+ [[package]]
+@@ -12380,7 +12380,7 @@ version = "0.1.11"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
+ dependencies = [
+- "windows-sys 0.52.0",
++ "windows-sys 0.61.2",
+ ]
+ 
+ [[package]]
+@@ -13051,9 +13051,9 @@ dependencies = [
+ 
+ [[package]]
+ name = "zbus"
+-version = "5.19.0"
++version = "5.19.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "5db4be7c075cb421e4b7ee645541604239bd243ba7c357511f4ff3a74b555907"
++checksum = "2da099b19fd41254aef284ef9072100ec53f8f456bad64bd819155c333253b0b"
+ dependencies = [
+  "async-broadcast",
+  "async-executor",
+@@ -13110,9 +13110,9 @@ dependencies = [
+ 
+ [[package]]
+ name = "zbus_macros"
+-version = "5.19.0"
++version = "5.19.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "2990635d09ade6df1868f72f8cac69a876a90981e8bd3c40b1be413f8dc88f40"
++checksum = "6dc816465340e04d4ee24d162b2884cc783a034fa2ab235a7542a6cc6250abdb"
+ dependencies = [
+  "proc-macro-crate",
+  "proc-macro2",

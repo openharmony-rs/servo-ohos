@@ -246,6 +246,11 @@ those scripts (they need network access). `check_stack.py` runs each with
 220. `docs: record patches 218 to 220 in the stack manifest` — B · none · watch: -
 221. `script: Use the code cache for top-level documents of local files` — B · CI · watch: -
 222. `docs: record patches 221 to 222 in the stack manifest` — B · none · watch: -
+223. `backport: webdriver: Move navigation status tracking from script to constellation + Wait for navigation complete (#49817)` — B · CI · watch: -
+224. `backport: paint: Use separate references frames for HiDPI scale and pinch zoom (#50737)` — B · manual · watch: -
+225. `backport: script: load cached fonts into the font database of every SVG (#50001)` — B · CI · watch: -
+226. `deps: Bump zbus to 5.19.1` — B · CI · watch: -
+227. `docs: record patches 223 to 227 in the stack manifest` — B · none · watch: -
 
 ## Sync log
 

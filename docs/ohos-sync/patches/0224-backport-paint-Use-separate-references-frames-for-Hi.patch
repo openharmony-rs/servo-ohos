@@ -1,0 +1,120 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Martin Robinson <mrobinson@igalia.com>
+Date: Fri, 11 Dec 2026 19:43:17 +0000
+Subject: [PATCH] backport: paint: Use separate references frames for HiDPI
+ scale and pinch zoom (#50737)
+
+It seems that WebRender ignores the transform of any reference frame
+with an animatable property binding when computing snapping. This meant
+that sometimes primitives were not being snapped to device pixels
+properly according to our HiDPI scaling. This caused underlines to
+disappear on macOS systems with 2x scaling. This change separates the
+two frames, fixing this issue.
+
+Testing: There isn't really a great way to test this change as it is
+very
+platform dependent and isn't noticeable in headless mode.
+
+Signed-off-by: Martin Robinson <mrobinson@igalia.com>
+
+Fork note: upstream af1bf7a38f7, which came after Servo 0.8.0, backported
+with one change: `WebViewRenderer::root_transform` is removed. On this base
+the painter was its only caller (upstream has another since #49750), and an
+unused method fails the builds that deny warnings. This fixes
+openharmony-rs/servo-ohos#86. Drop this patch at the first sync onto a
+release that contains #50737.
+
+Validation: the page of openharmony-rs/servo-ohos#86 (20 lines of 1px and 6 underlined words) on Linux with QuickJS at device pixel ratios 1, 1.5, 2, 2.5 and 3.5, lines counted in one pixel column of the screenshot: 20, 14, 20, 16 and 17 of the 20 lines without this commit, 20 at every ratio with it; a column through the underlined words has as many drawn runs at 1.5, 2.5 and 3.5 as at ratio 2 with it (34), and 23, 27 and 31 without. The checks of the branch are in the message of the zbus commit.
+AI-assisted: Yes (agent session; the agent applied the upstream commit, removed the method that it leaves unused here, and added the fork note, Validation and these trailers)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ components/paint/painter.rs          | 26 ++++++++++++++++++++------
+ components/paint/webview_renderer.rs | 19 +++----------------
+ 2 files changed, 23 insertions(+), 22 deletions(-)
+
+diff --git a/components/paint/painter.rs b/components/paint/painter.rs
+index 48da94ce1ef..048c319b1d5 100644
+--- a/components/paint/painter.rs
++++ b/components/paint/painter.rs
+@@ -45,7 +45,8 @@ use webrender::{
+     ShaderPrecacheFlags, Transaction, UploadMethod,
+ };
+ use webrender_api::units::{
+-    DevicePixel, DevicePoint, LayoutPoint, LayoutRect, LayoutSize, LayoutVector2D, WorldPoint,
++    DevicePixel, DevicePoint, LayoutPoint, LayoutRect, LayoutSize, LayoutTransform, LayoutVector2D,
++    WorldPoint,
+ };
+ use webrender_api::{
+     self, BuiltDisplayList, BuiltDisplayListDescriptor, ColorF, DirtyRect, DisplayListPayload,
+@@ -653,7 +654,7 @@ impl Painter {
+                 }
+                 Some(PropertyValue {
+                     key: webview_renderer.pinch_zoom_property_binding_key(),
+-                    value: webview_renderer.root_transform(),
++                    value: webview_renderer.pinch_zoom_transform(),
+                 })
+             })
+             .collect();
+@@ -695,15 +696,28 @@ impl Painter {
+                 continue;
+             };
+ 
+-            let transform = webview_renderer.root_transform();
++            let hidpi_scale = webview_renderer
++                .device_pixels_per_page_pixel_not_including_pinch_zoom()
++                .get();
++            let hidpi_scale_reference_frame = builder.push_reference_frame(
++                LayoutPoint::zero(),
++                root_reference_frame,
++                TransformStyle::Flat,
++                PropertyBinding::Value(LayoutTransform::scale(hidpi_scale, hidpi_scale, 1.0)),
++                ReferenceFrameKind::Transform {
++                    is_2d_scale_translation: true,
++                    should_snap: true,
++                    paired_with_perspective: false,
++                },
++            );
++
+             let property_binding = PropertyBinding::Binding(
+                 webview_renderer.pinch_zoom_property_binding_key(),
+-                transform,
++                webview_renderer.pinch_zoom_transform(),
+             );
+-
+             let webview_reference_frame = builder.push_reference_frame(
+                 LayoutPoint::zero(),
+-                root_reference_frame,
++                hidpi_scale_reference_frame,
+                 TransformStyle::Flat,
+                 property_binding,
+                 ReferenceFrameKind::Transform {
+diff --git a/components/paint/webview_renderer.rs b/components/paint/webview_renderer.rs
+index fa256334919..ee425ba77ce 100644
+--- a/components/paint/webview_renderer.rs
++++ b/components/paint/webview_renderer.rs
+@@ -1208,22 +1208,9 @@ impl WebViewRenderer {
+         }
+     }
+ 
+-    /// Get the transform from page to device pixels of this [`WebViewRenderer`]
+-    /// incorporating the device pixel ratio, page zoom, and pinch zoom.
+-    pub(crate) fn root_transform(&self) -> LayoutTransform {
+-        let pinch_zoom_transform = self.pinch_zoom.transform().to_untyped();
+-        let device_pixels_per_page_pixel_not_including_pinch_zoom = self
+-            .device_pixels_per_page_pixel_not_including_pinch_zoom()
+-            .get();
+-
+-        LayoutTransform::scale(
+-            device_pixels_per_page_pixel_not_including_pinch_zoom,
+-            device_pixels_per_page_pixel_not_including_pinch_zoom,
+-            1.0,
+-        )
+-        .then(&LayoutTransform::from_untyped(
+-            &pinch_zoom_transform.to_3d(),
+-        ))
++    /// Get the transform applied for pinch zooming of this [`WebViewRenderer`].
++    pub(crate) fn pinch_zoom_transform(&self) -> LayoutTransform {
++        LayoutTransform::from_untyped(&self.pinch_zoom.transform().to_untyped().to_3d())
+     }
+ }
+ 

@@ -1,0 +1,284 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Francisco Facioni <franciscof@bolt6.ai>
+Date: Wed, 16 Dec 2026 15:37:26 +0000
+Subject: [PATCH] backport: script: load cached fonts into the font database of
+ every SVG (#50001)
+
+This change caches the font data instead of its ID and loads it into the
+font database of each SVG that uses it. This is needed because each svg
+instance has its own font database that starts empty. The first svg asks
+for the font and because it's not loaded it loads it and puts it in the
+svg db. But the second svg instance still has an empty font database but
+when it requests the db it gets a hit in the resolver that just returns
+the id without loading the font up, making it drop the text.
+
+Testing: Adds an example where it adds multiple svg dynamically
+
+---------
+
+Signed-off-by: Francisco Facioni <franciscof@bolt6.ai>
+
+Fork note: upstream 39c784b330f, which came after Servo 0.8.0, backported
+without code changes. This fork still has tests/wpt/meta/MANIFEST.json, which
+upstream removed in #49906, so the new test gets its entry there. This is
+the part of openharmony-rs/servo-ohos#84 that only this fork had: an SVG
+that is drawn again lost its text. Drop this patch at the first sync onto a
+release that contains #50001.
+
+Validation: with QuickJS, the new test svg/text/reftests/text-font-in-several-svgs.html fails 3 of 3 times without this commit and passes 3 of 3 times with it; `./mach test-wpt svg mozilla/svg` (1,457 tests) has no unexpected result. The checks of the branch are in the message of the zbus commit.
+AI-assisted: Yes (agent session; the agent applied the upstream commit, updated the manifest, and added the fork note, Validation and these trailers)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ components/script/event_loop/svg_font.rs      | 79 ++++++++++++-------
+ tests/wpt/meta/MANIFEST.json                  | 17 ++++
+ .../text-font-in-several-svgs-ref.html        | 13 +++
+ .../reftests/text-font-in-several-svgs.html   | 33 ++++++++
+ 4 files changed, 114 insertions(+), 28 deletions(-)
+ create mode 100644 tests/wpt/tests/svg/text/reftests/text-font-in-several-svgs-ref.html
+ create mode 100644 tests/wpt/tests/svg/text/reftests/text-font-in-several-svgs.html
+
+diff --git a/components/script/event_loop/svg_font.rs b/components/script/event_loop/svg_font.rs
+index 1c8c52f2364..ef3d3236498 100644
+--- a/components/script/event_loop/svg_font.rs
++++ b/components/script/event_loop/svg_font.rs
+@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
+ 
+ use app_units::Au;
+ use fonts::{
+-    FallbackFontSelectionOptions, FontContext, FontDescriptor, FontFamilyDescriptor,
+-    FontSearchScope, fallback_font_families,
++    FallbackFontSelectionOptions, FontContext, FontDataAndIndex, FontDescriptor,
++    FontFamilyDescriptor, FontSearchScope, fallback_font_families,
+ };
+ use fonts_traits::{FontTemplateRefMethods, WebFontLoadState};
+ use net_traits::image_cache::FontResolver;
+@@ -26,9 +26,10 @@ use webrender_api::FontVariation;
+ /// Used to dynamically query fonts used in SVGs and insert them into the fontDB used when rasterizing.
+ #[derive(MallocSizeOf)]
+ pub struct SvgFontResolver {
+-    /// Cache for Font to ID
+-    font_id_cache: Mutex<FxHashMap<Font, fontdb::ID>>,
+-    fallback_id_cache: Mutex<FxHashMap<char, Vec<fontdb::ID>>>,
++    /// Cache for Font to the font it resolved to. It keeps the fonts and not their IDs, because
++    /// every SVG has a database of its own.
++    font_cache: Mutex<FxHashMap<Font, FontDataAndIndex>>,
++    fallback_font_cache: Mutex<FxHashMap<char, Vec<FontDataAndIndex>>>,
+     #[conditional_malloc_size_of]
+     context: Arc<FontContext>,
+ }
+@@ -36,8 +37,8 @@ pub struct SvgFontResolver {
+ impl SvgFontResolver {
+     pub(crate) fn new(context: Arc<FontContext>) -> Self {
+         Self {
+-            font_id_cache: Mutex::new(FxHashMap::default()),
+-            fallback_id_cache: Mutex::new(FxHashMap::default()),
++            font_cache: Mutex::new(FxHashMap::default()),
++            fallback_font_cache: Mutex::new(FxHashMap::default()),
+             context,
+         }
+     }
+@@ -89,12 +90,12 @@ impl SvgFontResolver {
+             let Ok(data_and_index) = font_ref.font_data_and_index() else {
+                 continue;
+             };
+-            let ids = Arc::make_mut(database).load_font_source(fontdb::Source::Binary(Arc::new(
+-                data_and_index.data.clone(),
+-            )));
+ 
+-            if let Some(id) = ids.get(data_and_index.index as usize).copied() {
+-                self.font_id_cache.lock().unwrap().insert(font.clone(), id);
++            if let Some(id) = get_or_load_font(data_and_index, database) {
++                self.font_cache
++                    .lock()
++                    .unwrap()
++                    .insert(font.clone(), data_and_index.clone());
+                 return Some(id);
+             }
+         }
+@@ -103,6 +104,29 @@ impl SvgFontResolver {
+     }
+ }
+ 
++/// Add the font to the database if does not exist in it, otherwise returns the ID.
++fn get_or_load_font(
++    data_and_index: &FontDataAndIndex,
++    database: &mut Arc<fontdb::Database>,
++) -> Option<fontdb::ID> {
++    let data = data_and_index.data.as_ref();
++    let existing_face = database.faces().find(|face| {
++        let same_data = matches!(
++            &face.source,
++            fontdb::Source::Binary(face_data) if std::ptr::eq((**face_data).as_ref(), data)
++        );
++        same_data && face.index == data_and_index.index
++    });
++    if let Some(face) = existing_face {
++        return Some(face.id);
++    }
++
++    let ids = Arc::make_mut(database).load_font_source(fontdb::Source::Binary(Arc::new(
++        data_and_index.data.clone(),
++    )));
++    ids.get(data_and_index.index as usize).copied()
++}
++
+ fn font_to_fontdescriptor(font: &Font) -> FontDescriptor {
+     let style = match font.style() {
+         FontStyle::Normal => ServoFontStyle::normal(),
+@@ -173,9 +197,9 @@ fn fontfamily_to_singlefontfamily(family: &FontFamily) -> SingleFontFamily {
+ impl FontResolver for SvgFontResolver {
+     fn resolve(&self, font: &Font, database: &mut Arc<fontdb::Database>) -> Option<fontdb::ID> {
+         {
+-            let id_cache = self.font_id_cache.lock().unwrap();
+-            if let Some(font_id) = id_cache.get(font) {
+-                return Some(*font_id);
++            let font_cache = self.font_cache.lock().unwrap();
++            if let Some(data_and_index) = font_cache.get(font) {
++                return get_or_load_font(data_and_index, database);
+             }
+         }
+         self.insert_into_database(font, database)
+@@ -188,12 +212,15 @@ impl FontResolver for SvgFontResolver {
+         database: &mut Arc<fontdb::Database>,
+     ) -> Option<fontdb::ID> {
+         {
+-            let id_cache = self.fallback_id_cache.lock().unwrap();
+-            if let Some(font_id) = id_cache
++            let font_cache = self.fallback_font_cache.lock().unwrap();
++            if let Some(font_id) = font_cache
+                 .get(&character)
+-                .and_then(|font_ids| font_ids.iter().find(|font_id| !excluded.contains(font_id)))
++                .into_iter()
++                .flatten()
++                .filter_map(|data_and_index| get_or_load_font(data_and_index, database))
++                .find(|font_id| !excluded.contains(font_id))
+             {
+-                return Some(*font_id);
++                return Some(font_id);
+             }
+         }
+         let fallback_options = FallbackFontSelectionOptions::new(
+@@ -227,25 +254,21 @@ impl FontResolver for SvgFontResolver {
+                     continue;
+                 };
+ 
+-                let ids = Arc::make_mut(database).load_font_source(fontdb::Source::Binary(
+-                    Arc::new(data_and_index.data.clone()),
+-                ));
+-
+-                let Some(id) = ids.get(data_and_index.index as usize) else {
++                let Some(id) = get_or_load_font(data_and_index, database) else {
+                     continue;
+                 };
+ 
+-                if excluded.contains(id) {
++                if excluded.contains(&id) {
+                     continue;
+                 }
+ 
+-                self.fallback_id_cache
++                self.fallback_font_cache
+                     .lock()
+                     .unwrap()
+                     .entry(character)
+                     .or_default()
+-                    .push(*id);
+-                return Some(*id);
++                    .push(data_and_index.clone());
++                return Some(id);
+             }
+         }
+         None
+diff --git a/tests/wpt/meta/MANIFEST.json b/tests/wpt/meta/MANIFEST.json
+index e8cdaa9647f..249636cef05 100644
+--- a/tests/wpt/meta/MANIFEST.json
++++ b/tests/wpt/meta/MANIFEST.json
+@@ -444585,6 +444585,19 @@
+         {}
+        ]
+       ],
++      "text-font-in-several-svgs.html": [
++       "bc4800fb29f7ae00216acb41547a8e2bd1af73af",
++       [
++        null,
++        [
++         [
++          "/svg/text/reftests/text-font-in-several-svgs-ref.html",
++          "=="
++         ]
++        ],
++        {}
++       ]
++      ],
+       "text-inline-size-001.svg": [
+        "1f8aabc6deba2a5caee5dbdce79a9ee38ffc7ff7",
+        [
+@@ -602278,6 +602291,10 @@
+        "536938290f13d353367b2e98083940cd492766fe",
+        []
+       ],
++      "text-font-in-several-svgs-ref.html": [
++       "7c897ecba74a92d8b3330c3af52df5c00d95fc92",
++       []
++      ],
+       "text-inline-size-001-ref.svg": [
+        "6abd211584ea3b500e409c0f0fa956182fe131e6",
+        []
+diff --git a/tests/wpt/tests/svg/text/reftests/text-font-in-several-svgs-ref.html b/tests/wpt/tests/svg/text/reftests/text-font-in-several-svgs-ref.html
+new file mode 100644
+index 00000000000..7c897ecba74
+--- /dev/null
++++ b/tests/wpt/tests/svg/text/reftests/text-font-in-several-svgs-ref.html
+@@ -0,0 +1,13 @@
++<!DOCTYPE html>
++<meta charset="utf-8">
++<title>SVG text reference: three black bars of different lengths</title>
++<style>
++  div {
++    height: 20px;
++    background: black;
++  }
++</style>
++<p>There should be three black bars below, of different lengths.</p>
++<div style="width: 20px"></div>
++<div style="width: 40px"></div>
++<div style="width: 60px"></div>
+diff --git a/tests/wpt/tests/svg/text/reftests/text-font-in-several-svgs.html b/tests/wpt/tests/svg/text/reftests/text-font-in-several-svgs.html
+new file mode 100644
+index 00000000000..bc4800fb29f
+--- /dev/null
++++ b/tests/wpt/tests/svg/text/reftests/text-font-in-several-svgs.html
+@@ -0,0 +1,33 @@
++<!DOCTYPE html>
++<html class="reftest-wait">
++<meta charset="utf-8">
++<title>SVG text: a font draws the text of every SVG that uses it</title>
++<link rel="help" href="https://svgwg.org/svg2-draft/text.html#TextElement">
++<link rel="match" href="text-font-in-several-svgs-ref.html">
++<link rel="stylesheet" href="/fonts/ahem.css">
++<style>
++  svg {
++    display: block;
++  }
++</style>
++<p>There should be three black bars below, of different lengths.</p>
++<div id="container"></div>
++<script>
++  function nextFrame() {
++    return new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
++  }
++
++  // The SVGs are added once the font has loaded, so that each is drawn with it from the start,
++  // and one after the other, so that each is drawn after the previous ones.
++  document.fonts.ready.then(async () => {
++    for (const length of [1, 2, 3]) {
++      container.insertAdjacentHTML(
++        "beforeend",
++        `<svg width="100" height="20"><text y="16" font-family="Ahem" font-size="20">${"X".repeat(length)}</text></svg>`,
++      );
++      await nextFrame();
++    }
++    document.documentElement.classList.remove("reftest-wait");
++  });
++</script>
++</html>

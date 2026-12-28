@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jonathan Schwender <schwenderjonathan@gmail.com>
+Date: Mon, 28 Dec 2026 16:18:43 +0000
+Subject: [PATCH] docs: record patches 223 to 227 in the stack manifest
+
+Three backports of upstream commits that came after Servo 0.8.0: WebDriver
+waits for a navigation to complete before each command (223), separate
+reference frames for the HiDPI scale and pinch zoom, which brings back 1px
+lines at fractional device pixel ratios (224), and font data loaded into
+the font database of every SVG (225). The zbus bump clears a new advisory
+(226). Tier B; 224 has no automated test, its Validation says how it was
+checked.
+
+Validation: `uv run docs/ohos-sync/check_integrity.py` and `uv run docs/ohos-sync/check_stack.py base/2026-11-09` pass.
+AI-assisted: Yes (agent session; written by the agent)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ docs/ohos-sync/STACK.md | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/docs/ohos-sync/STACK.md b/docs/ohos-sync/STACK.md
+index 75621b4223c..d4678c8bb6d 100644
+--- a/docs/ohos-sync/STACK.md
++++ b/docs/ohos-sync/STACK.md
+@@ -246,6 +246,11 @@ those scripts (they need network access). `check_stack.py` runs each with
+ 220. `docs: record patches 218 to 220 in the stack manifest` — B · none · watch: -
+ 221. `script: Use the code cache for top-level documents of local files` — B · CI · watch: -
+ 222. `docs: record patches 221 to 222 in the stack manifest` — B · none · watch: -
++223. `backport: webdriver: Move navigation status tracking from script to constellation + Wait for navigation complete (#49817)` — B · CI · watch: -
++224. `backport: paint: Use separate references frames for HiDPI scale and pinch zoom (#50737)` — B · manual · watch: -
++225. `backport: script: load cached fonts into the font database of every SVG (#50001)` — B · CI · watch: -
++226. `deps: Bump zbus to 5.19.1` — B · CI · watch: -
++227. `docs: record patches 223 to 227 in the stack manifest` — B · none · watch: -
+ 
+ ## Sync log
+ 
