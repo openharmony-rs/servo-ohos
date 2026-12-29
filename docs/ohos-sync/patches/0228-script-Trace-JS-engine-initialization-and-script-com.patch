@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Qingwei Li <lqw332664203@mail.ustc.edu.cn>
+Date: Tue, 29 Dec 2026 13:41:49 +0800
+Subject: [PATCH] script: Trace JS engine initialization and script compilation
+
+Validation: Capture an OHOS HiTrace during startup and page loading and check JSEngineInit, JSRuntimeInit, and ScriptCompile spans.
+AI-assisted: Codex applied the existing engine-init.patch from servo-local and checked the staged diff.
+Signed-off-by: Qingwei Li <lqw332664203@mail.ustc.edu.cn>
+---
+ components/script/engine/handle.rs              | 5 ++++-
+ components/script/runtime/script_runtime.rs     | 1 +
+ components/script/scripting/script_execution.rs | 5 ++++-
+ 3 files changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/components/script/engine/handle.rs b/components/script/engine/handle.rs
+index b22a964bf48..1e02c9945a9 100644
+--- a/components/script/engine/handle.rs
++++ b/components/script/engine/handle.rs
+@@ -18,7 +18,10 @@ pub struct JSEngineSetup(JSEngine);
+ 
+ impl Default for JSEngineSetup {
+     fn default() -> Self {
+-        let engine = JSEngine::init().unwrap();
++        let engine = {
++            let _span = profile_traits::info_span!("JSEngineInit").entered();
++            JSEngine::init().unwrap()
++        };
+         *JS_ENGINE.lock().unwrap() = Some(engine.handle());
+         Self(engine)
+     }
+diff --git a/components/script/runtime/script_runtime.rs b/components/script/runtime/script_runtime.rs
+index a643e454463..1e8ff4342f7 100644
+--- a/components/script/runtime/script_runtime.rs
++++ b/components/script/runtime/script_runtime.rs
+@@ -599,6 +599,7 @@ impl Runtime {
+         let mut runtime = if let Some(parent) = parent {
+             unsafe { RustRuntime::create_with_parent(parent) }
+         } else {
++            let _span = profile_traits::info_span!("JSRuntimeInit").entered();
+             RustRuntime::new(current_js_engine_handle())
+         };
+         let cx = runtime.cx();
+diff --git a/components/script/scripting/script_execution.rs b/components/script/scripting/script_execution.rs
+index 49b529fee0f..f2045eca77c 100644
+--- a/components/script/scripting/script_execution.rs
++++ b/components/script/scripting/script_execution.rs
+@@ -252,7 +252,10 @@ impl GlobalScope {
+             fill_compile_options(cx, url.as_str(), options, introduction_type, line_number);
+ 
+         // Step 10. Let result be ParseScript(source, settings's realm, script).
+-        rooted!(&in(cx) let result = unsafe { Compile1(cx, compilation_options.ptr, &mut source) });
++        rooted!(&in(cx) let result = {
++            let _span = profile_traits::info_span!("ScriptCompile", url = url.as_str()).entered();
++            unsafe { Compile1(cx, compilation_options.ptr, &mut source) }
++        });
+ 
+         // Step 11. If result is a list of errors, then:
+         if result.is_null() {

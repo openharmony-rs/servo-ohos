@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Qingwei Li <lqw332664203@mail.ustc.edu.cn>
+Date: Tue, 29 Dec 2026 13:44:27 +0800
+Subject: [PATCH] docs: record patches 228 to 229 in the stack manifest
+
+Validation: Run `uv run docs/ohos-sync/check_stack.py base/2026-11-09` and `uv run docs/ohos-sync/check_integrity.py`.
+AI-assisted: Codex updated the manifest and regenerated the patch archive.
+Signed-off-by: Qingwei Li <lqw332664203@mail.ustc.edu.cn>
+---
+ docs/ohos-sync/STACK.md | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/docs/ohos-sync/STACK.md b/docs/ohos-sync/STACK.md
+index d4678c8bb6d..02f3fdd720e 100644
+--- a/docs/ohos-sync/STACK.md
++++ b/docs/ohos-sync/STACK.md
+@@ -251,6 +251,8 @@ those scripts (they need network access). `check_stack.py` runs each with
+ 225. `backport: script: load cached fonts into the font database of every SVG (#50001)` — B · CI · watch: -
+ 226. `deps: Bump zbus to 5.19.1` — B · CI · watch: -
+ 227. `docs: record patches 223 to 227 in the stack manifest` — B · none · watch: -
++228. `script: Trace JS engine initialization and script compilation` — B · manual · watch: components/shared/profile
++229. `docs: record patches 228 to 229 in the stack manifest` — B · none · watch: -
+ 
+ ## Sync log
+ 
