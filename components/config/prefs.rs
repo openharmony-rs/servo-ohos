@@ -634,7 +634,7 @@ impl Preferences {
             container_timing_enabled: false,
             largest_contentful_paint_enabled: false,
             layout_animations_test_enabled: false,
-            layout_css_aspect_ratio_enabled: false,
+            layout_css_aspect_ratio_enabled: true,
             layout_css_backdrop_filter_enabled: false,
             layout_css_columns_enabled: false,
             layout_css_container_queries_enabled: false,
