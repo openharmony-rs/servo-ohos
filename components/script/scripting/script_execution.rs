@@ -252,7 +252,10 @@ impl GlobalScope {
             fill_compile_options(cx, url.as_str(), options, introduction_type, line_number);
 
         // Step 10. Let result be ParseScript(source, settings's realm, script).
-        rooted!(&in(cx) let result = unsafe { Compile1(cx, compilation_options.ptr, &mut source) });
+        rooted!(&in(cx) let result = {
+            let _span = profile_traits::info_span!("ScriptCompile", url = url.as_str()).entered();
+            unsafe { Compile1(cx, compilation_options.ptr, &mut source) }
+        });
 
         // Step 11. If result is a list of errors, then:
         if result.is_null() {

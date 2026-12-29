@@ -599,6 +599,7 @@ impl Runtime {
         let mut runtime = if let Some(parent) = parent {
             unsafe { RustRuntime::create_with_parent(parent) }
         } else {
+            let _span = profile_traits::info_span!("JSRuntimeInit").entered();
             RustRuntime::new(current_js_engine_handle())
         };
         let cx = runtime.cx();

@@ -18,7 +18,10 @@ pub struct JSEngineSetup(JSEngine);
 
 impl Default for JSEngineSetup {
     fn default() -> Self {
-        let engine = JSEngine::init().unwrap();
+        let engine = {
+            let _span = profile_traits::info_span!("JSEngineInit").entered();
+            JSEngine::init().unwrap()
+        };
         *JS_ENGINE.lock().unwrap() = Some(engine.handle());
         Self(engine)
     }
