@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jonathan Schwender <schwenderjonathan@gmail.com>
+Date: Tue, 29 Dec 2026 09:39:34 +0000
+Subject: [PATCH] docs: record patches 230 to 231 in the stack manifest
+
+Also narrow the `watch:` path of patch 228 to the file that defines the span
+macros.
+
+Validation: `uv run docs/ohos-sync/check_stack.py base/2026-11-09` and `uv run docs/ohos-sync/check_integrity.py` pass.
+AI-assisted: Yes (agent session; written by the agent)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ docs/ohos-sync/STACK.md | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/docs/ohos-sync/STACK.md b/docs/ohos-sync/STACK.md
+index 02f3fdd720e..efbc0b15e0c 100644
+--- a/docs/ohos-sync/STACK.md
++++ b/docs/ohos-sync/STACK.md
+@@ -251,8 +251,10 @@ those scripts (they need network access). `check_stack.py` runs each with
+ 225. `backport: script: load cached fonts into the font database of every SVG (#50001)` — B · CI · watch: -
+ 226. `deps: Bump zbus to 5.19.1` — B · CI · watch: -
+ 227. `docs: record patches 223 to 227 in the stack manifest` — B · none · watch: -
+-228. `script: Trace JS engine initialization and script compilation` — B · manual · watch: components/shared/profile
++228. `script: Trace JS engine initialization and script compilation` — B · manual · watch: components/shared/profile/lib.rs
+ 229. `docs: record patches 228 to 229 in the stack manifest` — B · none · watch: -
++230. `script: Trace compilation of modules and of scripts from the code cache` — B · manual · watch: components/shared/profile/lib.rs
++231. `docs: record patches 230 to 231 in the stack manifest` — B · none · watch: -
+ 
+ ## Sync log
+ 

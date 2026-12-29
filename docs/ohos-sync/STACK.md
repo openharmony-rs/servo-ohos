@@ -251,8 +251,10 @@ those scripts (they need network access). `check_stack.py` runs each with
 225. `backport: script: load cached fonts into the font database of every SVG (#50001)` — B · CI · watch: -
 226. `deps: Bump zbus to 5.19.1` — B · CI · watch: -
 227. `docs: record patches 223 to 227 in the stack manifest` — B · none · watch: -
-228. `script: Trace JS engine initialization and script compilation` — B · manual · watch: components/shared/profile
+228. `script: Trace JS engine initialization and script compilation` — B · manual · watch: components/shared/profile/lib.rs
 229. `docs: record patches 228 to 229 in the stack manifest` — B · none · watch: -
+230. `script: Trace compilation of modules and of scripts from the code cache` — B · manual · watch: components/shared/profile/lib.rs
+231. `docs: record patches 230 to 231 in the stack manifest` — B · none · watch: -
 
 ## Sync log
 
