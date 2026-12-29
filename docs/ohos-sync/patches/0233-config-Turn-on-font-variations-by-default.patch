@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jonathan Schwender <schwenderjonathan@gmail.com>
+Date: Tue, 29 Dec 2026 18:35:23 +0000
+Subject: [PATCH] config: Turn on font variations by default
+
+`layout_css_font_variations_enabled` is now on by default. The system
+fonts of OpenHarmony are variable fonts that are listed once, at weight
+400. Without the preference no weight axis is set, so text of every
+weight from 100 to 900 draws as regular.
+
+Upstream keeps it off. It is on for every platform here, so that Linux
+and OpenHarmony builds support the same web features.
+
+Text at a weight other than the font's default costs more with the
+preference on, because the variation data is applied to each glyph. On a
+HarmonyOS phone ten generated pages took 0.8% longer to complete, and
+one full layout of a page of CJK text in four weights took 27% longer;
+the same page at weight 400 only was unchanged.
+
+WPT runs are not affected, because they turn on all experimental
+features.
+
+Validation: on Linux with default preferences, a build of this commit draws a line of text in a variable web font at weights 100, 700 and 900 with 0.38, 1.91 and 2.42 times the ink of the same line at weight 400; with the preference off the four lines are the same. On a HarmonyOS phone, a QuickJS build with the same default draws lines of text in the system font at weights 600, 700 and 900 with 1.33, 1.45 and 1.78 times the ink of the line at weight 400; a build with the preference off gives 1.01, 0.99 and 1.01. `./mach clippy --locked -- -- --deny warnings` (also with `--js-engine quickjs`), `./mach test-unit --profile checked-release` (1302 tests) and its `--doc` run, and with `RUSTFLAGS="-D warnings"` the checked-release builds with crown, `--ohos` and `--ohos --flavor harmonyos` (signed HAPs) pass.
+AI-assisted: Yes (agent session; written and checked by the agent)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ components/config/prefs.rs | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index c68c8ee20ec..f1dc89dccbf 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -639,7 +639,7 @@ impl Preferences {
+             layout_css_columns_enabled: false,
+             layout_css_container_queries_enabled: false,
+             layout_css_ellipse_corners_enabled: false,
+-            layout_css_font_variations_enabled: false,
++            layout_css_font_variations_enabled: true,
+             layout_css_writing_mode_enabled: false,
+             layout_style_sharing_cache_enabled: true,
+             // TODO(mrobinson): This should likely be based on the number of processors.
