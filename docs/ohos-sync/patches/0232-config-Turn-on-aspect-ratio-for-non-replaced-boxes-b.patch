@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jonathan Schwender <schwenderjonathan@gmail.com>
+Date: Tue, 29 Dec 2026 18:35:23 +0000
+Subject: [PATCH] config: Turn on aspect-ratio for non-replaced boxes by
+ default
+
+`layout_css_aspect_ratio_enabled` is now on by default. Generated pages
+size cards and media boxes with `aspect-ratio`. Without the preference a
+box that has a ratio and no content gets no height, so for example a 3D
+view inside it draws nothing.
+
+Upstream keeps it off because the support is experimental: automatic
+minimum sizes, floats, atomic inlines and absolutely positioned boxes
+with a ratio are not implemented yet. It is on for every platform here,
+so that Linux and OpenHarmony builds support the same web features.
+
+WPT runs are not affected, because they turn on all experimental
+features.
+
+Validation: on Linux, a build of this commit draws an empty `width: 200px; aspect-ratio: 2 / 1` box 100px high with default preferences, and nothing with the preference off. On a HarmonyOS phone, a QuickJS build with the same default lays the box out 100px high; a build with the preference off gives 0px. `./mach clippy --locked -- -- --deny warnings` (also with `--js-engine quickjs`), `./mach test-unit --profile checked-release` (1302 tests) and its `--doc` run, and with `RUSTFLAGS="-D warnings"` the checked-release builds with crown, `--ohos` and `--ohos --flavor harmonyos` (signed HAPs) pass with the next commit applied.
+AI-assisted: Yes (agent session; written and checked by the agent)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ components/config/prefs.rs | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index 7b4d03e295f..c68c8ee20ec 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -634,7 +634,7 @@ impl Preferences {
+             container_timing_enabled: false,
+             largest_contentful_paint_enabled: false,
+             layout_animations_test_enabled: false,
+-            layout_css_aspect_ratio_enabled: false,
++            layout_css_aspect_ratio_enabled: true,
+             layout_css_backdrop_filter_enabled: false,
+             layout_css_columns_enabled: false,
+             layout_css_container_queries_enabled: false,

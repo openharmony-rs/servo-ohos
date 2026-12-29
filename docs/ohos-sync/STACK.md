@@ -255,6 +255,9 @@ those scripts (they need network access). `check_stack.py` runs each with
 229. `docs: record patches 228 to 229 in the stack manifest` — B · none · watch: -
 230. `script: Trace compilation of modules and of scripts from the code cache` — B · manual · watch: components/shared/profile/lib.rs
 231. `docs: record patches 230 to 231 in the stack manifest` — B · none · watch: -
+232. `config: Turn on aspect-ratio for non-replaced boxes by default` — B · manual · watch: -
+233. `config: Turn on font variations by default` — B · manual · watch: -
+234. `docs: record patches 232 to 234 in the stack manifest` — B · none · watch: -
 
 ## Sync log
 
