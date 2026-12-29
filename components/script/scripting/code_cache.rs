@@ -394,6 +394,7 @@ fn obtain_record(
             max_size,
             lookup: CodeCacheLookup::Hit(entry),
         }) => {
+            let _span = profile_traits::info_span!("CodeCacheDecode", url = url.as_str()).entered();
             let entry_id = entry.entry_id;
             let decoded = decode_entry(cx, compile_options, &entry, &validation);
             let reason = match decoded {
@@ -474,6 +475,11 @@ fn obtain_record(
         url,
     );
 
+    let _span = match kind {
+        Kind::Classic => profile_traits::info_span!("ScriptCompile", url = url.as_str()),
+        Kind::Module => profile_traits::info_span!("ModuleCompile", url = url.as_str()),
+    }
+    .entered();
     let mut source_text = transform_str_to_source_text(source);
     let stencil = unsafe {
         Stencil::from_raw(match kind {

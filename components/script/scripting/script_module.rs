@@ -247,7 +247,11 @@ impl ModuleTree {
             };
             rooted!(&in(cx) let module_script = match cached {
                 Some(module_script) => module_script,
-                None => CompileModule1(cx, compile_options.ptr, &mut source),
+                None => {
+                    let _span =
+                        profile_traits::info_span!("ModuleCompile", url = url.as_str()).entered();
+                    CompileModule1(cx, compile_options.ptr, &mut source)
+                },
             });
 
             // Step 8. If result is a list of errors, then:
