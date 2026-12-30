@@ -258,6 +258,8 @@ those scripts (they need network access). `check_stack.py` runs each with
 232. `config: Turn on aspect-ratio for non-replaced boxes by default` — B · manual · watch: -
 233. `config: Turn on font variations by default` — B · manual · watch: -
 234. `docs: record patches 232 to 234 in the stack manifest` — B · none · watch: -
+235. `quickjs: Bump servo-quickjs for call inlining and the native SHA-256 kernel` — B · CI · watch: -
+236. `docs: record patches 235 to 236 in the stack manifest` — B · none · watch: -
 
 ## Sync log
 
