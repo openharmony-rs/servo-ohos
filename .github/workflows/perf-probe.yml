@@ -1,0 +1,70 @@
+# Throwaway probe: what the self-hosted Linux runners offer for counting the instructions of
+# servoshell while it loads a page. Runs on a push to the branch perf-probe and nowhere else.
+name: Perf probe
+on:
+  push:
+    branches: ["perf-probe"]
+
+permissions:
+  contents: read
+
+env:
+  RUST_BACKTRACE: 1
+  SHELL: /bin/bash
+  PROFILE: checked-release
+
+jobs:
+  counters:
+    name: Counters on a self-hosted Linux runner
+    runs-on: servo-ohos-linux
+    timeout-minutes: 90
+    steps:
+      - uses: servo/ci-runners/actions/checkout@b42c96524cdd72126255602c69c4ad649c750ebf
+      - name: Machine
+        run: |
+          uname -srm
+          lscpu | grep -E 'Model name|^CPU\(s\)|Thread|Hypervisor|Virtualization' || true
+          echo "perf_event_paranoid: $(cat /proc/sys/kernel/perf_event_paranoid)"
+          grep -E 'Seccomp|NoNewPrivs|CapEff' /proc/self/status
+          echo "load: $(cat /proc/loadavg)"
+      - name: Counter on fixed work
+        id: counter
+        continue-on-error: true
+        run: python3 etc/ci/perf-probe/loop.py
+      - name: A process without network
+        continue-on-error: true
+        run: |
+          unshare --user --map-root-user --net sh -c 'ip link 2>/dev/null || cat /proc/net/dev'
+      # The runners' target directory has this build of a recent ohos-main.
+      - name: Build
+        run: ./mach build --profile "$PROFILE" --js-engine quickjs
+      - name: Instructions of a page load, 12 loads
+        if: ${{ steps.counter.outcome == 'success' }}
+        run: |
+          servoshell=$(find "${CARGO_TARGET_DIR:-target}" -maxdepth 2 -type f -path "*/$PROFILE/servoshell" | head -n 1)
+          echo "servoshell: $servoshell"
+          python3 etc/ci/perf-probe/phasecount.py "$servoshell" "file://$PWD/etc/ci/perf-probe/static.html" \
+            --runs 12 --quiet 1 --exclude 'llvmpipe|:gl|:sh|:gdrv|:disk|:cs' --out loads.json \
+            --done 'document.readyState === "complete" && performance.getEntriesByType("paint").length > 0' \
+            -- --pref largest_contentful_paint_enabled=true
+          python3 - <<'PY'
+          import json
+          for record in json.load(open("loads.json"))["records"]:
+              print(record.get("servo"), record.get("load"), record.get("whole"), record.get("error", ""))
+          PY
+      - name: The same while the machine is busy
+        if: ${{ steps.counter.outcome == 'success' }}
+        run: |
+          servoshell=$(find "${CARGO_TARGET_DIR:-target}" -maxdepth 2 -type f -path "*/$PROFILE/servoshell" | head -n 1)
+          for _ in $(seq "$(nproc)"); do (timeout 60 sh -c 'while :; do :; done' &) ; done
+          python3 etc/ci/perf-probe/phasecount.py "$servoshell" "file://$PWD/etc/ci/perf-probe/static.html" \
+            --runs 12 --quiet 1 --exclude 'llvmpipe|:gl|:sh|:gdrv|:disk|:cs' \
+            --done 'document.readyState === "complete" && performance.getEntriesByType("paint").length > 0' \
+            -- --pref largest_contentful_paint_enabled=true
+      - name: Upload the loads
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: perf-probe
+          path: loads.json
+          if-no-files-found: ignore
