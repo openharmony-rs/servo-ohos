@@ -261,6 +261,8 @@ those scripts (they need network access). `check_stack.py` runs each with
 235. `deps: Bump zbus to 5.19.2 and zvariant to 5.15.2` — B · CI · watch: -
 236. `quickjs: Bump servo-quickjs for call inlining and the native SHA-256 kernel` — B · CI · watch: -
 237. `docs: record patches 235 to 237 in the stack manifest` — B · none · watch: -
+238. `quickjs: Bump servo-quickjs for the ahead-of-time native tier` — B · CI · watch: -
+239. `docs: record patches 238 to 239 in the stack manifest` — B · none · watch: -
 
 ## Sync log
 
