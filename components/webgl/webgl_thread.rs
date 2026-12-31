@@ -34,6 +34,7 @@ use servo_base::generic_channel::{
     GenericReceiver, GenericSender, GenericSharedMemory, RoutedReceiver,
 };
 use servo_base::id::PainterId;
+use servo_base::threadboost::{BoostAffinity, ThreadPriority, boost_thread, restore_thread_boosts};
 use servo_canvas_traits::webgl;
 #[cfg(feature = "webxr")]
 use servo_canvas_traits::webgl::WebXRCommand;
@@ -310,6 +311,7 @@ impl WebGLThread {
         thread::Builder::new()
             .name("WebGL".to_owned())
             .spawn(move || {
+                boost_thread(ThreadPriority::Default, BoostAffinity::Boost);
                 let mut data = WebGLThread::new(init);
                 data.process();
             })
@@ -1451,6 +1453,9 @@ impl WebGLImpl {
                 Self::program_info_log(gl, program_id, chan)
             },
             WebGLCommand::CompileShader(shader_id, ref source) => {
+                // The GPU driver can compile on this thread and on threads that it creates
+                // here, which inherit the affinity.
+                restore_thread_boosts();
                 Self::compile_shader(gl, shader_id, source)
             },
             WebGLCommand::CreateBuffer(ref chan) => Self::create_buffer(gl, chan),
@@ -2105,6 +2110,7 @@ impl WebGLImpl {
                 gl.tex_parameter_f32(target, param, value)
             },
             WebGLCommand::LinkProgram(program_id, ref sender) => {
+                restore_thread_boosts();
                 sender.send(Self::link_program(gl, program_id)).unwrap()
             },
             WebGLCommand::UseProgram(program_id) => unsafe {
