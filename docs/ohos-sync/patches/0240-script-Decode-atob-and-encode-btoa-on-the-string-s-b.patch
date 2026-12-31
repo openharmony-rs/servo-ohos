@@ -1,0 +1,383 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jonathan Schwender <schwenderjonathan@gmail.com>
+Date: Thu, 31 Dec 2026 12:10:58 +0000
+Subject: [PATCH] script: Decode atob() and encode btoa() on the string's bytes
+
+atob() turned its argument into a Rust string, copied it without
+whitespace into another one, checked it character by character, decoded
+it, built the result as a Rust string of one or two UTF-8 bytes per
+decoded byte and converted that into a JS string again. btoa() also
+turned its argument into a Rust string and checked and copied it
+character by character. A page that decodes 51 MB of base64 in 85 calls
+spent more than a second of its load in atob() on a phone.
+
+atob() now runs the forgiving-base64 decoder of the data-url crate, the
+one data: URLs use, on the bytes the argument already has. Which bytes
+those are depends on how the JS engine stores the string, not on which
+code units it has: for a string stored as Latin-1, its code units,
+borrowed from the engine; for any other string, the UTF-8 bytes of the
+Rust string the bindings made of it, even if it has no code unit above
+U+00FF. Either way its ASCII code units are those bytes, and every other
+code unit becomes bytes of 0x80 or more, which are neither ASCII
+whitespace, "=" nor in the base64 alphabet, so the decode fails on them
+as on the code units. The decoded bytes become the code units of a
+Latin-1 JS string through the new DOMString::from_latin1_bytes(), which
+returns nothing, with the exception pending, instead of panicking when
+the engine cannot allocate the string. btoa() encodes the code units of
+a string stored as Latin-1 as they are; any other string it first checks
+for characters above U+00FF and only then converts to bytes. It returns
+its ASCII result the same way. Both InvalidCharacterError exceptions get
+a message.
+
+A test covers what the WPT tests leave out: slices from inside a
+two-byte part of a concatenation, which SpiderMonkey keeps in two bytes
+per code unit whatever code units they have (QuickJS narrows them to one
+byte), as btoa() input with a fixed expected result, as base64 with and
+without whitespace, and as invalid base64 whose only code unit outside
+the alphabet is U+00C1; and lone high and low surrogates in both
+methods.
+
+Validation: `./mach fmt` leaves no change. `./mach test-tidy` reports one error, the advisory RUSTSEC-2026-0752 of 31 December 2026 against the zbus 5.19.2 in Cargo.lock, which this commit does not change; its other checks pass. With SpiderMonkey: `./mach clippy --locked -- -- --deny warnings`, `RUSTFLAGS="-D warnings" ./mach build --use-crown --locked --profile checked-release`, and `RUSTFLAGS="-D warnings" ./mach build --locked --ohos --profile checked-release` with the default and the `harmonyos` flavor, each leaving a signed HAP, pass; `./mach test-unit --profile checked-release` passes 1302 tests, and with `--doc` 46 doc tests pass and 5 are ignored. With QuickJS: `./mach clippy --js-engine quickjs -- -- --deny warnings`, `./mach build --profile checked-release --js-engine quickjs` and `./mach build --ohos --profile checked-release --js-engine quickjs` (a signed HAP) pass, and `./mach test-unit --profile checked-release --js-engine quickjs --nextest-profile ci` passes 1302 tests. `./mach test-wpt --profile checked-release` of html/webappapis/atob, fetch/data-urls/base64.any.js, workers/Worker-base64.any.js and the new test runs as expected with each engine, 1013 subtests passing. A build that logged the representation showed that the test's slices of the code units 0 to 255 and of their base64 reach btoa() and atob() as UTF-8 with SpiderMonkey and as Latin-1 with QuickJS. A differential program running this decode and encode on 61.7 million atob() inputs, each as Latin-1 and as UTF-8 bytes where both are possible, and 1.53 million btoa() inputs, in the same two forms, agrees with a plain implementation of the specification on all of them. Release builds on the host, 4 MiB of data (5.6 million base64 characters), median over 7 launches of the median of 11 calls, SpiderMonkey and QuickJS: atob() 83.4 and 61.5 ms before, 2.8 and 2.7 ms after; with a newline every 76 characters 86.4 and 62.7 ms before, 2.8 and 2.7 ms after; btoa() of a string stored as Latin-1 44.3 and 45.4 ms before, 2.8 and 1.8 ms after. On a phone, measured with an earlier version of this change that decoded data without whitespace with the base64 crate, production QuickJS build, the page above with nothing cached, 10 launches each against a build of an older base: time inside atob() 1088 ms before, 47 ms after; the page's asset conversion 3512 ms before, 2456 ms after; scene complete 19.43 s before, 18.43 s after. Not run: the whole WPT suite.
+AI-assisted: Yes (agent session; written and tested by the agent, from an earlier prototype of the agent)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ components/script/dom/window/window.rs        | 124 ++++++------------
+ .../script/dom/workers/workerglobalscope.rs   |   8 +-
+ .../script_bindings/codegen/Bindings.conf     |   4 +-
+ components/script_bindings/domstring.rs       |  15 +++
+ python/tidy/error_message_exceptions.txt      |   2 +-
+ tests/wpt/mozilla/meta/MANIFEST.json          |  25 ++++
+ .../mozilla/base64-two-byte-strings.any.js    |  35 +++++
+ 7 files changed, 125 insertions(+), 88 deletions(-)
+ create mode 100644 tests/wpt/mozilla/tests/mozilla/base64-two-byte-strings.any.js
+
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index 900d567cea1..04a68f4e0cb 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -70,7 +70,7 @@ use profile_traits::time::ProfilerChan as TimeProfilerChan;
+ use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
+ use script_bindings::cell::{DomRefCell, Ref};
+ use script_bindings::dom::UnrootedDom;
+-use script_bindings::domstring::TracedDOMString;
++use script_bindings::domstring::{EncodedBytes, TracedDOMString};
+ use script_bindings::interfaces::{HasOrigin, WindowHelpers};
+ use script_bindings::js::{JS_DefineProperty, PropertyFlags};
+ use script_bindings::like::Setlike;
+@@ -102,7 +102,6 @@ use style::error_reporting::{ContextualParseError, ParseErrorReporter};
+ use style::properties::PropertyId;
+ use style::properties::style_structs::Font;
+ use style::selector_parser::PseudoElement;
+-use style::str::HTML_SPACE_CHARACTERS;
+ use style::stylesheets::UrlExtraData;
+ use style_traits::CSSPixel;
+ use stylo_atoms::Atom;
+@@ -1223,86 +1222,47 @@ impl ResourceTimingListener for FontFetchListener {
+     }
+ }
+ 
+-/// <https://html.spec.whatwg.org/multipage/#atob>
+-pub(crate) fn base64_btoa(input: DOMString) -> Fallible<DOMString> {
+-    // "The btoa() method must throw an InvalidCharacterError exception if
+-    //  the method's first argument contains any character whose code point
+-    //  is greater than U+00FF."
+-    if input.str().chars().any(|c: char| c > '\u{FF}') {
+-        Err(Error::InvalidCharacter(None))
++/// <https://html.spec.whatwg.org/multipage/#dom-btoa>
++pub(crate) fn base64_btoa(cx: &mut JSContext, input: DOMString) -> Fallible<DOMString> {
++    // "The btoa(data) method must throw an "InvalidCharacterError" DOMException if data
++    //  contains any character whose code point is greater than U+00FF. Otherwise, the user
++    //  agent must convert data to a byte sequence whose nth byte is the eight-bit
++    //  representation of the nth code point of data, and then must apply forgiving-base64
++    //  encode to that byte sequence and return the result."
++    // A Latin-1 string's code units are that byte sequence.
++    let encoded = if let EncodedBytes::Latin1((_, bytes)) = input.encoded_bytes(cx.no_gc()) {
++        base64::engine::general_purpose::STANDARD.encode(&*bytes)
+     } else {
+-        // "Otherwise, the user agent must convert that argument to a
+-        //  sequence of octets whose nth octet is the eight-bit
+-        //  representation of the code point of the nth character of
+-        //  the argument,"
+-        let octets = input
+-            .str()
+-            .chars()
+-            .map(|c: char| c as u8)
+-            .collect::<Vec<u8>>();
+-
+-        // "and then must apply the base64 algorithm to that sequence of
+-        //  octets, and return the result. [RFC4648]"
+-        let config =
+-            base64::engine::general_purpose::GeneralPurposeConfig::new().with_encode_padding(true);
+-        let engine = base64::engine::GeneralPurpose::new(&base64::alphabet::STANDARD, config);
+-        Ok(DOMString::from(engine.encode(octets)))
+-    }
+-}
+-
+-/// <https://html.spec.whatwg.org/multipage/#atob>
+-pub(crate) fn base64_atob(input: DOMString) -> Fallible<DOMString> {
+-    // "Remove all space characters from input."
+-    fn is_html_space(c: char) -> bool {
+-        HTML_SPACE_CHARACTERS.contains(&c)
+-    }
+-    let without_spaces = input
+-        .str()
+-        .chars()
+-        .filter(|&c| !is_html_space(c))
+-        .collect::<String>();
+-    let mut input = &*without_spaces;
+-
+-    // "If the length of input divides by 4 leaving no remainder, then:
+-    //  if input ends with one or two U+003D EQUALS SIGN (=) characters,
+-    //  remove them from input."
+-    if input.len() % 4 == 0 {
+-        if input.ends_with("==") {
+-            input = &input[..input.len() - 2]
+-        } else if input.ends_with('=') {
+-            input = &input[..input.len() - 1]
++        let string = input.str();
++        if !encoding_rs::mem::is_str_latin1(&string) {
++            return Err(Error::InvalidCharacter(Some(
++                "String contains a character above U+00FF".into(),
++            )));
+         }
+-    }
+-
+-    // "If the length of input divides by 4 leaving a remainder of 1,
+-    //  throw an InvalidCharacterError exception and abort these steps."
+-    if input.len() % 4 == 1 {
+-        return Err(Error::InvalidCharacter(None));
+-    }
+-
+-    // "If input contains a character that is not in the following list of
+-    //  characters and character ranges, throw an InvalidCharacterError
+-    //  exception and abort these steps:
+-    //
+-    //  U+002B PLUS SIGN (+)
+-    //  U+002F SOLIDUS (/)
+-    //  Alphanumeric ASCII characters"
+-    if input
+-        .chars()
+-        .any(|c| c != '+' && c != '/' && !c.is_alphanumeric())
+-    {
+-        return Err(Error::InvalidCharacter(None));
+-    }
++        base64::engine::general_purpose::STANDARD
++            .encode(encoding_rs::mem::encode_latin1_lossy(&string))
++    };
++    DOMString::from_latin1_bytes(cx, encoded.as_bytes()).ok_or(Error::JSFailed)
++}
+ 
+-    let config = base64::engine::general_purpose::GeneralPurposeConfig::new()
+-        .with_decode_padding_mode(base64::engine::DecodePaddingMode::RequireNone)
+-        .with_decode_allow_trailing_bits(true);
+-    let engine = base64::engine::GeneralPurpose::new(&base64::alphabet::STANDARD, config);
++/// <https://html.spec.whatwg.org/multipage/#dom-atob>
++pub(crate) fn base64_atob(cx: &mut JSContext, input: DOMString) -> Fallible<DOMString> {
++    // Step 1. Let decodedData be the result of running forgiving-base64 decode on data.
++    // The decoder gets the string's code units if the JS engine stores it as Latin-1, and else
++    // its UTF-8 bytes, also when it has no code unit above U+00FF. Either way its ASCII code
++    // units are those bytes, and every other code unit becomes bytes of 0x80 or more, which are
++    // neither ASCII whitespace, "=" nor in the base64 alphabet, so the decode fails on them as
++    // on the code units themselves.
++    let decoded_data =
++        data_url::forgiving_base64::decode_to_vec(input.encoded_bytes(cx.no_gc()).bytes());
++
++    // Step 2. If decodedData is failure, then throw an "InvalidCharacterError" DOMException.
++    let Ok(decoded_data) = decoded_data else {
++        return Err(Error::InvalidCharacter(Some("Not valid base64".into())));
++    };
+ 
+-    let data = engine
+-        .decode(input)
+-        .map_err(|_| Error::InvalidCharacter(None))?;
+-    Ok(data.iter().map(|&b| b as char).collect::<String>().into())
++    // Step 3. Return decodedData.
++    DOMString::from_latin1_bytes(cx, &decoded_data).ok_or(Error::JSFailed)
+ }
+ 
+ impl WindowMethods<crate::DomTypeHolder> for Window {
+@@ -1959,13 +1919,13 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#dom-windowbase64-btoa>
+-    fn Btoa(&self, btoa: DOMString) -> Fallible<DOMString> {
+-        base64_btoa(btoa)
++    fn Btoa(&self, cx: &mut JSContext, btoa: DOMString) -> Fallible<DOMString> {
++        base64_btoa(cx, btoa)
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#dom-windowbase64-atob>
+-    fn Atob(&self, atob: DOMString) -> Fallible<DOMString> {
+-        base64_atob(atob)
++    fn Atob(&self, cx: &mut JSContext, atob: DOMString) -> Fallible<DOMString> {
++        base64_atob(cx, atob)
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#dom-window-requestanimationframe>
+diff --git a/components/script/dom/workers/workerglobalscope.rs b/components/script/dom/workers/workerglobalscope.rs
+index 993277938e2..80cdee21267 100644
+--- a/components/script/dom/workers/workerglobalscope.rs
++++ b/components/script/dom/workers/workerglobalscope.rs
+@@ -959,13 +959,13 @@ impl WorkerGlobalScopeMethods<crate::DomTypeHolder> for WorkerGlobalScope {
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#dom-windowbase64-btoa>
+-    fn Btoa(&self, btoa: DOMString) -> Fallible<DOMString> {
+-        base64_btoa(btoa)
++    fn Btoa(&self, cx: &mut JSContext, btoa: DOMString) -> Fallible<DOMString> {
++        base64_btoa(cx, btoa)
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#dom-windowbase64-atob>
+-    fn Atob(&self, atob: DOMString) -> Fallible<DOMString> {
+-        base64_atob(atob)
++    fn Atob(&self, cx: &mut JSContext, atob: DOMString) -> Fallible<DOMString> {
++        base64_atob(cx, atob)
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#dom-windowtimers-settimeout>
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index ba4d52c1abd..08f2d654cad 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -1458,6 +1458,8 @@ DOMInterfaces = {
+     'additionalTraits': ['crate::interfaces::WindowHelpers', 'crate::interfaces::HasOrigin'],
+     'realm': ['CreateImageBitmap', 'CreateImageBitmap_', 'WebdriverCallback', 'GetOpener', 'Fetch'],
+     'cx': [
++        'Atob',
++        'Btoa',
+         'ClientInformation',
+         'Caches',
+         'Close',
+@@ -1516,7 +1518,7 @@ DOMInterfaces = {
+ },
+ 
+ 'WorkerGlobalScope': {
+-    'cx': ['Caches', 'Crypto', 'ImportScripts', 'ReportError', 'SetInterval', 'SetTimeout', 'TrustedTypes', 'StructuredClone', 'IndexedDB', 'QueueMicrotask', 'Location', 'Navigator', 'Performance'],
++    'cx': ['Atob', 'Btoa', 'Caches', 'Crypto', 'ImportScripts', 'ReportError', 'SetInterval', 'SetTimeout', 'TrustedTypes', 'StructuredClone', 'IndexedDB', 'QueueMicrotask', 'Location', 'Navigator', 'Performance'],
+     'realm': ['CreateImageBitmap', 'CreateImageBitmap_', 'Fetch'],
+ },
+ 
+diff --git a/components/script_bindings/domstring.rs b/components/script_bindings/domstring.rs
+index 52190019b39..6e4b5592906 100644
+--- a/components/script_bindings/domstring.rs
++++ b/components/script_bindings/domstring.rs
+@@ -18,6 +18,7 @@ use js::conversions::{ToJSValConvertible, jsstr_to_string};
+ use js::gc::{HandleValue, MutableHandleValue};
+ use js::jsapi::{Heap, JS_GetLatin1StringCharsAndLength, JSString};
+ use js::jsval::StringValue;
++use js::rust::wrappers2::JS_NewStringCopyN;
+ use js::rust::{Runtime, Trace};
+ use malloc_size_of::MallocSizeOfOps;
+ use num_traits::{ToPrimitive, Zero};
+@@ -460,6 +461,20 @@ impl DOMString {
+         }
+     }
+ 
++    /// Creates the string whose code units are `bytes`, as a Latin-1 JS string, which the
++    /// [`DOMString`] then holds as it is. Returns `None`, with an exception pending, if the JS
++    /// engine cannot allocate the string.
++    pub fn from_latin1_bytes(cx: &mut JSContext, bytes: &[u8]) -> Option<DOMString> {
++        // SAFETY: `bytes` has `bytes.len()` bytes.
++        let string = unsafe { JS_NewStringCopyN(cx, bytes.as_ptr().cast(), bytes.len()) };
++        if string.is_null() {
++            return None;
++        }
++        // SAFETY: `string` is a live string, which the returned `DOMString` roots before the
++        // engine can run a garbage collection.
++        unsafe { DOMString::from_raw_js_string(cx, string) }.ok()
++    }
++
+     /// Creates a DOMString from a `&'static str` reference. More efficient than allocating the string.
+     pub fn from_static(s: &'static str) -> DOMString {
+         TracedDOMString(RefCell::new(DOMStringType::RustStatic(s))).root()
+diff --git a/python/tidy/error_message_exceptions.txt b/python/tidy/error_message_exceptions.txt
+index 62d2a30d369..0cf7b837b60 100644
+--- a/python/tidy/error_message_exceptions.txt
++++ b/python/tidy/error_message_exceptions.txt
+@@ -64,7 +64,7 @@
+ ./components/script/dom/webxr/xrsystem.rs 4
+ ./components/script/dom/webxr/xrwebglbinding.rs 10
+ ./components/script/dom/webxr/xrwebgllayer.rs 4
+-./components/script/dom/window/window.rs 5
++./components/script/dom/window/window.rs 1
+ ./components/script/dom/workers/sharedworker.rs 1
+ ./components/script/dom/workers/worker.rs 1
+ ./components/script/dom/workers/workerglobalscope.rs 4
+diff --git a/tests/wpt/mozilla/meta/MANIFEST.json b/tests/wpt/mozilla/meta/MANIFEST.json
+index d2432af9157..0c09d2d5845 100644
+--- a/tests/wpt/mozilla/meta/MANIFEST.json
++++ b/tests/wpt/mozilla/meta/MANIFEST.json
+@@ -14037,6 +14037,31 @@
+       {}
+      ]
+     ],
++    "base64-two-byte-strings.any.js": [
++     "aa1f99ca2c68fe8fe318035ea876b8de65e4f593",
++     [
++      "mozilla/base64-two-byte-strings.any.html",
++      {
++       "script_metadata": [
++        [
++         "title",
++         "atob() and btoa() of slices of strings with a code unit above U+00FF"
++        ]
++       ]
++      }
++     ],
++     [
++      "mozilla/base64-two-byte-strings.any.worker.html",
++      {
++       "script_metadata": [
++        [
++         "title",
++         "atob() and btoa() of slices of strings with a code unit above U+00FF"
++        ]
++       ]
++      }
++     ]
++    ],
+     "binding-alias.html": [
+      "ee2e169d123770f83be4ee6e63cbcd8bd0dd7110",
+      [
+diff --git a/tests/wpt/mozilla/tests/mozilla/base64-two-byte-strings.any.js b/tests/wpt/mozilla/tests/mozilla/base64-two-byte-strings.any.js
+new file mode 100644
+index 00000000000..aa1f99ca2c6
+--- /dev/null
++++ b/tests/wpt/mozilla/tests/mozilla/base64-two-byte-strings.any.js
+@@ -0,0 +1,35 @@
++// META: title=atob() and btoa() of slices of strings with a code unit above U+00FF
++
++// SpiderMonkey keeps a slice from inside a two-byte part of a concatenation in two bytes per
++// code unit, whatever code units the slice has. QuickJS narrows such a slice to one byte per code
++// unit, so there these strings are Latin-1 strings.
++function twoByte(string) {
++  return ("\u0100" + string + "\u0100").slice(1, -1);
++}
++
++const latin1 = Array.from({ length: 256 }, (_, i) => String.fromCharCode(i)).join("");
++const encoded = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+P0BBQkNERUZHSElKS0xNTk9QUVJTVFVWV1hZWltcXV5fYGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6e3x9fn+AgYKDhIWGh4iJiouMjY6PkJGSk5SVlpeYmZqbnJ2en6ChoqOkpaanqKmqq6ytrq+wsbKztLW2t7i5uru8vb6/wMHCw8TFxsfIycrLzM3Oz9DR0tPU1dbX2Nna29zd3t/g4eLj5OXm5+jp6uvs7e7v8PHy8/T19vf4+fr7/P3+/w==";
++
++test(() => {
++  assert_equals(btoa(twoByte(latin1)), encoded);
++}, "btoa() of a slice with the code units 0 to 255");
++
++test(() => {
++  assert_equals(atob(twoByte(encoded)), latin1);
++  assert_equals(atob(twoByte(" " + encoded.replace(/(.{76})/g, "$1\n"))), latin1);
++}, "atob() of a slice of base64, with and without whitespace");
++
++test(() => {
++  // Neither its 63 code units nor its 64 bytes in UTF-8 fail on their number.
++  const invalid = "A".repeat(62) + "\xC1";
++  assert_throws_dom("InvalidCharacterError", () => atob(invalid));
++  assert_throws_dom("InvalidCharacterError", () => atob(twoByte(invalid)));
++}, "atob() of alphabet symbols and U+00C1, as it is and as a slice");
++
++test(() => {
++  // Each input would be valid if the surrogate were cut to its low byte.
++  assert_throws_dom("InvalidCharacterError", () => btoa(latin1 + "\ud800"));
++  assert_throws_dom("InvalidCharacterError", () => btoa(latin1 + "\udc41"));
++  assert_throws_dom("InvalidCharacterError", () => atob("AAA\ud841"));
++  assert_throws_dom("InvalidCharacterError", () => atob("AAA\udc41"));
++}, "atob() and btoa() of a string with a lone high or low surrogate");

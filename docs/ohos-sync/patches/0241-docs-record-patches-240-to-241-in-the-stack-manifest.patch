@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jonathan Schwender <schwenderjonathan@gmail.com>
+Date: Thu, 31 Dec 2026 13:32:33 +0000
+Subject: [PATCH] docs: record patches 240 to 241 in the stack manifest
+
+atob() and btoa() work on the bytes of their argument and make their
+result as a Latin-1 string directly (240). Tier B with CI coverage.
+
+Validation: `uv run docs/ohos-sync/check_integrity.py` and `uv run docs/ohos-sync/check_stack.py` with the stack's base pass.
+AI-assisted: Yes (agent session; written by the agent)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ docs/ohos-sync/STACK.md | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/docs/ohos-sync/STACK.md b/docs/ohos-sync/STACK.md
+index 460c0ad665c..faa8e62a811 100644
+--- a/docs/ohos-sync/STACK.md
++++ b/docs/ohos-sync/STACK.md
+@@ -263,6 +263,8 @@ those scripts (they need network access). `check_stack.py` runs each with
+ 237. `docs: record patches 235 to 237 in the stack manifest` — B · none · watch: -
+ 238. `quickjs: Bump servo-quickjs for the ahead-of-time native tier` — B · CI · watch: -
+ 239. `docs: record patches 238 to 239 in the stack manifest` — B · none · watch: -
++240. `script: Decode atob() and encode btoa() on the string's bytes` — B · CI · watch: -
++241. `docs: record patches 240 to 241 in the stack manifest` — B · none · watch: -
+ 
+ ## Sync log
+ 

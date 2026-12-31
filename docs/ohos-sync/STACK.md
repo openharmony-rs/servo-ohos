@@ -263,6 +263,8 @@ those scripts (they need network access). `check_stack.py` runs each with
 237. `docs: record patches 235 to 237 in the stack manifest` — B · none · watch: -
 238. `quickjs: Bump servo-quickjs for the ahead-of-time native tier` — B · CI · watch: -
 239. `docs: record patches 238 to 239 in the stack manifest` — B · none · watch: -
+240. `script: Decode atob() and encode btoa() on the string's bytes` — B · CI · watch: -
+241. `docs: record patches 240 to 241 in the stack manifest` — B · none · watch: -
 
 ## Sync log
 
