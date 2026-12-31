@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jonathan Schwender <schwenderjonathan@gmail.com>
+Date: Thu, 31 Dec 2026 10:41:29 +0000
+Subject: [PATCH] docs: record patches 238 to 239 in the stack manifest
+
+The servo-quickjs pin moves to the shim's ahead-of-time native tier,
+which is compiled out by default (238). Tier B with CI coverage.
+
+Validation: `uv run docs/ohos-sync/check_integrity.py` and `uv run docs/ohos-sync/check_stack.py` with the stack's base pass.
+AI-assisted: Yes (agent session; written by the agent)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ docs/ohos-sync/STACK.md | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/docs/ohos-sync/STACK.md b/docs/ohos-sync/STACK.md
+index d6aca1d8c86..460c0ad665c 100644
+--- a/docs/ohos-sync/STACK.md
++++ b/docs/ohos-sync/STACK.md
+@@ -261,6 +261,8 @@ those scripts (they need network access). `check_stack.py` runs each with
+ 235. `deps: Bump zbus to 5.19.2 and zvariant to 5.15.2` — B · CI · watch: -
+ 236. `quickjs: Bump servo-quickjs for call inlining and the native SHA-256 kernel` — B · CI · watch: -
+ 237. `docs: record patches 235 to 237 in the stack manifest` — B · none · watch: -
++238. `quickjs: Bump servo-quickjs for the ahead-of-time native tier` — B · CI · watch: -
++239. `docs: record patches 238 to 239 in the stack manifest` — B · none · watch: -
+ 
+ ## Sync log
+ 
