@@ -134,6 +134,12 @@ mod linux_sysfs {
         }
         Ok(())
     }
+
+    /// The cpu cores that [`pin_thread_to_medium_or_large_cpus`] pins threads to, if any.
+    #[cfg(target_env = "ohos")]
+    pub(super) fn medium_or_large_cpus() -> Option<&'static [CoreId]> {
+        NON_LITTLE_CPU_CORES.as_deref()
+    }
 }
 
 #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
@@ -151,6 +157,8 @@ mod platform {
             );
         }
     }
+
+    pub fn restore_thread_boosts() {}
 }
 
 #[cfg(target_env = "ohos")]
@@ -168,7 +176,11 @@ mod platform {
     //! sufficient, but for now this is all we have (pending better official OH APIs, perhaps
     //! modeled after the android performance hint API).
 
-    use super::linux_sysfs::pin_thread_to_medium_or_large_cpus;
+    use std::cell::OnceCell;
+
+    use parking_lot::Mutex;
+
+    use super::linux_sysfs::{medium_or_large_cpus, pin_thread_to_medium_or_large_cpus};
     use crate::threadboost::{BoostAffinity, ThreadPriority};
 
     // Constants copied from `qos/qos.h`. Avoids depending on ohos-libqos-sys just for this one function.
@@ -183,6 +195,25 @@ mod platform {
         safe fn OH_QoS_SetThreadQoS(level: i32) -> i32;
     }
 
+    /// The ids of the threads with [`BoostAffinity::Boost`].
+    static PINNED_THREADS: Mutex<Vec<libc::pid_t>> = Mutex::new(Vec::new());
+
+    /// Keeps the id of its thread in [`PINNED_THREADS`] until the thread exits.
+    struct PinnedThread(libc::pid_t);
+
+    impl Drop for PinnedThread {
+        fn drop(&mut self) {
+            PINNED_THREADS
+                .lock()
+                .retain(|&thread_id| thread_id != self.0);
+        }
+    }
+
+    thread_local! {
+        static PINNED_THREAD: OnceCell<PinnedThread> = const { OnceCell::new() };
+    }
+
+    #[expect(unsafe_code)]
     pub fn boost_thread(priority: ThreadPriority, boost_affinity: BoostAffinity) {
         let qos_rc = match priority {
             ThreadPriority::Elevated => OH_QoS_SetThreadQoS(QOS_USER_INITIATED),
@@ -191,6 +222,16 @@ mod platform {
         };
         if qos_rc != 0 {
             log::warn!("Failed to boost thread priority. `OH_QoS_SetThreadQoS` returned {qos_rc}");
+        }
+        if matches!(boost_affinity, BoostAffinity::Boost) {
+            // Also if pinning fails below, as it does while the app is in the background.
+            PINNED_THREAD.with(|pinned_thread| {
+                pinned_thread.get_or_init(|| {
+                    let thread_id = unsafe { libc::gettid() };
+                    PINNED_THREADS.lock().push(thread_id);
+                    PinnedThread(thread_id)
+                });
+            });
         }
         if matches!(boost_affinity, BoostAffinity::Boost) &&
             let Err(error) = pin_thread_to_medium_or_large_cpus()
@@ -201,11 +242,50 @@ mod platform {
             );
         }
     }
+
+    #[expect(unsafe_code)]
+    pub fn restore_thread_boosts() {
+        let Some(cpus) = medium_or_large_cpus() else {
+            return;
+        };
+        let pinned_threads = PINNED_THREADS.lock();
+        // The system resets the affinity of all threads at once, so one of them tells.
+        let Some(&first_thread) = pinned_threads.first() else {
+            return;
+        };
+        unsafe {
+            let mut allowed: libc::cpu_set_t = std::mem::zeroed();
+            let size = size_of::<libc::cpu_set_t>();
+            if libc::sched_getaffinity(first_thread, size, &mut allowed) != 0 {
+                return;
+            }
+            let allowed_medium_or_large = cpus
+                .iter()
+                .filter(|&&cpu| libc::CPU_ISSET(cpu.into(), &allowed))
+                .count();
+            // Either still pinned, or in a cpuset without these cpus, as in the background,
+            // where pinning fails.
+            if allowed_medium_or_large == 0 ||
+                allowed_medium_or_large == libc::CPU_COUNT(&allowed) as usize
+            {
+                return;
+            }
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            for &cpu in cpus {
+                libc::CPU_SET(cpu.into(), &mut set);
+            }
+            for &thread_id in pinned_threads.iter() {
+                libc::sched_setaffinity(thread_id, size, &set);
+            }
+        }
+    }
 }
 
 #[cfg(not(any(target_os = "linux", target_env = "ohos")))]
 mod platform {
     pub fn boost_thread(_: super::ThreadPriority, _: super::BoostAffinity) {}
+
+    pub fn restore_thread_boosts() {}
 }
 
 pub enum ThreadPriority {
@@ -241,5 +321,16 @@ pub enum BoostAffinity {
 pub fn boost_thread(priority: ThreadPriority, boost_affinity: BoostAffinity) {
     if pref!(perf_thread_boost_enabled) {
         platform::boost_thread(priority, boost_affinity)
+    }
+}
+
+/// Give the threads back the affinity that [`boost_thread`] gave them, if the system has reset it.
+///
+/// OpenHarmony moves an app between cpusets when it starts and whenever it loses or regains the
+/// focus, and each move resets the affinity of all threads of the app. Only implemented there.
+/// A call is cheap when nothing was reset.
+pub fn restore_thread_boosts() {
+    if pref!(perf_thread_boost_enabled) {
+        platform::restore_thread_boosts()
     }
 }

@@ -819,6 +819,7 @@ where
             // This is for testing the hardening of the constellation.
             self.maybe_close_random_pipeline();
             self.handle_request();
+            servo_base::threadboost::restore_thread_boosts();
             self.finish_completed_session_history_traversal_requests();
             self.clean_up_finished_script_event_loops();
         }
