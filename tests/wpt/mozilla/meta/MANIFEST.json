@@ -14037,6 +14037,31 @@
       {}
      ]
     ],
+    "base64-two-byte-strings.any.js": [
+     "aa1f99ca2c68fe8fe318035ea876b8de65e4f593",
+     [
+      "mozilla/base64-two-byte-strings.any.html",
+      {
+       "script_metadata": [
+        [
+         "title",
+         "atob() and btoa() of slices of strings with a code unit above U+00FF"
+        ]
+       ]
+      }
+     ],
+     [
+      "mozilla/base64-two-byte-strings.any.worker.html",
+      {
+       "script_metadata": [
+        [
+         "title",
+         "atob() and btoa() of slices of strings with a code unit above U+00FF"
+        ]
+       ]
+      }
+     ]
+    ],
     "binding-alias.html": [
      "ee2e169d123770f83be4ee6e63cbcd8bd0dd7110",
      [

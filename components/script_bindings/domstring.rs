@@ -18,6 +18,7 @@ use js::conversions::{ToJSValConvertible, jsstr_to_string};
 use js::gc::{HandleValue, MutableHandleValue};
 use js::jsapi::{Heap, JS_GetLatin1StringCharsAndLength, JSString};
 use js::jsval::StringValue;
+use js::rust::wrappers2::JS_NewStringCopyN;
 use js::rust::{Runtime, Trace};
 use malloc_size_of::MallocSizeOfOps;
 use num_traits::{ToPrimitive, Zero};
@@ -458,6 +459,20 @@ impl DOMString {
             };
             Ok(TracedDOMString(RefCell::new(inner)).root())
         }
+    }
+
+    /// Creates the string whose code units are `bytes`, as a Latin-1 JS string, which the
+    /// [`DOMString`] then holds as it is. Returns `None`, with an exception pending, if the JS
+    /// engine cannot allocate the string.
+    pub fn from_latin1_bytes(cx: &mut JSContext, bytes: &[u8]) -> Option<DOMString> {
+        // SAFETY: `bytes` has `bytes.len()` bytes.
+        let string = unsafe { JS_NewStringCopyN(cx, bytes.as_ptr().cast(), bytes.len()) };
+        if string.is_null() {
+            return None;
+        }
+        // SAFETY: `string` is a live string, which the returned `DOMString` roots before the
+        // engine can run a garbage collection.
+        unsafe { DOMString::from_raw_js_string(cx, string) }.ok()
     }
 
     /// Creates a DOMString from a `&'static str` reference. More efficient than allocating the string.

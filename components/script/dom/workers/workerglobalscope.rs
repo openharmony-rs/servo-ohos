@@ -959,13 +959,13 @@ impl WorkerGlobalScopeMethods<crate::DomTypeHolder> for WorkerGlobalScope {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-windowbase64-btoa>
-    fn Btoa(&self, btoa: DOMString) -> Fallible<DOMString> {
-        base64_btoa(btoa)
+    fn Btoa(&self, cx: &mut JSContext, btoa: DOMString) -> Fallible<DOMString> {
+        base64_btoa(cx, btoa)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-windowbase64-atob>
-    fn Atob(&self, atob: DOMString) -> Fallible<DOMString> {
-        base64_atob(atob)
+    fn Atob(&self, cx: &mut JSContext, atob: DOMString) -> Fallible<DOMString> {
+        base64_atob(cx, atob)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-windowtimers-settimeout>

@@ -70,7 +70,7 @@ use profile_traits::time::ProfilerChan as TimeProfilerChan;
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use script_bindings::cell::{DomRefCell, Ref};
 use script_bindings::dom::UnrootedDom;
-use script_bindings::domstring::TracedDOMString;
+use script_bindings::domstring::{EncodedBytes, TracedDOMString};
 use script_bindings::interfaces::{HasOrigin, WindowHelpers};
 use script_bindings::js::{JS_DefineProperty, PropertyFlags};
 use script_bindings::like::Setlike;
@@ -102,7 +102,6 @@ use style::error_reporting::{ContextualParseError, ParseErrorReporter};
 use style::properties::PropertyId;
 use style::properties::style_structs::Font;
 use style::selector_parser::PseudoElement;
-use style::str::HTML_SPACE_CHARACTERS;
 use style::stylesheets::UrlExtraData;
 use style_traits::CSSPixel;
 use stylo_atoms::Atom;
@@ -1223,86 +1222,47 @@ impl ResourceTimingListener for FontFetchListener {
     }
 }
 
-/// <https://html.spec.whatwg.org/multipage/#atob>
-pub(crate) fn base64_btoa(input: DOMString) -> Fallible<DOMString> {
-    // "The btoa() method must throw an InvalidCharacterError exception if
-    //  the method's first argument contains any character whose code point
-    //  is greater than U+00FF."
-    if input.str().chars().any(|c: char| c > '\u{FF}') {
-        Err(Error::InvalidCharacter(None))
+/// <https://html.spec.whatwg.org/multipage/#dom-btoa>
+pub(crate) fn base64_btoa(cx: &mut JSContext, input: DOMString) -> Fallible<DOMString> {
+    // "The btoa(data) method must throw an "InvalidCharacterError" DOMException if data
+    //  contains any character whose code point is greater than U+00FF. Otherwise, the user
+    //  agent must convert data to a byte sequence whose nth byte is the eight-bit
+    //  representation of the nth code point of data, and then must apply forgiving-base64
+    //  encode to that byte sequence and return the result."
+    // A Latin-1 string's code units are that byte sequence.
+    let encoded = if let EncodedBytes::Latin1((_, bytes)) = input.encoded_bytes(cx.no_gc()) {
+        base64::engine::general_purpose::STANDARD.encode(&*bytes)
     } else {
-        // "Otherwise, the user agent must convert that argument to a
-        //  sequence of octets whose nth octet is the eight-bit
-        //  representation of the code point of the nth character of
-        //  the argument,"
-        let octets = input
-            .str()
-            .chars()
-            .map(|c: char| c as u8)
-            .collect::<Vec<u8>>();
-
-        // "and then must apply the base64 algorithm to that sequence of
-        //  octets, and return the result. [RFC4648]"
-        let config =
-            base64::engine::general_purpose::GeneralPurposeConfig::new().with_encode_padding(true);
-        let engine = base64::engine::GeneralPurpose::new(&base64::alphabet::STANDARD, config);
-        Ok(DOMString::from(engine.encode(octets)))
-    }
+        let string = input.str();
+        if !encoding_rs::mem::is_str_latin1(&string) {
+            return Err(Error::InvalidCharacter(Some(
+                "String contains a character above U+00FF".into(),
+            )));
+        }
+        base64::engine::general_purpose::STANDARD
+            .encode(encoding_rs::mem::encode_latin1_lossy(&string))
+    };
+    DOMString::from_latin1_bytes(cx, encoded.as_bytes()).ok_or(Error::JSFailed)
 }
 
-/// <https://html.spec.whatwg.org/multipage/#atob>
-pub(crate) fn base64_atob(input: DOMString) -> Fallible<DOMString> {
-    // "Remove all space characters from input."
-    fn is_html_space(c: char) -> bool {
-        HTML_SPACE_CHARACTERS.contains(&c)
-    }
-    let without_spaces = input
-        .str()
-        .chars()
-        .filter(|&c| !is_html_space(c))
-        .collect::<String>();
-    let mut input = &*without_spaces;
+/// <https://html.spec.whatwg.org/multipage/#dom-atob>
+pub(crate) fn base64_atob(cx: &mut JSContext, input: DOMString) -> Fallible<DOMString> {
+    // Step 1. Let decodedData be the result of running forgiving-base64 decode on data.
+    // The decoder gets the string's code units if the JS engine stores it as Latin-1, and else
+    // its UTF-8 bytes, also when it has no code unit above U+00FF. Either way its ASCII code
+    // units are those bytes, and every other code unit becomes bytes of 0x80 or more, which are
+    // neither ASCII whitespace, "=" nor in the base64 alphabet, so the decode fails on them as
+    // on the code units themselves.
+    let decoded_data =
+        data_url::forgiving_base64::decode_to_vec(input.encoded_bytes(cx.no_gc()).bytes());
 
-    // "If the length of input divides by 4 leaving no remainder, then:
-    //  if input ends with one or two U+003D EQUALS SIGN (=) characters,
-    //  remove them from input."
-    if input.len() % 4 == 0 {
-        if input.ends_with("==") {
-            input = &input[..input.len() - 2]
-        } else if input.ends_with('=') {
-            input = &input[..input.len() - 1]
-        }
-    }
+    // Step 2. If decodedData is failure, then throw an "InvalidCharacterError" DOMException.
+    let Ok(decoded_data) = decoded_data else {
+        return Err(Error::InvalidCharacter(Some("Not valid base64".into())));
+    };
 
-    // "If the length of input divides by 4 leaving a remainder of 1,
-    //  throw an InvalidCharacterError exception and abort these steps."
-    if input.len() % 4 == 1 {
-        return Err(Error::InvalidCharacter(None));
-    }
-
-    // "If input contains a character that is not in the following list of
-    //  characters and character ranges, throw an InvalidCharacterError
-    //  exception and abort these steps:
-    //
-    //  U+002B PLUS SIGN (+)
-    //  U+002F SOLIDUS (/)
-    //  Alphanumeric ASCII characters"
-    if input
-        .chars()
-        .any(|c| c != '+' && c != '/' && !c.is_alphanumeric())
-    {
-        return Err(Error::InvalidCharacter(None));
-    }
-
-    let config = base64::engine::general_purpose::GeneralPurposeConfig::new()
-        .with_decode_padding_mode(base64::engine::DecodePaddingMode::RequireNone)
-        .with_decode_allow_trailing_bits(true);
-    let engine = base64::engine::GeneralPurpose::new(&base64::alphabet::STANDARD, config);
-
-    let data = engine
-        .decode(input)
-        .map_err(|_| Error::InvalidCharacter(None))?;
-    Ok(data.iter().map(|&b| b as char).collect::<String>().into())
+    // Step 3. Return decodedData.
+    DOMString::from_latin1_bytes(cx, &decoded_data).ok_or(Error::JSFailed)
 }
 
 impl WindowMethods<crate::DomTypeHolder> for Window {
@@ -1959,13 +1919,13 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-windowbase64-btoa>
-    fn Btoa(&self, btoa: DOMString) -> Fallible<DOMString> {
-        base64_btoa(btoa)
+    fn Btoa(&self, cx: &mut JSContext, btoa: DOMString) -> Fallible<DOMString> {
+        base64_btoa(cx, btoa)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-windowbase64-atob>
-    fn Atob(&self, atob: DOMString) -> Fallible<DOMString> {
-        base64_atob(atob)
+    fn Atob(&self, cx: &mut JSContext, atob: DOMString) -> Fallible<DOMString> {
+        base64_atob(cx, atob)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-window-requestanimationframe>
