@@ -267,6 +267,8 @@ those scripts (they need network access). `check_stack.py` runs each with
 241. `docs: record patches 240 to 241 in the stack manifest` — B · none · watch: -
 242. `deps: Bump zbus to 5.19.3` — B · CI · watch: -
 243. `docs: record patches 242 to 243 in the stack manifest` — B · none · watch: -
+244. `quickjs: Bump servo-quickjs for the RegExp and Array iteration fast paths` — B · CI · watch: -
+245. `docs: record patches 244 to 245 in the stack manifest` — B · none · watch: -
 
 ## Sync log
 

@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jonathan Schwender <schwenderjonathan@gmail.com>
+Date: Fri, 1 Jan 2027 20:10:38 +0000
+Subject: [PATCH] docs: record patches 244 to 245 in the stack manifest
+
+The servo-quickjs pin moves to the RegExp and Array iteration fast
+paths (244). Tier B with CI coverage.
+
+Validation: `uv run docs/ohos-sync/check_integrity.py` and `uv run docs/ohos-sync/check_stack.py` with the stack's base pass.
+AI-assisted: Yes (agent session; written by the agent)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ docs/ohos-sync/STACK.md | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/docs/ohos-sync/STACK.md b/docs/ohos-sync/STACK.md
+index 5868a1b8cb0..884d20e8c1e 100644
+--- a/docs/ohos-sync/STACK.md
++++ b/docs/ohos-sync/STACK.md
+@@ -267,6 +267,8 @@ those scripts (they need network access). `check_stack.py` runs each with
+ 241. `docs: record patches 240 to 241 in the stack manifest` — B · none · watch: -
+ 242. `deps: Bump zbus to 5.19.3` — B · CI · watch: -
+ 243. `docs: record patches 242 to 243 in the stack manifest` — B · none · watch: -
++244. `quickjs: Bump servo-quickjs for the RegExp and Array iteration fast paths` — B · CI · watch: -
++245. `docs: record patches 244 to 245 in the stack manifest` — B · none · watch: -
+ 
+ ## Sync log
+ 
