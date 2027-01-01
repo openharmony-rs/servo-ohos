@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jonathan Schwender <schwenderjonathan@gmail.com>
+Date: Fri, 1 Jan 2027 13:39:28 +0000
+Subject: [PATCH] docs: record patches 244 to 246 in the stack manifest
+
+boost_thread() pins are restored after the system resets them (244),
+and the WebGL thread is boosted (245). Tier B, validated by hand on a
+device.
+
+Validation: `uv run docs/ohos-sync/check_integrity.py` and `uv run docs/ohos-sync/check_stack.py` with the stack's base pass.
+AI-assisted: Yes (agent session; written by the agent)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ docs/ohos-sync/STACK.md | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/docs/ohos-sync/STACK.md b/docs/ohos-sync/STACK.md
+index 5868a1b8cb0..ebd701d49f5 100644
+--- a/docs/ohos-sync/STACK.md
++++ b/docs/ohos-sync/STACK.md
+@@ -267,6 +267,9 @@ those scripts (they need network access). `check_stack.py` runs each with
+ 241. `docs: record patches 240 to 241 in the stack manifest` — B · none · watch: -
+ 242. `deps: Bump zbus to 5.19.3` — B · CI · watch: -
+ 243. `docs: record patches 242 to 243 in the stack manifest` — B · none · watch: -
++244. `threadboost: Restore thread affinities that the system reset` — B · manual · watch: -
++245. `webgl: Keep the WebGL thread off the little cores` — B · manual · watch: -
++246. `docs: record patches 244 to 246 in the stack manifest` — B · none · watch: -
+ 
+ ## Sync log
+ 

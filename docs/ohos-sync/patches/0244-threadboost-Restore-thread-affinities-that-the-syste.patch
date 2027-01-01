@@ -1,0 +1,192 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jonathan Schwender <schwenderjonathan@gmail.com>
+Date: Thu, 31 Dec 2026 23:17:57 +0000
+Subject: [PATCH] threadboost: Restore thread affinities that the system reset
+
+OpenHarmony moves an app between cpusets while it starts and whenever it
+loses or regains the focus, and each move resets the cpus that every
+thread of the app may run on. The threads that boost_thread() pinned to
+the medium and large cores then run on the little cores as well. On a
+phone, after a return from the home screen, the script thread, the
+constellation and WebRender's backend ran 86 to 99% of their time there,
+and the constellation lost its pin while the app started in 2 of 10
+launches.
+
+On OpenHarmony, boost_thread() now records the id of each thread it
+pins, until the thread exits, and the new restore_thread_boosts() pins
+all of them again when the first of them may run on other cores than
+those. It does nothing while the app is in a cpuset without those cores,
+as in the background. The constellation calls it after each message it
+handles. On other platforms it does nothing.
+
+Threads that only inherited the cpus of a pinned thread are not
+restored.
+
+Validation: The gates ran on the tree of the next commit: `./mach fmt` leaves no change and `./mach test-tidy` passes. With SpiderMonkey: `./mach clippy --locked -- -- --deny warnings`, `RUSTFLAGS="-D warnings" ./mach build --use-crown --locked --profile checked-release`, and `RUSTFLAGS="-D warnings" ./mach build --locked --ohos --profile checked-release` with the default and the `harmonyos` flavor, each leaving a signed HAP, pass; `./mach test-unit --profile checked-release` passes 1302 tests, and the doc tests pass. With QuickJS: `./mach clippy --js-engine quickjs -- -- --deny warnings`, `./mach build --profile checked-release --js-engine quickjs` and `./mach build --ohos --profile checked-release --js-engine quickjs` (a signed HAP) pass, and `./mach test-unit --profile checked-release --js-engine quickjs --nextest-profile ci` passes 1302 tests. On a phone, production QuickJS build of this and the next commit, every launch captured with `hitrace sched freq`, whose `sched_switch` events carry each thread's allowed cpus: after a return from the home screen (10 s and 150 s away) or the notification shade, the first message the constellation handles pins the recorded threads again within 0 to 21 ms, and in the drags that follow the script thread, the constellation and WebRender's backend run 0% of their time on little cores (5 runs; 86 to 99% before). After the launch moves the constellation has its pin in 17 of 17 launches (8 of 10 before). In the background cpuset no thread is pinned and nothing is logged. Over a 45 s capture the constellation runs 2.9 to 3.5 ms (2.1 to 3.4 ms before). Not run: the whole WPT suite; multiprocess mode, where content processes have no constellation.
+AI-assisted: Yes (agent session; written and tested by the agent)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ components/constellation/constellation.rs |  1 +
+ components/shared/base/threadboost.rs     | 93 ++++++++++++++++++++++-
+ 2 files changed, 93 insertions(+), 1 deletion(-)
+
+diff --git a/components/constellation/constellation.rs b/components/constellation/constellation.rs
+index e33d2451068..7d1ca8c6859 100644
+--- a/components/constellation/constellation.rs
++++ b/components/constellation/constellation.rs
+@@ -819,6 +819,7 @@ where
+             // This is for testing the hardening of the constellation.
+             self.maybe_close_random_pipeline();
+             self.handle_request();
++            servo_base::threadboost::restore_thread_boosts();
+             self.finish_completed_session_history_traversal_requests();
+             self.clean_up_finished_script_event_loops();
+         }
+diff --git a/components/shared/base/threadboost.rs b/components/shared/base/threadboost.rs
+index 74d5bd604b8..4ca542a554e 100644
+--- a/components/shared/base/threadboost.rs
++++ b/components/shared/base/threadboost.rs
+@@ -134,6 +134,12 @@ mod linux_sysfs {
+         }
+         Ok(())
+     }
++
++    /// The cpu cores that [`pin_thread_to_medium_or_large_cpus`] pins threads to, if any.
++    #[cfg(target_env = "ohos")]
++    pub(super) fn medium_or_large_cpus() -> Option<&'static [CoreId]> {
++        NON_LITTLE_CPU_CORES.as_deref()
++    }
+ }
+ 
+ #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+@@ -151,6 +157,8 @@ mod platform {
+             );
+         }
+     }
++
++    pub fn restore_thread_boosts() {}
+ }
+ 
+ #[cfg(target_env = "ohos")]
+@@ -168,7 +176,11 @@ mod platform {
+     //! sufficient, but for now this is all we have (pending better official OH APIs, perhaps
+     //! modeled after the android performance hint API).
+ 
+-    use super::linux_sysfs::pin_thread_to_medium_or_large_cpus;
++    use std::cell::OnceCell;
++
++    use parking_lot::Mutex;
++
++    use super::linux_sysfs::{medium_or_large_cpus, pin_thread_to_medium_or_large_cpus};
+     use crate::threadboost::{BoostAffinity, ThreadPriority};
+ 
+     // Constants copied from `qos/qos.h`. Avoids depending on ohos-libqos-sys just for this one function.
+@@ -183,6 +195,25 @@ mod platform {
+         safe fn OH_QoS_SetThreadQoS(level: i32) -> i32;
+     }
+ 
++    /// The ids of the threads with [`BoostAffinity::Boost`].
++    static PINNED_THREADS: Mutex<Vec<libc::pid_t>> = Mutex::new(Vec::new());
++
++    /// Keeps the id of its thread in [`PINNED_THREADS`] until the thread exits.
++    struct PinnedThread(libc::pid_t);
++
++    impl Drop for PinnedThread {
++        fn drop(&mut self) {
++            PINNED_THREADS
++                .lock()
++                .retain(|&thread_id| thread_id != self.0);
++        }
++    }
++
++    thread_local! {
++        static PINNED_THREAD: OnceCell<PinnedThread> = const { OnceCell::new() };
++    }
++
++    #[expect(unsafe_code)]
+     pub fn boost_thread(priority: ThreadPriority, boost_affinity: BoostAffinity) {
+         let qos_rc = match priority {
+             ThreadPriority::Elevated => OH_QoS_SetThreadQoS(QOS_USER_INITIATED),
+@@ -192,6 +223,16 @@ mod platform {
+         if qos_rc != 0 {
+             log::warn!("Failed to boost thread priority. `OH_QoS_SetThreadQoS` returned {qos_rc}");
+         }
++        if matches!(boost_affinity, BoostAffinity::Boost) {
++            // Also if pinning fails below, as it does while the app is in the background.
++            PINNED_THREAD.with(|pinned_thread| {
++                pinned_thread.get_or_init(|| {
++                    let thread_id = unsafe { libc::gettid() };
++                    PINNED_THREADS.lock().push(thread_id);
++                    PinnedThread(thread_id)
++                });
++            });
++        }
+         if matches!(boost_affinity, BoostAffinity::Boost) &&
+             let Err(error) = pin_thread_to_medium_or_large_cpus()
+         {
+@@ -201,11 +242,50 @@ mod platform {
+             );
+         }
+     }
++
++    #[expect(unsafe_code)]
++    pub fn restore_thread_boosts() {
++        let Some(cpus) = medium_or_large_cpus() else {
++            return;
++        };
++        let pinned_threads = PINNED_THREADS.lock();
++        // The system resets the affinity of all threads at once, so one of them tells.
++        let Some(&first_thread) = pinned_threads.first() else {
++            return;
++        };
++        unsafe {
++            let mut allowed: libc::cpu_set_t = std::mem::zeroed();
++            let size = size_of::<libc::cpu_set_t>();
++            if libc::sched_getaffinity(first_thread, size, &mut allowed) != 0 {
++                return;
++            }
++            let allowed_medium_or_large = cpus
++                .iter()
++                .filter(|&&cpu| libc::CPU_ISSET(cpu.into(), &allowed))
++                .count();
++            // Either still pinned, or in a cpuset without these cpus, as in the background,
++            // where pinning fails.
++            if allowed_medium_or_large == 0 ||
++                allowed_medium_or_large == libc::CPU_COUNT(&allowed) as usize
++            {
++                return;
++            }
++            let mut set: libc::cpu_set_t = std::mem::zeroed();
++            for &cpu in cpus {
++                libc::CPU_SET(cpu.into(), &mut set);
++            }
++            for &thread_id in pinned_threads.iter() {
++                libc::sched_setaffinity(thread_id, size, &set);
++            }
++        }
++    }
+ }
+ 
+ #[cfg(not(any(target_os = "linux", target_env = "ohos")))]
+ mod platform {
+     pub fn boost_thread(_: super::ThreadPriority, _: super::BoostAffinity) {}
++
++    pub fn restore_thread_boosts() {}
+ }
+ 
+ pub enum ThreadPriority {
+@@ -243,3 +323,14 @@ pub fn boost_thread(priority: ThreadPriority, boost_affinity: BoostAffinity) {
+         platform::boost_thread(priority, boost_affinity)
+     }
+ }
++
++/// Give the threads back the affinity that [`boost_thread`] gave them, if the system has reset it.
++///
++/// OpenHarmony moves an app between cpusets when it starts and whenever it loses or regains the
++/// focus, and each move resets the affinity of all threads of the app. Only implemented there.
++/// A call is cheap when nothing was reset.
++pub fn restore_thread_boosts() {
++    if pref!(perf_thread_boost_enabled) {
++        platform::restore_thread_boosts()
++    }
++}
