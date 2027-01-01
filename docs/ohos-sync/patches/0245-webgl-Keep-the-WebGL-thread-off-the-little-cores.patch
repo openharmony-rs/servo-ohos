@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jonathan Schwender <schwenderjonathan@gmail.com>
+Date: Thu, 31 Dec 2026 23:18:00 +0000
+Subject: [PATCH] webgl: Keep the WebGL thread off the little cores
+
+The WebGL thread ran wherever the scheduler put it. On a phone it spent
+55 to 65% of a page's shader compiles on the little cores, at about half
+the maximum clock, and the helper threads that the GPU driver creates at
+the first compile inherited its cpus.
+
+Boost it when it starts, as the script thread and WebRender's threads
+are, with the affinity only: an elevated priority measured no better.
+The thread also restores the boosts before each shader compile and
+program link. After a return to the foreground the constellation may
+not handle a message before the page's next compile, and the driver's
+helpers inherit the cpus of the thread that creates them. As for the
+other boosted threads, the boost also pins the thread on Linux machines
+with more than one class of cores.
+
+Validation: The gates of the commit before ran on this tree; in addition `./mach test-wpt --profile checked-release` of webgl/tests/conformance/context and webgl/tests/conformance/programs runs as expected with each engine (33 tests). On a phone, production QuickJS builds of this commit and of the parent of the commit before, a WebGL page that links 52 programs, launches interleaved, 4 per build and state, ranges apart: with shaders the driver has not compiled before, scene complete 29.97 s before and 23.04 s after, the driver's compiles on the WebGL thread 11.49 s and 6.08 s; with the driver's shader cache warm 18.39 s and 15.18 s, linkProgram in total 517 ms and 110 ms. The WebGL thread runs 0% of that time on little cores (55 to 65% before), and so do the helpers it creates. Sent to the home screen 3 s into such a load and brought back at 6 s, 3 launches: the compiles take 5.8 to 6.5 s with none of it on little cores, scene complete 25.0 to 25.4 s (11.2 to 11.5 s, 59 to 63% on little cores and 33.6 to 33.8 s before). Known limit: on the first launch after an install WebRender compiles its own shaders first, on a thread that is not boosted, and the helpers created there keep its cpus: 25.1 to 25.9 s (29.1 to 29.6 s before). Not measured: power. Not run: the whole WPT suite.
+AI-assisted: Yes (agent session; written and tested by the agent)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ components/webgl/webgl_thread.rs | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/components/webgl/webgl_thread.rs b/components/webgl/webgl_thread.rs
+index 5f494fb6918..6b4df8b7a97 100644
+--- a/components/webgl/webgl_thread.rs
++++ b/components/webgl/webgl_thread.rs
+@@ -34,6 +34,7 @@ use servo_base::generic_channel::{
+     GenericReceiver, GenericSender, GenericSharedMemory, RoutedReceiver,
+ };
+ use servo_base::id::PainterId;
++use servo_base::threadboost::{BoostAffinity, ThreadPriority, boost_thread, restore_thread_boosts};
+ use servo_canvas_traits::webgl;
+ #[cfg(feature = "webxr")]
+ use servo_canvas_traits::webgl::WebXRCommand;
+@@ -310,6 +311,7 @@ impl WebGLThread {
+         thread::Builder::new()
+             .name("WebGL".to_owned())
+             .spawn(move || {
++                boost_thread(ThreadPriority::Default, BoostAffinity::Boost);
+                 let mut data = WebGLThread::new(init);
+                 data.process();
+             })
+@@ -1451,6 +1453,9 @@ impl WebGLImpl {
+                 Self::program_info_log(gl, program_id, chan)
+             },
+             WebGLCommand::CompileShader(shader_id, ref source) => {
++                // The GPU driver can compile on this thread and on threads that it creates
++                // here, which inherit the affinity.
++                restore_thread_boosts();
+                 Self::compile_shader(gl, shader_id, source)
+             },
+             WebGLCommand::CreateBuffer(ref chan) => Self::create_buffer(gl, chan),
+@@ -2105,6 +2110,7 @@ impl WebGLImpl {
+                 gl.tex_parameter_f32(target, param, value)
+             },
+             WebGLCommand::LinkProgram(program_id, ref sender) => {
++                restore_thread_boosts();
+                 sender.send(Self::link_program(gl, program_id)).unwrap()
+             },
+             WebGLCommand::UseProgram(program_id) => unsafe {
