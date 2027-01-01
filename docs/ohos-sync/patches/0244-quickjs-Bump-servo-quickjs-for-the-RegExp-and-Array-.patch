@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jonathan Schwender <schwenderjonathan@gmail.com>
+Date: Fri, 1 Jan 2027 20:10:37 +0000
+Subject: [PATCH] quickjs: Bump servo-quickjs for the RegExp and Array
+ iteration fast paths
+
+servo-quickjs c97addb brings, since 1d0b802:
+
+- openharmony-rs/servo-quickjs#70: a search with a regexp whose
+  pattern starts with a literal character skips to the positions where
+  that character occurs (Q97).
+- openharmony-rs/servo-quickjs#71: for-of loops and array destructuring
+  over an Array make no iterator object while the Array's iteration is
+  the built-in one, in functions that are not generators (Q98).
+
+Both are always on. The bytecode version, the shim's mozjs version and
+its manifests are unchanged, so cached bytecode of the pin before is
+still read.
+
+Validation: `cargo metadata --config support/quickjs/cargo-config.toml` resolves mozjs 0.26.14 and servo-quickjs from the new commit, with no unused patch. On the pinned commit's tree the shim's lint and the crate's own tests (also under ASan) passed; its whole gate set (tests, also under ASan, test262, the native tier's pipeline) passed on the same C code. Not run locally: a build of Servo with QuickJS, its unit tests, WPT; the pull request's QuickJS jobs run them. The SpiderMonkey builds don't read the changed file.
+AI-assisted: Yes (agent session; the agent bumped the pin and wrote this message)
+Signed-off-by: Jonathan Schwender <schwenderjonathan@gmail.com>
+---
+ support/quickjs/cargo-config.toml | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/support/quickjs/cargo-config.toml b/support/quickjs/cargo-config.toml
+index 4af157b78c7..e7fb13e2695 100644
+--- a/support/quickjs/cargo-config.toml
++++ b/support/quickjs/cargo-config.toml
+@@ -10,4 +10,4 @@
+ SERVO_QUICKJS_DEBUGGER = "1"
+ 
+ [patch.crates-io]
+-mozjs = { git = "https://github.com/openharmony-rs/servo-quickjs.git", rev = "1d0b802d46f2c06fe92046b0022fe7d8bcd00fb8" }
++mozjs = { git = "https://github.com/openharmony-rs/servo-quickjs.git", rev = "c97addb3deadd4518d4b763e31dbac24ac6d0812" }
